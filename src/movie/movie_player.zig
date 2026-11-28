@@ -285,6 +285,24 @@ pub const MoviePlayer = struct {
         return player;
     }
 
+    /// Initialize a MoviePlayer for a single FORM:MOVI scene (e.g. `"takeoffs"` → `TAKEOFFS.IFF`).
+    pub fn initSingleScene(
+        allocator: std.mem.Allocator,
+        scene_name: []const u8,
+        tre_data: []const u8,
+        tre_index: *const tre_mod.TreIndex,
+        fb: *framebuffer_mod.Framebuffer,
+    ) !MoviePlayer {
+        const names = try allocator.alloc([]const u8, 1);
+        errdefer allocator.free(names);
+        names[0] = try allocator.dupe(u8, scene_name);
+        const seq = opening_mod.OpeningSequence{
+            .scene_names = names,
+            .allocator = allocator,
+        };
+        return init(allocator, seq, tre_data, tre_index, fb);
+    }
+
     /// Load and initialize movie audio (music, voice clips, multi-channel SFX).
     /// Music starts automatically when MID1A executes BFOR OP 22.
     pub fn initAudio(self: *MoviePlayer) void {

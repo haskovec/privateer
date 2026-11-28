@@ -40,6 +40,11 @@ pub const Keyboard = struct {
         };
     }
 
+    /// Set the persistent throttle value directly (clamped to 0.0..1.0).
+    pub fn setThrottle(self: *Keyboard, value: f32) void {
+        self.persistent_throttle = std.math.clamp(value, 0.0, 1.0);
+    }
+
     /// Begin a new input frame — shifts current buttons to previous for edge detection.
     pub fn beginFrame(self: *Keyboard) void {
         self.prev_buttons = self.curr_buttons;
@@ -73,9 +78,15 @@ pub const Keyboard = struct {
                 self.held.enter = is_down;
             },
 
-            // Throttle
-            c.SDLK_EQUALS => self.held.throttle_up = is_down, // + / = key
-            c.SDLK_MINUS => self.held.throttle_down = is_down,
+            // Throttle ramping (+ / = and -, plus numpad) and original 1993 presets (\ = full, Backspace = stop)
+            c.SDLK_EQUALS, c.SDLK_KP_PLUS => self.held.throttle_up = is_down,
+            c.SDLK_MINUS, c.SDLK_KP_MINUS => self.held.throttle_down = is_down,
+            c.SDLK_BACKSLASH => if (is_down) {
+                self.persistent_throttle = 1.0;
+            },
+            c.SDLK_BACKSPACE => if (is_down) {
+                self.persistent_throttle = 0.0;
+            },
 
             // Edge-detected buttons
             c.SDLK_F => self.curr_buttons.fire_missile = is_down,
@@ -415,4 +426,31 @@ test "readFlightInput: no keys produces zero input" {
     try testing.expect(!input.afterburner);
     try testing.expect(!input.fire_guns);
     try testing.expect(!input.fire_missile);
+}
+
+test "handleEvent: backslash sets full throttle and backspace sets full stop" {
+    var kb = Keyboard.init();
+    kb.setThrottle(0.4);
+    try testing.expectApproxEqAbs(@as(f32, 0.4), kb.persistent_throttle, 0.001);
+
+    var full = makeKeyEvent(c.SDL_EVENT_KEY_DOWN, c.SDLK_BACKSLASH, 0, false);
+    kb.handleEvent(&full);
+    try testing.expectEqual(@as(f32, 1.0), kb.readFlightInput(1.0 / 60.0).throttle);
+
+    var stop = makeKeyEvent(c.SDL_EVENT_KEY_DOWN, c.SDLK_BACKSPACE, 0, false);
+    kb.handleEvent(&stop);
+    try testing.expectEqual(@as(f32, 0.0), kb.readFlightInput(1.0 / 60.0).throttle);
+}
+
+test "handleEvent: numpad plus and minus ramp throttle" {
+    var kb = Keyboard.init();
+    var kp_plus_down = makeKeyEvent(c.SDL_EVENT_KEY_DOWN, c.SDLK_KP_PLUS, 0, false);
+    kb.handleEvent(&kp_plus_down);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), kb.readFlightInput(0.5).throttle, 0.01);
+
+    var kp_plus_up = makeKeyEvent(c.SDL_EVENT_KEY_UP, c.SDLK_KP_PLUS, 0, false);
+    kb.handleEvent(&kp_plus_up);
+    var kp_minus_down = makeKeyEvent(c.SDL_EVENT_KEY_DOWN, c.SDLK_KP_MINUS, 0, false);
+    kb.handleEvent(&kp_minus_down);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), kb.readFlightInput(0.25).throttle, 0.01);
 }

@@ -118,6 +118,14 @@ pub const Framebuffer = struct {
         }
     }
 
+    /// Fill an axis-aligned rectangle `(x, y, w, h)` with a single palette index (clipped to bounds).
+    pub fn fillRect(self: *Framebuffer, x: u16, y: u16, w: u16, h: u16, color_index: u8) void {
+        if (w == 0 or h == 0 or x >= WIDTH or y >= HEIGHT) return;
+        const x2: i32 = @min(@as(i32, WIDTH) - 1, @as(i32, x) + @as(i32, w) - 1);
+        const y2: i32 = @min(@as(i32, HEIGHT) - 1, @as(i32, y) + @as(i32, h) - 1);
+        self.clearRect(color_index, .{ .x1 = @intCast(x), .y1 = @intCast(y), .x2 = x2, .y2 = y2 });
+    }
+
     /// Copy pixels inside an inclusive ClipRect from `src` into `self`.
     pub fn copyRectFrom(self: *Framebuffer, src: *const Framebuffer, clip: ClipRect) void {
         const b = clip.clamped() orelse return;

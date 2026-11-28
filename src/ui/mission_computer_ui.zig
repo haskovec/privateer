@@ -1,0 +1,542 @@
+//! Concourse Mission Computer UI screen for Wing Commander: Privateer.
+//!
+//! Renders the authentic "First Sector Mission Machine" (OPTIONS.IFF Entry 58):
+//!   - Background: OPTSHPS.PAK[2] with OPTPALS.PAK[2]
+//!   - Top animated status lights: OPTSHPS.PAK[191] at (52, 2)
+//!   - Mission briefings parsed from MISNTEXT.IFF (FORM:MISN) with token expansion
+//!     ($CL client, $DB destination base, $DS system, $EN enemy, $CG cargo, $NN navs, $PY pay)
+//!   - Interactive console controls:
+//!       Previous Mission (Left Arrow):  (54, 151)  - (86, 175)
+//!       Next Mission (Right Arrow):     (92, 151)  - (123, 175)
+//!       Accept Mission ("Accept"):      (131, 151) - (168, 175)
+//!       Scan / Refresh (Handprint):     (175, 149) - (271, 177)
+//!       Exit (bottom strip):            (0, 179)   - (319, 199)
+
+const std = @import("std");
+const iff = @import("../formats/iff.zig");
+const pak = @import("../formats/pak.zig");
+const pal = @import("../formats/pal.zig");
+const sprite_mod = @import("../formats/sprite.zig");
+const scene_renderer = @import("../render/scene_renderer.zig");
+const framebuffer_mod = @import("../render/framebuffer.zig");
+const text_mod = @import("../render/text.zig");
+const options_scene = @import("../game/options_scene.zig");
+const sdl_raw = @import("../sdl.zig").raw;
+
+pub const MISNTEXT_IFF = "MISNTEXT.IFF";
+pub const BG_RESOURCE_ID: usize = 2;
+pub const LIGHTS_RESOURCE_ID: usize = 191;
+pub const PALETTE_ID: usize = 2;
+pub const MAX_ACTIVE_MISSIONS: usize = 4;
+pub const MAX_OFFERED_MISSIONS: usize = 6;
+
+pub const ActionResult = enum {
+    none,
+    exit,
+};
+
+pub const MissionOffer = struct {
+    title: [32]u8 = @splat(0),
+    title_len: usize = 0,
+    briefing: [256]u8 = @splat(0),
+    briefing_len: usize = 0,
+    reward: i32 = 1500,
+    accepted: bool = false,
+
+    pub fn titleSlice(self: *const MissionOffer) []const u8 {
+        return self.title[0..self.title_len];
+    }
+
+    pub fn briefingSlice(self: *const MissionOffer) []const u8 {
+        return self.briefing[0..self.briefing_len];
+    }
+};
+
+pub const MissionComputerUI = struct {
+    offers: [MAX_OFFERED_MISSIONS]MissionOffer = undefined,
+    offer_count: usize = 0,
+    selected_idx: usize = 0,
+    active_missions: [MAX_ACTIVE_MISSIONS]MissionOffer = undefined,
+    active_count: usize = 0,
+    status_msg: [48]u8 = @splat(0),
+    status_len: usize = 0,
+    status_timer: u32 = 0,
+    anim_frame: usize = 0,
+    anim_accum: u32 = 0,
+
+    // Visual assets (owned)
+    bg: ?sprite_mod.Sprite = null,
+    lights_frames: []sprite_mod.Sprite = &.{},
+    palette: ?pal.Palette = null,
+    allocator: std.mem.Allocator,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        misntext_data: ?[]const u8,
+        optshps_pak: *const pak.PakFile,
+        optpals_pak: *const pak.PakFile,
+        active: []const MissionOffer,
+        seed: u64,
+    ) !MissionComputerUI {
+        var bg: ?sprite_mod.Sprite = null;
+        if (optshps_pak.getResource(BG_RESOURCE_ID)) |res| {
+            if (scene_renderer.parseScenePack(allocator, res)) |pack_val| {
+                var pack = pack_val;
+                defer pack.deinit();
+                bg = pack.decodeSprite(allocator, 0) catch null;
+            } else |_| {}
+        } else |_| {}
+        errdefer if (bg) |*s| s.deinit();
+
+        var lights: std.ArrayListUnmanaged(sprite_mod.Sprite) = .empty;
+        errdefer {
+            for (lights.items) |*s| s.deinit();
+            lights.deinit(allocator);
+        }
+        if (optshps_pak.getResource(LIGHTS_RESOURCE_ID)) |res| {
+            if (scene_renderer.parseScenePack(allocator, res)) |pack_val| {
+                var pack = pack_val;
+                defer pack.deinit();
+                for (0..pack.spriteCount()) |fi| {
+                    if (pack.decodeSprite(allocator, fi)) |spr| {
+                        lights.append(allocator, spr) catch {
+                            var s = spr;
+                            s.deinit();
+                        };
+                    } else |_| {}
+                }
+            } else |_| {}
+        } else |_| {}
+
+        var palette: ?pal.Palette = null;
+        if (optpals_pak.getResource(PALETTE_ID)) |pal_res| {
+            if (pal_res.len == pal.PAL_FILE_SIZE) {
+                palette = pal.parse(pal_res) catch null;
+            }
+        } else |_| {}
+
+        var ui = MissionComputerUI{
+            .bg = bg,
+            .lights_frames = lights.toOwnedSlice(allocator) catch &.{},
+            .palette = palette,
+            .allocator = allocator,
+        };
+        const n_active = @min(active.len, MAX_ACTIVE_MISSIONS);
+        for (0..n_active) |i| {
+            ui.active_missions[i] = active[i];
+            ui.active_missions[i].accepted = true;
+        }
+        ui.active_count = n_active;
+        ui.populateOffers(misntext_data, seed);
+        return ui;
+    }
+
+    pub fn activeMissions(self: *const MissionComputerUI) []const MissionOffer {
+        return self.active_missions[0..self.active_count];
+    }
+
+    pub fn deinit(self: *MissionComputerUI) void {
+        if (self.bg) |*s| s.deinit();
+        for (self.lights_frames) |*s| s.deinit();
+        if (self.lights_frames.len > 0) self.allocator.free(self.lights_frames);
+    }
+
+    fn setStatus(self: *MissionComputerUI, msg: []const u8) void {
+        const n = @min(msg.len, self.status_msg.len);
+        @memcpy(self.status_msg[0..n], msg[0..n]);
+        self.status_len = n;
+        self.status_timer = 150;
+    }
+
+    pub fn statusText(self: *const MissionComputerUI) []const u8 {
+        return self.status_msg[0..self.status_len];
+    }
+
+    /// Generate offered missions from MISNTEXT.IFF templates (with safe fallback),
+    /// preserving any already-accepted active missions at the front of the list.
+    pub fn populateOffers(self: *MissionComputerUI, misntext_data: ?[]const u8, seed: u64) void {
+        const preserved = @min(self.active_count, MAX_ACTIVE_MISSIONS);
+        for (0..preserved) |i| {
+            self.offers[i] = self.active_missions[i];
+            self.offers[i].accepted = true;
+        }
+        self.offer_count = preserved;
+        self.selected_idx = 0;
+
+        const Spec = struct { form: [4]u8, title: []const u8, reward_base: i32 };
+        const specs = [_]Spec{
+            .{ .form = "PTRL".*, .title = "PATROL MISSION", .reward_base = 1200 },
+            .{ .form = "CRGO".*, .title = "CARGO MISSION", .reward_base = 1800 },
+            .{ .form = "ATAK".*, .title = "ATTACK MISSION", .reward_base = 2500 },
+            .{ .form = "BNTY".*, .title = "BOUNTY MISSION", .reward_base = 3200 },
+        };
+
+        var root_opt: ?iff.Chunk = if (misntext_data) |md| iff.parseFile(self.allocator, md) catch null else null;
+        defer if (root_opt) |*r| r.deinit();
+
+        const clients = [_][]const u8{ "Troy Mining Corp", "The Merchants Guild", "Gemini Militia", "Confed Navy" };
+        const systems = [_][]const u8{ "Troy", "Palan", "Junction", "Pentonville" };
+        const bases = [_][]const u8{ "Helen", "Hector", "Achilles", "Basra" };
+        const enemies = [_][]const u8{ "pirate", "retro", "Kilrathi", "pirate" };
+        const cargos = [_][]const u8{ "Grain", "Iron", "Tungsten", "Mining Equip." };
+
+        var rng: u64 = seed ^ 0x9E37_79B9_7F4A_7C15;
+        for (specs, 0..) |sp, i| {
+            if (self.offer_count >= MAX_OFFERED_MISSIONS) break;
+            rng = rng *% 6364136223846793005 +% 1442695040888963407;
+            const pick: usize = @intCast((rng >> 32) & 0xFFFF);
+
+            const reward: i32 = sp.reward_base + @as(i32, @intCast((pick % 8) * 250));
+            const raw_tpl = findMissionCopy(root_opt, sp.form, pick) orelse switch (i) {
+                0 => "Patrol $NN nav points in the $DS system. Watch for $EN raiders. Pays $PY credits.",
+                1 => "$CL seeks pilot to deliver $CG to $DB in the $DS system. Pays $PY credits.",
+                2 => "Clear $EN ships from Nav $DN in the $DS system. Pays $PY credits.",
+                else => "$CL offers $PY credits for the elimination of a rogue $EN in the $DS system.",
+            };
+
+            var offer = MissionOffer{ .reward = reward };
+            const tlen = @min(sp.title.len, offer.title.len);
+            @memcpy(offer.title[0..tlen], sp.title[0..tlen]);
+            offer.title_len = tlen;
+
+            var pay_buf: [16]u8 = undefined;
+            const pay_str = std.fmt.bufPrint(&pay_buf, "{d}", .{reward}) catch "2000";
+            var nav_buf: [8]u8 = undefined;
+            const nav_str = std.fmt.bufPrint(&nav_buf, "{d}", .{2 + (pick % 3)}) catch "3";
+
+            offer.briefing_len = expandTokens(
+                raw_tpl,
+                &offer.briefing,
+                clients[(pick + i) % clients.len],
+                bases[(pick + i) % bases.len],
+                systems[(pick + i) % systems.len],
+                enemies[(pick + i) % enemies.len],
+                cargos[(pick + i) % cargos.len],
+                nav_str,
+                pay_str,
+            );
+            self.offers[self.offer_count] = offer;
+            self.offer_count += 1;
+        }
+    }
+
+    pub fn acceptSelected(self: *MissionComputerUI) bool {
+        if (self.offer_count == 0) {
+            self.setStatus("No missions available");
+            return false;
+        }
+        if (self.active_count >= MAX_ACTIVE_MISSIONS) {
+            self.setStatus("Mission computer full (max 4)");
+            return false;
+        }
+        if (self.offers[self.selected_idx].accepted) {
+            self.setStatus("Already accepted");
+            return false;
+        }
+        self.offers[self.selected_idx].accepted = true;
+        self.active_missions[self.active_count] = self.offers[self.selected_idx];
+        self.active_count += 1;
+        self.setStatus("Mission accepted. Thank you.");
+        return true;
+    }
+
+    pub fn hoverLabel(self: *const MissionComputerUI, mx: i16, my: i16) []const u8 {
+        _ = self;
+        if (my >= 179 and my <= 199) return "Exit";
+        if (mx >= 54 and mx <= 86 and my >= 151 and my <= 175) return "Previous Mission";
+        if (mx >= 92 and mx <= 123 and my >= 151 and my <= 175) return "Next Mission";
+        if (mx >= 131 and mx <= 168 and my >= 151 and my <= 175) return "Accept Mission";
+        if (mx >= 175 and mx <= 271 and my >= 149 and my <= 177) return "Activate Computer";
+        return "";
+    }
+
+    pub fn handleKey(self: *MissionComputerUI, key: u32) ActionResult {
+        if (key == sdl_raw.SDLK_ESCAPE) return .exit;
+        if (self.offer_count == 0) return .none;
+
+        if (key == sdl_raw.SDLK_LEFT or key == sdl_raw.SDLK_UP) {
+            self.selected_idx = if (self.selected_idx == 0) self.offer_count - 1 else self.selected_idx - 1;
+        } else if (key == sdl_raw.SDLK_RIGHT or key == sdl_raw.SDLK_DOWN) {
+            self.selected_idx = (self.selected_idx + 1) % self.offer_count;
+        } else if (key == sdl_raw.SDLK_RETURN or key == sdl_raw.SDLK_KP_ENTER or key == sdl_raw.SDLK_SPACE or key == sdl_raw.SDLK_A) {
+            _ = self.acceptSelected();
+        }
+        return .none;
+    }
+
+    pub fn handleClick(self: *MissionComputerUI, mx: i16, my: i16, misntext_data: ?[]const u8, seed: u64) ActionResult {
+        if (my >= 179 and my <= 199) return .exit;
+        if (self.offer_count > 0) {
+            if (mx >= 54 and mx <= 86 and my >= 151 and my <= 175) {
+                self.selected_idx = if (self.selected_idx == 0) self.offer_count - 1 else self.selected_idx - 1;
+                return .none;
+            }
+            if (mx >= 92 and mx <= 123 and my >= 151 and my <= 175) {
+                self.selected_idx = (self.selected_idx + 1) % self.offer_count;
+                return .none;
+            }
+            if (mx >= 131 and mx <= 168 and my >= 151 and my <= 175) {
+                _ = self.acceptSelected();
+                return .none;
+            }
+        }
+        if (mx >= 175 and mx <= 271 and my >= 149 and my <= 177) {
+            self.populateOffers(misntext_data, seed);
+            self.setStatus("Scanning Gemini Sector...");
+            return .none;
+        }
+        return .none;
+    }
+
+    pub fn tick(self: *MissionComputerUI) void {
+        if (self.status_timer > 0) {
+            self.status_timer -= 1;
+            if (self.status_timer == 0) self.status_len = 0;
+        }
+        if (self.lights_frames.len > 1) {
+            self.anim_accum += 1;
+            if (self.anim_accum >= 6) {
+                self.anim_accum = 0;
+                self.anim_frame = (self.anim_frame + 1) % self.lights_frames.len;
+            }
+        }
+    }
+
+    pub fn render(
+        self: *const MissionComputerUI,
+        fb: *framebuffer_mod.Framebuffer,
+        palette: *const pal.Palette,
+        small_font: ?*const text_mod.Font,
+        opt_font: ?*const text_mod.Font,
+        cursor: ?sprite_mod.Sprite,
+        mx: i16,
+        my: i16,
+    ) void {
+        fb.clear(0);
+        if (self.bg) |bg| fb.blitSprite(bg, 0, 0);
+        if (self.lights_frames.len > 0) {
+            fb.blitSprite(self.lights_frames[self.anim_frame], 52, 2);
+        }
+
+        // Render mission briefing inside the glowing green scanline CRT (58, 32)-(208, 128)
+        const ink_dark = options_scene.findDarkestColor(palette);
+        const ink_accent = findDarkGreen(palette);
+
+        if (small_font) |font| {
+            var hdr_buf: [48]u8 = undefined;
+            const hdr = std.fmt.bufPrint(
+                &hdr_buf,
+                "Mission {d} of {d}   Active: {d}",
+                .{ if (self.offer_count > 0) self.selected_idx + 1 else 0, self.offer_count, self.active_count },
+            ) catch "";
+            _ = font.drawTextColored(fb, 58, 33, hdr, ink_dark);
+            fb.fillRect(58, 41, 150, 1, ink_dark);
+
+            if (self.offer_count > 0) {
+                const offer = &self.offers[self.selected_idx];
+                _ = font.drawTextColored(fb, 58, 46, offer.titleSlice(), ink_dark);
+
+                const pay_str = std.fmt.bufPrint(&hdr_buf, "Reward: {d} credits{s}", .{
+                    offer.reward,
+                    if (offer.accepted) " [ACCEPTED]" else "",
+                }) catch "";
+                _ = font.drawTextColored(fb, 58, 55, pay_str, ink_accent);
+
+                drawWrapped(fb, font, 58, 67, 150, 126, offer.briefingSlice(), ink_dark);
+            } else {
+                _ = font.drawTextColored(fb, 58, 60, "No missions currently available.", ink_dark);
+            }
+        }
+
+        // Status banner or hover label at bottom
+        if (self.status_len > 0) {
+            if (opt_font) |font| {
+                options_scene.renderHoverLabel(fb, font, palette, self.statusText());
+            }
+        } else {
+            const lbl = self.hoverLabel(mx, my);
+            if (lbl.len > 0) {
+                if (opt_font) |font| {
+                    options_scene.renderHoverLabel(fb, font, palette, lbl);
+                }
+            }
+        }
+
+        if (mx >= 0 and mx < framebuffer_mod.WIDTH and my >= 0 and my < framebuffer_mod.HEIGHT) {
+            if (cursor) |c| {
+                options_scene.renderCrosshair(fb, c, palette, mx, my);
+            }
+        }
+    }
+};
+
+fn findMissionCopy(root_opt: ?iff.Chunk, form_tag: [4]u8, pick: usize) ?[]const u8 {
+    const root = root_opt orelse return null;
+    for (root.children) |child| {
+        if (!child.isContainer()) continue;
+        const ft = child.form_type orelse continue;
+        if (!std.mem.eql(u8, &ft, &form_tag)) continue;
+
+        var copy_count: usize = 0;
+        for (child.children) |sc| {
+            if (!sc.isContainer() and std.mem.eql(u8, &sc.tag, "COPY")) copy_count += 1;
+        }
+        if (copy_count == 0) return null;
+        const target = pick % copy_count;
+        var seen: usize = 0;
+        for (child.children) |sc| {
+            if (!sc.isContainer() and std.mem.eql(u8, &sc.tag, "COPY")) {
+                if (seen == target) {
+                    const end = std.mem.indexOfScalar(u8, sc.data, 0) orelse sc.data.len;
+                    return sc.data[0..end];
+                }
+                seen += 1;
+            }
+        }
+    }
+    return null;
+}
+
+fn expandTokens(
+    tpl: []const u8,
+    out: []u8,
+    client: []const u8,
+    base: []const u8,
+    system: []const u8,
+    enemy: []const u8,
+    cargo: []const u8,
+    navs: []const u8,
+    pay: []const u8,
+) usize {
+    var w: usize = 0;
+    var i: usize = 0;
+    while (i < tpl.len and w < out.len) {
+        if (tpl[i] == '$' and i + 2 < tpl.len) {
+            const code = tpl[i + 1 .. i + 3];
+            const rep: ?[]const u8 = if (std.mem.eql(u8, code, "CL"))
+                client
+            else if (std.mem.eql(u8, code, "DB"))
+                base
+            else if (std.mem.eql(u8, code, "DS") or std.mem.eql(u8, code, "DO"))
+                system
+            else if (std.mem.eql(u8, code, "EN"))
+                enemy
+            else if (std.mem.eql(u8, code, "CG"))
+                cargo
+            else if (std.mem.eql(u8, code, "NN") or std.mem.eql(u8, code, "DN"))
+                navs
+            else if (std.mem.eql(u8, code, "PY"))
+                pay
+            else
+                null;
+            if (rep) |r| {
+                const n = @min(r.len, out.len - w);
+                @memcpy(out[w .. w + n], r[0..n]);
+                w += n;
+                i += 3;
+                continue;
+            }
+        }
+        const ch = tpl[i];
+        out[w] = if (ch == '\r' or ch == '\n') ' ' else ch;
+        w += 1;
+        i += 1;
+    }
+    return w;
+}
+
+fn drawWrapped(
+    fb: *framebuffer_mod.Framebuffer,
+    font: *const text_mod.Font,
+    x: u16,
+    start_y: u16,
+    max_w: u16,
+    max_y: u16,
+    text: []const u8,
+    color: u8,
+) void {
+    const line_step: u16 = @max(font.line_height, 5) + 2;
+    var y = start_y;
+    var pos: usize = 0;
+    while (pos < text.len and y + font.line_height <= max_y) {
+        while (pos < text.len and text[pos] == ' ') pos += 1;
+        if (pos >= text.len) break;
+
+        var end = pos;
+        var last_fit = pos;
+        while (end < text.len) {
+            var word_end = end;
+            while (word_end < text.len and text[word_end] != ' ') word_end += 1;
+            const candidate = text[pos..word_end];
+            if (font.measureText(candidate) <= max_w) {
+                last_fit = word_end;
+                end = if (word_end < text.len) word_end + 1 else word_end;
+            } else {
+                if (last_fit == pos) {
+                    // Single word longer than line — force-fit characters
+                    var cend = pos + 1;
+                    while (cend < word_end and font.measureText(text[pos..cend]) <= max_w) cend += 1;
+                    last_fit = @max(pos + 1, cend - 1);
+                }
+                break;
+            }
+        }
+        _ = font.drawTextColored(fb, x, y, text[pos..last_fit], color);
+        pos = last_fit;
+        y += line_step;
+    }
+}
+
+fn findDarkGreen(palette: *const pal.Palette) u8 {
+    var best_idx: u8 = 0;
+    var best_dist: i32 = std.math.maxInt(i32);
+    for (0..pal.COLOR_COUNT) |i| {
+        const c = palette.colors[i];
+        const dr = @as(i32, c.r) - 10;
+        const dg = @as(i32, c.g) - 65;
+        const db = @as(i32, c.b) - 15;
+        const dist = dr * dr + dg * dg + db * db;
+        if (dist < best_dist) {
+            best_dist = dist;
+            best_idx = @intCast(i);
+        }
+    }
+    return best_idx;
+}
+
+// --- Tests ---
+
+test "MissionComputerUI browses, accepts up to max 4, and exits on bottom strip" {
+    var ui = MissionComputerUI{
+        .allocator = std.testing.allocator,
+    };
+    defer ui.deinit();
+
+    ui.populateOffers(null, 42);
+    try std.testing.expectEqual(@as(usize, 4), ui.offer_count);
+    try std.testing.expectEqual(@as(usize, 0), ui.selected_idx);
+
+    // Click right arrow -> mission 1
+    try std.testing.expectEqual(ActionResult.none, ui.handleClick(105, 160, null, 42));
+    try std.testing.expectEqual(@as(usize, 1), ui.selected_idx);
+
+    // Click Accept -> accepted
+    try std.testing.expectEqual(ActionResult.none, ui.handleClick(150, 160, null, 42));
+    try std.testing.expectEqual(@as(usize, 1), ui.active_count);
+    try std.testing.expect(ui.offers[1].accepted);
+    const accepted_reward = ui.offers[1].reward;
+    var accepted_title_buf: [32]u8 = undefined;
+    const accepted_title_len = ui.offers[1].title_len;
+    @memcpy(accepted_title_buf[0..accepted_title_len], ui.offers[1].titleSlice());
+
+    // Click Scan / Refresh (handprint 175..271, 149..177) -> accepted mission stays preserved!
+    try std.testing.expectEqual(ActionResult.none, ui.handleClick(220, 160, null, 999));
+    try std.testing.expectEqual(@as(usize, 1), ui.active_count);
+    try std.testing.expect(ui.offers[0].accepted);
+    try std.testing.expectEqual(accepted_reward, ui.offers[0].reward);
+    try std.testing.expectEqualStrings(accepted_title_buf[0..accepted_title_len], ui.offers[0].titleSlice());
+    try std.testing.expect(ui.offer_count > 1);
+
+    // Click bottom Exit strip -> .exit
+    try std.testing.expectEqual(ActionResult.exit, ui.handleClick(160, 190, null, 42));
+}

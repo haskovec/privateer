@@ -19,6 +19,12 @@ const movie_player_mod = privateer.movie_player;
 const opening_mod = privateer.opening;
 const movie_music_mod = privateer.movie_music;
 const quine_terminal_mod = privateer.quine_terminal;
+const commodity_exchange_ui_mod = privateer.commodity_exchange_ui;
+const mission_computer_ui_mod = privateer.mission_computer_ui;
+const bases_mod = privateer.bases;
+const tractor_cargo_mod = privateer.tractor_cargo;
+const cockpit_mod = privateer.cockpit;
+const space_flight_mod = privateer.space_flight;
 const save_game_mod = privateer.save_game;
 const shp_mod = privateer.shp;
 
@@ -44,15 +50,33 @@ const GameState = struct {
 
     // Scene system
     gameflow: scene_mod.GameFlow,
+    base_registry: ?bases_mod.BaseRegistry,
     options_archive: ?options_scene_mod.OptionsArchive,
     state_machine: game_state_mod.GameStateMachine,
 
     // Active OPTIONS.IFF animated base scene (layers, parked ship, palette, click regions)
     loaded_scene: ?options_scene_mod.LoadedScene,
-    // Hover label font (OPTFONT.SHP) and crosshair cursors (PNT.SHP sprites 0 & 1)
+    // Active base terminal overlays while landed
+    exchange_ui: ?commodity_exchange_ui_mod.CommodityExchangeUI,
+    mission_ui: ?mission_computer_ui_mod.MissionComputerUI,
+    active_missions: [mission_computer_ui_mod.MAX_ACTIVE_MISSIONS]mission_computer_ui_mod.MissionOffer,
+    active_mission_count: usize,
+    // Hover label font (OPTFONT.SHP), crisp 7x8 terminal font (CONVFONT.SHP),
+    // compact briefing font (MSSGFONT.SHP), cockpit font (PRIVFNT.SHP), cursors
     opt_font: ?text_mod.Font,
+    conv_font: ?text_mod.Font,
+    comm_font: ?text_mod.Font,
+    hud_font: ?text_mod.Font,
     cursor_hover: ?sprite_mod.Sprite,
     cursor_idle: ?sprite_mod.Sprite,
+
+    // Active takeoff sequence and space flight controller
+    takeoff_seq: ?space_flight_mod.TakeoffSequence,
+    space_flight: ?space_flight_mod.SpaceFlight,
+
+    // Player live economy & cargo state
+    player_credits: i32,
+    player_cargo: tractor_cargo_mod.CargoHold,
 
     // Legacy fallback background/overlays/click regions (used only if OPTIONS.IFF is absent)
     current_bg: ?sprite_mod.Sprite,
@@ -86,6 +110,11 @@ const GameState = struct {
 
     fn deinit(self: *GameState) void {
         if (self.movie_player) |*mp| mp.deinit();
+        if (self.takeoff_seq) |*ts| ts.deinit();
+        if (self.space_flight) |*sf| sf.deinit();
+        if (self.exchange_ui) |*ex| ex.deinit();
+        if (self.mission_ui) |*mu| mu.deinit();
+        if (self.base_registry) |*br| br.deinit();
         if (self.loaded_scene) |*ls| {
             ls.deinit();
         }
@@ -93,6 +122,15 @@ const GameState = struct {
             oa.deinit();
         }
         if (self.opt_font) |*f| {
+            f.deinit();
+        }
+        if (self.conv_font) |*f| {
+            f.deinit();
+        }
+        if (self.comm_font) |*f| {
+            f.deinit();
+        }
+        if (self.hud_font) |*f| {
             f.deinit();
         }
         if (self.cursor_hover) |*s| {
@@ -413,6 +451,8 @@ fn update(state_ptr: *anyopaque) void {
         .title => updateTitle(state),
         .registration => updateRegistration(state),
         .landed => updateLanded(state),
+        .animation => updateAnimation(state),
+        .space_flight => updateSpaceFlight(state),
         .conversation => updateConversation(state),
         else => updateDefault(state),
     }
@@ -619,6 +659,9 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
     save.current_base = 0; // Achilles
     save.state = .landed;
     state.current_save = save;
+    state.player_credits = save.credits;
+    state.player_cargo = tractor_cargo_mod.CargoHold.init(20); // Tarsus base cargo capacity
+    state.active_mission_count = 0;
 
     state.quine_terminal = null;
     state.state_machine.transition(.loading) catch return;
@@ -633,8 +676,327 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
     });
 }
 
+fn openCommodityExchange(state: *GameState) void {
+    if (state.exchange_ui) |*ex| {
+        ex.deinit();
+        state.exchange_ui = null;
+    }
+
+    const comod_entry = state.tre_index.findEntry(commodity_exchange_ui_mod.COMODTYP_IFF) orelse return;
+    const comod_data = tre.extractFileData(state.tre_data, comod_entry.offset, comod_entry.size) catch return;
+
+    const commstuf_data: ?[]const u8 = if (state.tre_index.findEntry(commodity_exchange_ui_mod.COMMSTUF_IFF)) |ce|
+        tre.extractFileData(state.tre_data, ce.offset, ce.size) catch null
+    else
+        null;
+
+    const optshps_entry = state.tre_index.findEntry(room_assets.OPTSHPS_PAK) orelse return;
+    const optshps_data = tre.extractFileData(state.tre_data, optshps_entry.offset, optshps_entry.size) catch return;
+    var optshps_pak = pak.parse(state.allocator, optshps_data) catch return;
+    defer optshps_pak.deinit();
+
+    const optpals_entry = state.tre_index.findEntry(room_assets.OPTPALS_PAK) orelse return;
+    const optpals_data = tre.extractFileData(state.tre_data, optpals_entry.offset, optpals_entry.size) catch return;
+    var optpals_pak = pak.parse(state.allocator, optpals_data) catch return;
+    defer optpals_pak.deinit();
+
+    // Determine current base type ID from BASES.IFF (Achilles = base 0, base_type = 3)
+    const base_idx: u8 = if (state.current_save) |sv| sv.current_base else 0;
+    const base_type_id: i16 = if (state.base_registry) |reg|
+        if (reg.findByIndex(base_idx)) |b| @as(i16, b.base_type) else 3
+    else
+        3;
+
+    const ui = commodity_exchange_ui_mod.CommodityExchangeUI.init(
+        state.allocator,
+        base_type_id,
+        comod_data,
+        commstuf_data,
+        &optshps_pak,
+        &optpals_pak,
+    ) catch |err| {
+        std.debug.print("Failed to open Commodity Exchange: {}\n", .{err});
+        return;
+    };
+    if (ui.palette) |p| state.palette = p;
+    state.exchange_ui = ui;
+    std.debug.print("Commodity Exchange opened (base={d}, type={d})\n", .{ base_idx, base_type_id });
+}
+
+fn openMissionComputer(state: *GameState) void {
+    if (state.mission_ui) |*mu| {
+        mu.deinit();
+        state.mission_ui = null;
+    }
+
+    const optshps_entry = state.tre_index.findEntry(room_assets.OPTSHPS_PAK) orelse return;
+    const optshps_data = tre.extractFileData(state.tre_data, optshps_entry.offset, optshps_entry.size) catch return;
+    var optshps_pak = pak.parse(state.allocator, optshps_data) catch return;
+    defer optshps_pak.deinit();
+
+    const optpals_entry = state.tre_index.findEntry(room_assets.OPTPALS_PAK) orelse return;
+    const optpals_data = tre.extractFileData(state.tre_data, optpals_entry.offset, optpals_entry.size) catch return;
+    var optpals_pak = pak.parse(state.allocator, optpals_data) catch return;
+    defer optpals_pak.deinit();
+
+    const misntext_data: ?[]const u8 = if (state.tre_index.findEntry(mission_computer_ui_mod.MISNTEXT_IFF)) |me|
+        tre.extractFileData(state.tre_data, me.offset, me.size) catch null
+    else
+        null;
+
+    const ui = mission_computer_ui_mod.MissionComputerUI.init(
+        state.allocator,
+        misntext_data,
+        &optshps_pak,
+        &optpals_pak,
+        state.active_missions[0..state.active_mission_count],
+        state.frame_count + 1,
+    ) catch |err| {
+        std.debug.print("Failed to open Mission Computer: {}\n", .{err});
+        return;
+    };
+    if (ui.palette) |p| state.palette = p;
+    state.mission_ui = ui;
+    std.debug.print("Mission Computer opened ({d} missions offered)\n", .{ui.offer_count});
+}
+
+fn startLaunch(state: *GameState) void {
+    if (state.takeoff_seq) |*ts| {
+        ts.deinit();
+        state.takeoff_seq = null;
+    }
+
+    // Play authentic TAKEOFFS.PAK + LTOBASES.PAK takeoff sequence, then transition to space flight
+    if (state.tre_index.findEntry(space_flight_mod.TAKEOFFS_PAK)) |t_entry| {
+        if (tre.extractFileData(state.tre_data, t_entry.offset, t_entry.size)) |t_data| {
+            const l_data: ?[]const u8 = if (state.tre_index.findEntry(space_flight_mod.LTOBASES_PAK)) |l_entry|
+                tre.extractFileData(state.tre_data, l_entry.offset, l_entry.size) catch null
+            else
+                null;
+            const ship_id: u16 = if (state.current_save) |sv| sv.current_ship_id else 0;
+            const base_idx: u8 = if (state.current_save) |sv| sv.current_base else 0;
+            const base_type: u8 = if (state.base_registry) |reg|
+                if (reg.findByIndex(base_idx)) |b| b.base_type else 3
+            else
+                3;
+            if (space_flight_mod.TakeoffSequence.init(state.allocator, t_data, l_data, ship_id, base_type)) |seq| {
+                state.takeoff_seq = seq;
+                std.debug.print("Launch takeoff sequence started (ship={d}, base_type={d})\n", .{ ship_id, base_type });
+                return;
+            } else |_| {}
+        } else |_| {}
+    }
+
+    enterSpaceFlight(state);
+}
+
+fn enterSpaceFlight(state: *GameState) void {
+    state.state_machine.completeAnimation(.space_flight) catch {};
+
+    if (state.space_flight) |*sf| {
+        sf.deinit();
+        state.space_flight = null;
+    }
+
+    const ship_id: u16 = if (state.current_save) |sv| sv.current_ship_id else 0;
+    const ship_type = space_flight_mod.SpaceFlight.shipTypeFromId(ship_id);
+
+    // Load SPACE.PAL
+    var space_pal = state.main_palette;
+    if (state.tre_index.findEntry(space_flight_mod.SPACE_PAL)) |pal_entry| {
+        if (tre.extractFileData(state.tre_data, pal_entry.offset, pal_entry.size)) |pal_data| {
+            space_pal = pal.parse(pal_data) catch state.main_palette;
+        } else |_| {}
+    }
+
+    // Load ship cockpit (CLUNKCK.IFF for Tarsus, etc.)
+    var cockpit_data: ?cockpit_mod.CockpitData = null;
+    if (state.tre_index.findEntry(ship_type.iffFilename())) |ck_entry| {
+        if (tre.extractFileData(state.tre_data, ck_entry.offset, ck_entry.size)) |ck_bytes| {
+            cockpit_data = cockpit_mod.parseCockpitIff(state.allocator, ck_bytes) catch null;
+        } else |_| {}
+    }
+
+    const base_idx: u8 = if (state.current_save) |sv| sv.current_base else 0;
+    const base_name: []const u8 = if (state.base_registry) |reg|
+        if (reg.findByIndex(base_idx)) |b| b.name else "ACHILLES"
+    else
+        "ACHILLES";
+
+    state.palette = space_pal;
+    state.space_flight = space_flight_mod.SpaceFlight.init(
+        ship_id,
+        cockpit_data,
+        space_pal,
+        "TROY SYSTEM",
+        base_name,
+    );
+    state.window.keyboard.setThrottle(state.space_flight.?.flight.throttle);
+    std.debug.print("Entered space flight ({s}, cockpit={})\n", .{
+        ship_type.iffFilename(),
+        state.space_flight.?.cockpit != null,
+    });
+}
+
+fn updateAnimation(state: *GameState) void {
+    var ts = &(state.takeoff_seq orelse {
+        enterSpaceFlight(state);
+        return;
+    });
+
+    // Allow Escape, Space, Enter, or click to skip takeoff animation directly to space flight
+    if (state.window.key_pressed == privateer.sdl.raw.SDLK_ESCAPE or
+        state.window.key_pressed == privateer.sdl.raw.SDLK_SPACE or
+        state.window.key_pressed == privateer.sdl.raw.SDLK_RETURN or
+        state.window.mouse_clicked)
+    {
+        ts.skip();
+    }
+
+    ts.update();
+    ts.render(&state.fb);
+    state.fb.applyPalette(&ts.palette);
+    state.fb.presentWithMode(
+        state.renderer,
+        @intCast(state.window.width),
+        @intCast(state.window.height),
+        state.viewport_mode,
+    );
+
+    if (ts.done) {
+        ts.deinit();
+        state.takeoff_seq = null;
+        enterSpaceFlight(state);
+    }
+}
+
+fn updateSpaceFlight(state: *GameState) void {
+    const sf = if (state.space_flight) |*s| s else {
+        enterSpaceFlight(state);
+        return;
+    };
+
+    // Process discrete keys (F1-F4 views, throttle presets, L/ESC land back at base)
+    for (state.window.keyEvents()) |ev| {
+        if (sf.handleKey(ev.key) == .land_at_base) {
+            sf.deinit();
+            state.space_flight = null;
+            state.state_machine.transition(.landed) catch return;
+            const base_idx: u8 = if (state.current_save) |sv| sv.current_base else 0;
+            if (state.gameflow.findRoom(base_idx) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
+                if (room.initialSceneId()) |entry_scene| {
+                    loadLandingScene(state, room.info, entry_scene);
+                }
+            }
+            return;
+        }
+    }
+
+    const dt: f32 = 1.0 / @as(f32, @floatFromInt(privateer.window.TARGET_FPS));
+    const input = state.window.getFlightInput();
+    sf.update(input, dt);
+
+    const font_ptr: ?*const text_mod.Font = if (state.hud_font) |*f| f else if (state.quine_font) |*f| f else null;
+    sf.render(&state.fb, font_ptr);
+    state.fb.applyPalette(&sf.palette);
+    state.fb.presentWithMode(
+        state.renderer,
+        @intCast(state.window.width),
+        @intCast(state.window.height),
+        state.viewport_mode,
+    );
+}
+
 fn updateLanded(state: *GameState) void {
     const fb_pos = windowToFb(state.window, state.window.mouse_x, state.window.mouse_y, state.viewport_mode);
+
+    // If Mission Computer terminal is open, handle & render it on top of the landed state
+    if (state.mission_ui) |*mu| {
+        mu.tick();
+        var should_exit = false;
+        for (state.window.keyEvents()) |ev| {
+            if (mu.handleKey(ev.key) == .exit) {
+                should_exit = true;
+                break;
+            }
+        }
+        if (!should_exit and state.window.mouse_clicked) {
+            const misntext_data: ?[]const u8 = if (state.tre_index.findEntry(mission_computer_ui_mod.MISNTEXT_IFF)) |me|
+                tre.extractFileData(state.tre_data, me.offset, me.size) catch null
+            else
+                null;
+            if (mu.handleClick(fb_pos.x, fb_pos.y, misntext_data, state.frame_count + 1) == .exit) {
+                should_exit = true;
+            }
+        }
+        const accepted = mu.activeMissions();
+        @memcpy(state.active_missions[0..accepted.len], accepted);
+        state.active_mission_count = accepted.len;
+        if (should_exit) {
+            mu.deinit();
+            state.mission_ui = null;
+            if (state.loaded_scene) |ls| {
+                if (ls.palette) |p| state.palette = p;
+            }
+            return;
+        }
+
+        const small_font: ?*const text_mod.Font = if (state.comm_font) |*f| f else if (state.hud_font) |*f| f else null;
+        const opt_font: ?*const text_mod.Font = if (state.opt_font) |*f| f else null;
+        const is_hover = mu.hoverLabel(fb_pos.x, fb_pos.y).len > 0;
+        const cursor = if (is_hover) state.cursor_hover orelse state.cursor_idle else state.cursor_idle orelse state.cursor_hover;
+        mu.render(&state.fb, &state.palette, small_font, opt_font, cursor, fb_pos.x, fb_pos.y);
+        state.fb.applyPalette(&state.palette);
+        state.fb.presentWithMode(
+            state.renderer,
+            @intCast(state.window.width),
+            @intCast(state.window.height),
+            state.viewport_mode,
+        );
+        return;
+    }
+
+    // If Commodity Exchange terminal is open, handle & render it on top of the landed state
+    if (state.exchange_ui) |*ex| {
+        ex.tick();
+        var should_exit = false;
+        for (state.window.keyEvents()) |ev| {
+            if (ex.handleKey(ev.key, &state.player_credits, &state.player_cargo) == .exit) {
+                should_exit = true;
+                break;
+            }
+        }
+        if (!should_exit and state.window.mouse_clicked) {
+            if (ex.handleClick(fb_pos.x, fb_pos.y, &state.player_credits, &state.player_cargo) == .exit) {
+                should_exit = true;
+            }
+        }
+        if (state.current_save) |*sv| {
+            sv.credits = state.player_credits;
+        }
+        if (should_exit) {
+            ex.deinit();
+            state.exchange_ui = null;
+            if (state.loaded_scene) |ls| {
+                if (ls.palette) |p| state.palette = p;
+            }
+            return;
+        }
+
+        const small_font: ?*const text_mod.Font = if (state.conv_font) |*f| f else if (state.comm_font) |*f| f else if (state.hud_font) |*f| f else null;
+        const opt_font: ?*const text_mod.Font = if (state.opt_font) |*f| f else null;
+        const is_hover = ex.hoverLabel(fb_pos.x, fb_pos.y).len > 0;
+        const cursor = if (is_hover) state.cursor_hover orelse state.cursor_idle else state.cursor_idle orelse state.cursor_hover;
+        ex.render(&state.fb, &state.palette, small_font, opt_font, cursor, fb_pos.x, fb_pos.y, state.player_credits, &state.player_cargo);
+        state.fb.applyPalette(&state.palette);
+        state.fb.presentWithMode(
+            state.renderer,
+            @intCast(state.window.width),
+            @intCast(state.window.height),
+            state.viewport_mode,
+        );
+        return;
+    }
 
     // Advance scene animations and render current scene
     const active_regions: []const click_region.ClickRegion = if (state.loaded_scene) |*ls| blk: {
@@ -680,7 +1042,7 @@ fn updateLanded(state: *GameState) void {
         state.viewport_mode,
     );
 
-    // Handle mouse clicks for scene transitions
+    // Handle mouse clicks for scene transitions and base facilities
     if (state.window.mouse_clicked) {
         if (hovered) |result| {
             const action = state.state_machine.handleAction(result.region.action) catch return;
@@ -692,9 +1054,14 @@ fn updateLanded(state: *GameState) void {
                         loadLandingScene(state, rid, target);
                     }
                 },
+                .commodity_exchange => {
+                    openCommodityExchange(state);
+                },
+                .mission_computer => {
+                    openMissionComputer(state);
+                },
                 .launch, .takeoff => {
-                    // Transition to space (simplified — skip animation for now)
-                    state.state_machine.completeAnimation(.space_flight) catch {};
+                    startLaunch(state);
                 },
                 else => {},
             }
@@ -953,6 +1320,47 @@ fn initGameState(
         }
     }
 
+    // Load BASES.IFF for base names and economy base types
+    var base_registry: ?bases_mod.BaseRegistry = null;
+    if (tre_index.findEntry("BASES.IFF")) |b_entry| {
+        if (tre.extractFileData(tre_data, b_entry.offset, b_entry.size)) |b_data| {
+            base_registry = bases_mod.parseBases(allocator, b_data) catch null;
+        } else |_| {}
+    }
+
+    // Load CONVFONT.SHP for sharp 1-bit 7x8 Commodity Exchange terminal text
+    var conv_font: ?text_mod.Font = null;
+    if (tre_index.findEntry("CONVFONT.SHP")) |font_entry| {
+        const font_data = tre.extractFileData(tre_data, font_entry.offset, font_entry.size) catch null;
+        if (font_data) |fd| {
+            conv_font = text_mod.Font.load(allocator, fd, 0) catch null;
+            if (conv_font != null) {
+                std.debug.print("CONVFONT.SHP loaded ({d} glyphs)\n", .{conv_font.?.glyphCount()});
+            }
+        }
+    }
+
+    // Load MSSGFONT.SHP for compact 4x5 Mission Computer briefing text
+    var comm_font: ?text_mod.Font = null;
+    if (tre_index.findEntry("MSSGFONT.SHP")) |font_entry| {
+        const font_data = tre.extractFileData(tre_data, font_entry.offset, font_entry.size) catch null;
+        if (font_data) |fd| {
+            comm_font = text_mod.Font.load(allocator, fd, 0) catch null;
+        }
+    }
+
+    // Load PRIVFNT.SHP for small cockpit HUD text
+    var hud_font: ?text_mod.Font = null;
+    if (tre_index.findEntry(space_flight_mod.PRIVFNT_SHP)) |font_entry| {
+        const font_data = tre.extractFileData(tre_data, font_entry.offset, font_entry.size) catch null;
+        if (font_data) |fd| {
+            hud_font = text_mod.Font.load(allocator, fd, 0) catch null;
+            if (hud_font != null) {
+                std.debug.print("PRIVFNT.SHP loaded ({d} glyphs)\n", .{hud_font.?.glyphCount()});
+            }
+        }
+    }
+
     // Allocate GameState on the heap first so borrowed pointers (&state.fb,
     // &state.tre_index) given to MoviePlayer remain valid for its entire lifetime.
     const state = try allocator.create(GameState);
@@ -968,12 +1376,24 @@ fn initGameState(
         .window = win,
         .viewport_mode = cfg.settings.viewport_mode,
         .gameflow = gameflow,
+        .base_registry = base_registry,
         .options_archive = options_archive,
         .state_machine = game_state_mod.GameStateMachine.init(),
         .loaded_scene = null,
+        .exchange_ui = null,
+        .mission_ui = null,
+        .active_missions = undefined,
+        .active_mission_count = 0,
         .opt_font = opt_font,
+        .conv_font = conv_font,
+        .comm_font = comm_font,
+        .hud_font = hud_font,
         .cursor_hover = cursor_hover,
         .cursor_idle = cursor_idle,
+        .takeoff_seq = null,
+        .space_flight = null,
+        .player_credits = 10000,
+        .player_cargo = tractor_cargo_mod.CargoHold.init(20),
         .current_bg = null,
         .current_overlays = &.{},
         .click_regions = &.{},

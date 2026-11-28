@@ -67,6 +67,7 @@ pub const reputation = @import("economy/reputation.zig");
 
 // Flight systems
 pub const flight_physics = @import("flight/flight_physics.zig");
+pub const space_flight = @import("flight/space_flight.zig");
 pub const autopilot = @import("flight/autopilot.zig");
 pub const jump_drive = @import("flight/jump_drive.zig");
 
@@ -112,6 +113,8 @@ pub const keyboard = @import("input/keyboard.zig");
 pub const settings = @import("settings.zig");
 pub const options_menu = @import("ui/options_menu.zig");
 pub const quine_terminal = @import("ui/quine_terminal.zig");
+pub const commodity_exchange_ui = @import("ui/commodity_exchange_ui.zig");
+pub const mission_computer_ui = @import("ui/mission_computer_ui.zig");
 
 // Modding support
 pub const mod_loader = @import("modding/mod_loader.zig");

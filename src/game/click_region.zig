@@ -14,12 +14,12 @@
 //!   0x00 = no action (decorative sprite)
 //!   0x01 = scene transition (param = target scene ID)
 //!   0x0E = launch/takeoff sequence
-//!   0x18 = takeoff (initiate launch from base)
-//!   0x19 = conversation (bar patrons)
-//!   0x1A = conversation (bartender/fixer)
-//!   0x1B = ship dealer
+//!   0x18 = mission computer (concourse Mission Machine)
+//!   0x19 = conversation / Merchants' Guild computer
+//!   0x1A = conversation / Mercenaries' Guild computer
+//!   0x1B = ship dealer (repair & upgrade)
 //!   0x1C = commodity exchange
-//!   0x1E = equipment/upgrade dealer
+//!   0x1E = equipment/ship dealer (purchase ship)
 //!
 //! Longer EFCT data (>2 bytes) represents scripted sequences.
 
@@ -65,7 +65,7 @@ pub fn parseAction(efct: []const u8) Action {
         0x00 => .none,
         0x01 => .{ .scene_transition = param },
         0x0E => .launch,
-        0x18 => .takeoff,
+        0x18 => .mission_computer,
         0x19 => .{ .bar_conversation = param },
         0x1A => .{ .bartender_conversation = param },
         0x1B => .ship_dealer,
@@ -193,9 +193,9 @@ test "parseAction returns launch for action type 0x0E" {
     try std.testing.expect(action == .launch);
 }
 
-test "parseAction returns takeoff for action type 0x18" {
+test "parseAction returns mission_computer for action type 0x18" {
     const action = parseAction(&.{ 0x18, 0x00 });
-    try std.testing.expect(action == .takeoff);
+    try std.testing.expect(action == .mission_computer);
 }
 
 test "parseAction returns bar_conversation for action type 0x19" {
