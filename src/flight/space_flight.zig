@@ -272,26 +272,18 @@ pub const SpaceFlight = struct {
         };
     }
 
-    /// Process a discrete key press (view switching, landing, throttle presets).
+    /// Process a discrete key press (view switching F1-F4 matching original 1993 bindings, landing).
     pub fn handleKey(self: *SpaceFlight, key: u32) FlightAction {
         if (key == sdl_raw.SDLK_L or key == sdl_raw.SDLK_ESCAPE) {
             return .land_at_base;
         } else if (key == sdl_raw.SDLK_F1) {
             self.view_dir = .front;
         } else if (key == sdl_raw.SDLK_F2) {
-            self.view_dir = .right;
-        } else if (key == sdl_raw.SDLK_F3) {
-            self.view_dir = .back;
-        } else if (key == sdl_raw.SDLK_F4) {
             self.view_dir = .left;
-        } else if (key == sdl_raw.SDLK_BACKSPACE) {
-            self.flight.setThrottle(1.0);
-        } else if (key == sdl_raw.SDLK_BACKSLASH) {
-            self.flight.setThrottle(0.0);
-        } else if (key == sdl_raw.SDLK_EQUALS or key == sdl_raw.SDLK_KP_PLUS) {
-            self.flight.setThrottle(self.flight.throttle + 0.1);
-        } else if (key == sdl_raw.SDLK_MINUS or key == sdl_raw.SDLK_KP_MINUS) {
-            self.flight.setThrottle(self.flight.throttle - 0.1);
+        } else if (key == sdl_raw.SDLK_F3) {
+            self.view_dir = .right;
+        } else if (key == sdl_raw.SDLK_F4) {
+            self.view_dir = .back;
         }
         return .none;
     }
@@ -300,6 +292,7 @@ pub const SpaceFlight = struct {
     pub fn update(self: *SpaceFlight, input: joystick_mod.FlightInput, dt: f32) void {
         self.flight.applyYaw(input.yaw, dt);
         self.flight.applyPitch(input.pitch, dt);
+        self.flight.setThrottle(input.throttle);
         self.flight.afterburner_active = input.afterburner;
 
         // Smoothly steer velocity toward target speed along forward heading (Privateer arcade-Newtonian feel)
@@ -347,9 +340,9 @@ pub const SpaceFlight = struct {
         const rz = -rel.x * sy + rel.z * cy;
         const ry = rel.y;
 
-        // Rotate by -pitch around X
-        const cp = @cos(-pitch);
-        const sp = @sin(-pitch);
+        // Undo nose-up pitch (FlightState.forward has y = sin(pitch), z = cos(pitch))
+        const cp = @cos(pitch);
+        const sp = @sin(pitch);
         return .{
             .x = rx,
             .y = ry * cp - rz * sp,
@@ -615,4 +608,52 @@ test "SpaceFlight renders non-black starfield and responds to steering and landi
     try std.testing.expect(lit_pixels > 50);
 
     try std.testing.expectEqual(FlightAction.land_at_base, sf.handleKey(sdl_raw.SDLK_L));
+}
+
+test "SpaceFlight worldToCamera aligns flight.forward() with +Z for arbitrary yaw and pitch" {
+    const test_pal = pal.Palette{
+        .header = .{ 0, 0, 0, 0 },
+        .colors = @splat(.{ .r = 0, .g = 0, .b = 0 }),
+    };
+    var sf = SpaceFlight.init(0, null, test_pal, "TROY", "ACHILLES");
+    defer sf.deinit();
+
+    const cases = [_]struct { yaw: f32, pitch: f32 }{
+        .{ .yaw = 0.0, .pitch = 0.6 },
+        .{ .yaw = 0.0, .pitch = -0.5 },
+        .{ .yaw = 0.7, .pitch = 0.4 },
+        .{ .yaw = -1.2, .pitch = -0.35 },
+    };
+    for (cases) |tc| {
+        sf.flight.yaw = tc.yaw;
+        sf.flight.pitch = tc.pitch;
+        const fwd = sf.flight.forward();
+        const cam = sf.worldToCamera(fwd);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), cam.x, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), cam.y, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), cam.z, 1e-4);
+    }
+}
+
+test "SpaceFlight update applies continuous input.throttle and F1-F4 follow original bindings" {
+    const test_pal = pal.Palette{
+        .header = .{ 0, 0, 0, 0 },
+        .colors = @splat(.{ .r = 0, .g = 0, .b = 0 }),
+    };
+    var sf = SpaceFlight.init(0, null, test_pal, "TROY", "ACHILLES");
+    defer sf.deinit();
+
+    sf.update(.{ .throttle = 1.0 }, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), sf.flight.throttle, 1e-5);
+    sf.update(.{ .throttle = 0.0 }, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), sf.flight.throttle, 1e-5);
+
+    _ = sf.handleKey(sdl_raw.SDLK_F2);
+    try std.testing.expectEqual(cockpit_mod.ViewDirection.left, sf.view_dir);
+    _ = sf.handleKey(sdl_raw.SDLK_F3);
+    try std.testing.expectEqual(cockpit_mod.ViewDirection.right, sf.view_dir);
+    _ = sf.handleKey(sdl_raw.SDLK_F4);
+    try std.testing.expectEqual(cockpit_mod.ViewDirection.back, sf.view_dir);
+    _ = sf.handleKey(sdl_raw.SDLK_F1);
+    try std.testing.expectEqual(cockpit_mod.ViewDirection.front, sf.view_dir);
 }

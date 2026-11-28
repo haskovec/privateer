@@ -825,6 +825,7 @@ fn enterSpaceFlight(state: *GameState) void {
         "TROY SYSTEM",
         base_name,
     );
+    state.window.keyboard.setThrottle(state.space_flight.?.flight.throttle);
     std.debug.print("Entered space flight ({s}, cockpit={})\n", .{
         ship_type.iffFilename(),
         state.space_flight.?.cockpit != null,

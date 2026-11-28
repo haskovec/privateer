@@ -18,6 +18,94 @@ star systems. This project faithfully recreates that experience with enhanced gr
 - **Rendering:** 320x200 internal resolution upscaled via xBRZ/HQ4x to 1280x800+
 - **Tooling:** Python 3.13 (offline asset analysis and extraction scripts)
 
+## How to Play
+
+1. **Supply the original game data:** Point `PRIVATEER_DATA` (or `privateer.json`) to your legally purchased copy of *Wing Commander: Privateer* (`GAME.DAT` / `PRIV.TRE`). See [SETUP.md](SETUP.md).
+2. **Start a New Game:** Run `zig build run`. On the title screen, click **New Game** (or press `N`) and register your pilot name and callsign on the **Quine 4000** terminal. You begin on **Achilles** (an agricultural base in the **Troy** system) flying a starter **Tarsus** scout/merchant ship.
+3. **Explore the Base:** Move the crosshair over the scene to highlight hotspots and left-click to move between rooms:
+   - **Landing Pad:** Click your ship (**Launch**) to take off into space, or enter the **Main Concourse**.
+   - **Main Concourse:** Central hub leading to the **Commodity Exchange** (buy low, sell high across different base types), **Mission Computer** (accept patrol, cargo, scout, and bounty contracts for credits), **Bar** (rumors and plot fixers), **Ship Dealer** (repair hull/armor, upgrade gear, or buy a new ship), and guild terminals.
+4. **Fly, Trade, and Fight in Space:** Once launched, open the **Nav Map** (`N`) to pick a destination (base, nav point, or jump point), engage **Autopilot** (`A`) to travel between nav points, and activate your **Jump Drive** (`J`) inside jump points to reach neighboring systems. Hail bases via **Comms** (`C`) to request landing clearance and dock.
+
+### Controls & Keyboard Bindings (Original 1993 Reference)
+
+> **Note:** This engine is under active development. The tables below list the classic *Wing Commander: Privateer* (1993) Reference Card bindings alongside current engine-specific shortcuts (marked where behavior currently differs).
+
+#### Menus, Base & System
+
+| Key / Input | Action |
+|---|---|
+| `Mouse Move` + `Left Click` | Highlight and click base hotspots, terminals, and menus |
+| `N` / `L` / `O` / `Q` | Title screen shortcuts: **N**ew Game, **L**oad Game, **O**ptions, **Q**uit |
+| `Esc` | Skip intro/takeoff animation, close current terminal/menu, or cancel |
+| `Alt + Enter` | Toggle fullscreen *(this engine)* |
+| `Alt + O` | Open in-game Options screen |
+| `P` | Pause game |
+| `Alt + X` | Quit game |
+| `Alt + D` | Self-destruct *(original)* |
+
+#### Flight & Navigation
+
+| Key | Action |
+|---|---|
+| `Arrow Keys` | Pitch up/down and yaw left/right |
+| `+` / `=` | Increase throttle (accelerate) |
+| `-` | Decrease throttle (decelerate) |
+| `\` | Full throttle (maximum cruise speed) |
+| `Backspace` | Full stop (zero throttle) |
+| `Tab` (hold) | Afterburner (burst speed; drains fuel) |
+| `N` | Open Navigation Map (Nav Map) |
+| `A` | Engage Autopilot (when a Nav point is selected and no hostiles are nearby) |
+| `J` | Activate Jump Drive (inside a jump point) |
+| `L` | Lock target *(also lands back at base in current space flight prototype)* |
+
+#### Weapons & Targeting
+
+| Key | Action |
+|---|---|
+| `Spacebar` | Fire active guns |
+| `Enter` | Fire selected missile / secondary weapon *(also fires guns in current build)* |
+| `G` | Cycle active gun groups |
+| `W` | Cycle missiles / secondary weapons & tractor beam |
+| `T` / `Shift + T` | Cycle targets forward / backward |
+| `H` | Target nearest hostile |
+| `I` | Toggle ITTS (predictive lead targeting reticle) |
+| `F` | Fire missile *(current engine keyboard binding)* |
+
+#### Cockpit Views & Cameras
+
+| Key | Action |
+|---|---|
+| `F1` | Front cockpit view |
+| `F2` | Left view |
+| `F3` | Right view |
+| `F4` | Rear (aft) view |
+| `F5` | Chase camera / Top turret (when equipped) |
+| `F6` | Tactical view / Bottom turret (when equipped) |
+| `F7` | Target / Missile camera |
+| `F8` | External / Theater camera |
+
+#### Cockpit MFDs & Ship Systems
+
+| Key | Action |
+|---|---|
+| `C` | Communications MFD (hail ships, request landing clearance) |
+| `R` / `D` | Damage Report MFD (shields, armor, subsystem status) |
+| `M` | Cargo Manifest & Mission Objectives MFD |
+| `V` | Target Camera / Info MFD |
+| `O` | Deactivate / cycle MFD |
+| `S` / `Shift + S` | Adjust shield level / toggle sound |
+
+#### Gamepad / Joystick (This Engine)
+
+| Control | Action |
+|---|---|
+| `Left Stick` | Pitch & Yaw |
+| `Right Trigger` | Throttle |
+| `Left Shoulder (LB)` | Afterburner |
+| `Right Shoulder (RB)` | Fire Guns |
+| `Face Buttons` | Fire Missile, Cycle Target, Autopilot, Nav Map |
+
 ## Project Status
 
 Phase 0 through Phase 13 complete. Phase 14 (Polish & Release) in progress (14.1-14.4, 14.6-14.7 done).
