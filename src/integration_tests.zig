@@ -3925,7 +3925,7 @@ test "integration: Mission Computer hotspot (EFCT 0x18) opens MissionComputerUI 
     const misn_entry = tre_index.findEntry(mission_ui_mod.MISNTEXT_IFF) orelse return error.FileNotFound;
     const misn_data = try tre.extractFileData(loaded.tre_data, misn_entry.offset, misn_entry.size);
 
-    var ui = try mission_ui_mod.MissionComputerUI.init(allocator, misn_data, &shps_pak, &pals_pak, 0, 123);
+    var ui = try mission_ui_mod.MissionComputerUI.init(allocator, misn_data, &shps_pak, &pals_pak, &.{}, 123);
     defer ui.deinit();
     try std.testing.expect(ui.bg != null);
     try std.testing.expect(ui.palette != null);

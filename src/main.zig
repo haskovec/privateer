@@ -59,6 +59,7 @@ const GameState = struct {
     // Active base terminal overlays while landed
     exchange_ui: ?commodity_exchange_ui_mod.CommodityExchangeUI,
     mission_ui: ?mission_computer_ui_mod.MissionComputerUI,
+    active_missions: [mission_computer_ui_mod.MAX_ACTIVE_MISSIONS]mission_computer_ui_mod.MissionOffer,
     active_mission_count: usize,
     // Hover label font (OPTFONT.SHP), crisp 7x8 terminal font (CONVFONT.SHP),
     // compact briefing font (MSSGFONT.SHP), cockpit font (PRIVFNT.SHP), cursors
@@ -748,7 +749,7 @@ fn openMissionComputer(state: *GameState) void {
         misntext_data,
         &optshps_pak,
         &optpals_pak,
-        state.active_mission_count,
+        state.active_missions[0..state.active_mission_count],
         state.frame_count + 1,
     ) catch |err| {
         std.debug.print("Failed to open Mission Computer: {}\n", .{err});
@@ -928,7 +929,9 @@ fn updateLanded(state: *GameState) void {
                 should_exit = true;
             }
         }
-        state.active_mission_count = mu.active_count;
+        const accepted = mu.activeMissions();
+        @memcpy(state.active_missions[0..accepted.len], accepted);
+        state.active_mission_count = accepted.len;
         if (should_exit) {
             mu.deinit();
             state.mission_ui = null;
@@ -1379,6 +1382,7 @@ fn initGameState(
         .loaded_scene = null,
         .exchange_ui = null,
         .mission_ui = null,
+        .active_missions = undefined,
         .active_mission_count = 0,
         .opt_font = opt_font,
         .conv_font = conv_font,

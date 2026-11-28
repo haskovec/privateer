@@ -474,9 +474,7 @@ pub const CommodityExchangeUI = struct {
         if (small_font) |font| {
             if (items.len == 0) {
                 const empty_msg = if (self.mode == .buy) "NOTHING TO BUY" else "NOTHING TO SELL";
-                var f = font.*;
-                if (f.measureText(empty_msg) > 96) f.spacing = 0;
-                _ = f.drawTextColoredClipped(fb, 14, 36, empty_msg, highlight_idx, monitor_clip);
+                drawFittedClipped(fb, font, 14, 36, 96, empty_msg, highlight_idx, monitor_clip);
             } else {
                 const end_idx = @min(items.len, self.scroll_offset + VISIBLE_ROWS);
                 for (self.scroll_offset..end_idx) |i| {
@@ -486,16 +484,21 @@ pub const CommodityExchangeUI = struct {
                         fb.fillRect(12, row_y, 100, 10, btn_idx);
                     }
                     const color = if (is_sel) bright_idx else accent_idx;
-                    var f = font.*;
-                    if (f.measureText(items[i].name) > 96) f.spacing = 0;
-                    _ = f.drawTextColoredClipped(fb, 14, @as(i32, row_y) + 1, items[i].name, color, monitor_clip);
+                    drawFittedClipped(fb, font, 14, @as(i32, row_y) + 1, 96, items[i].name, color, monitor_clip);
                 }
             }
         }
 
-        // Render right-hand commodity info & transaction terminal
+        // Render right-hand commodity info & transaction terminal (all text fitted & clipped inside border)
         fb.fillRect(PANEL_X, PANEL_Y, PANEL_W, PANEL_H, dark_idx);
         drawBorder(fb, PANEL_X, PANEL_Y, PANEL_W, PANEL_H, border_idx);
+        const panel_clip = framebuffer_mod.ClipRect{
+            .x1 = @as(i32, PANEL_X) + 2,
+            .y1 = @as(i32, PANEL_Y) + 2,
+            .x2 = @as(i32, PANEL_X) + @as(i32, PANEL_W) - 3,
+            .y2 = @as(i32, PANEL_Y) + @as(i32, PANEL_H) - 3,
+        };
+        const panel_text_max_w: u16 = PANEL_W - 12;
 
         if (items.len > 0) {
             const item = items[self.selected_idx];
@@ -505,26 +508,26 @@ pub const CommodityExchangeUI = struct {
             }
             if (small_font) |font| {
                 // Commodity title
-                _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 4, item.name, highlight_idx);
+                drawFittedClipped(fb, font, PANEL_X + 6, PANEL_Y + 4, panel_text_max_w, item.name, highlight_idx, panel_clip);
 
                 var line_buf: [48]u8 = undefined;
                 const price_str = std.fmt.bufPrint(&line_buf, "Price: {d}", .{item.price}) catch "";
-                _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 56, price_str, bright_idx);
+                drawFittedClipped(fb, font, PANEL_X + 6, PANEL_Y + 56, panel_text_max_w, price_str, bright_idx, panel_clip);
 
                 const cid: tractor_cargo.CommodityId = @truncate(item.id);
                 const held = cargo.getQuantity(cid);
-                const qty_str = std.fmt.bufPrint(&line_buf, "Quantity: {d}  Free: {d}", .{ held, cargo.freeSpace() }) catch "";
-                _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 68, qty_str, accent_idx);
+                const qty_str = std.fmt.bufPrint(&line_buf, "Qty: {d}  Free: {d}", .{ held, cargo.freeSpace() }) catch "";
+                drawFittedClipped(fb, font, PANEL_X + 6, PANEL_Y + 68, panel_text_max_w, qty_str, accent_idx, panel_clip);
 
                 const cred_str = std.fmt.bufPrint(&line_buf, "Credits: {d}", .{credits}) catch "";
-                _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 80, cred_str, highlight_idx);
+                drawFittedClipped(fb, font, PANEL_X + 6, PANEL_Y + 80, panel_text_max_w, cred_str, highlight_idx, panel_clip);
             }
         } else if (small_font) |font| {
             var line_buf: [48]u8 = undefined;
             const cred_str = std.fmt.bufPrint(&line_buf, "Credits: {d}", .{credits}) catch "";
-            _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 68, cred_str, highlight_idx);
+            drawFittedClipped(fb, font, PANEL_X + 6, PANEL_Y + 68, panel_text_max_w, cred_str, highlight_idx, panel_clip);
             const cap_str = std.fmt.bufPrint(&line_buf, "Cargo Free: {d}", .{cargo.freeSpace()}) catch "";
-            _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 80, cap_str, accent_idx);
+            drawFittedClipped(fb, font, PANEL_X + 6, PANEL_Y + 80, panel_text_max_w, cap_str, accent_idx, panel_clip);
         }
 
         // Action button: BUY 1 / SELL 1
@@ -561,6 +564,21 @@ pub const CommodityExchangeUI = struct {
         }
     }
 };
+
+fn drawFittedClipped(
+    fb: *framebuffer_mod.Framebuffer,
+    font: *const text_mod.Font,
+    x: i32,
+    y: i32,
+    max_w: u16,
+    text: []const u8,
+    color: u8,
+    clip: framebuffer_mod.ClipRect,
+) void {
+    var f = font.*;
+    if (f.measureText(text) > max_w) f.spacing = 0;
+    _ = f.drawTextColoredClipped(fb, x, y, text, color, clip);
+}
 
 fn drawBorder(fb: *framebuffer_mod.Framebuffer, x: u16, y: u16, w: u16, h: u16, color: u8) void {
     if (w < 2 or h < 2) return;
@@ -625,4 +643,58 @@ test "CommodityExchangeUI buy and sell updates credits and cargo" {
 
     // Clicking bottom Exit strip returns .exit
     try std.testing.expectEqual(ActionResult.exit, ui.handleClick(160, 185, &credits, &cargo));
+}
+
+test "CommodityExchangeUI right panel clips text inside panel border" {
+    const allocator = std.testing.allocator;
+    const data = try testing_helpers.loadFixture(allocator, "test_commodities.bin");
+    defer allocator.free(data);
+
+    const registry = try commodities_mod.parseCommodities(allocator, data);
+    var ui = CommodityExchangeUI{
+        .base_type_id = 0x27,
+        .icons = .{ .icons = @splat(null), .allocator = allocator },
+        .registry = registry,
+        .allocator = allocator,
+    };
+    defer ui.deinit();
+
+    // Build a wide synthetic 8x8 font covering printable ASCII to stress-test clipping
+    var glyphs = try allocator.alloc(?text_mod.Font.Glyph, 128);
+    @memset(glyphs, null);
+    for (32..127) |ch| {
+        const px = try allocator.alloc(u8, 8 * 8);
+        @memset(px, 15);
+        glyphs[ch] = .{ .width = 8, .height = 8, .y1 = 7, .pixels = px };
+    }
+    var wide_font = text_mod.Font{
+        .glyphs = glyphs,
+        .first_char = 0,
+        .line_height = 8,
+        .max_ascent = 7,
+        .spacing = 1,
+        .allocator = allocator,
+    };
+    defer wide_font.deinit();
+
+    var test_pal = pal.Palette{
+        .header = .{ 0, 0, 0, 0 },
+        .colors = @splat(.{ .r = 0, .g = 0, .b = 0 }),
+    };
+    test_pal.colors[15] = .{ .r = 255, .g = 255, .b = 255 };
+    test_pal.colors[2] = .{ .r = 60, .g = 220, .b = 60 };
+    test_pal.colors[6] = .{ .r = 235, .g = 210, .b = 60 };
+    test_pal.colors[7] = .{ .r = 130, .g = 140, .b = 160 };
+
+    var fb = framebuffer_mod.Framebuffer.create();
+    var cargo = tractor_cargo.CargoHold.init(999);
+    _ = cargo.addCargo(0, 500);
+    ui.render(&fb, &test_pal, &wide_font, null, null, -1, -1, 99_999_999, &cargo);
+
+    // No pixel to the right of PANEL_X + PANEL_W should be written by text overflow
+    for (PANEL_Y .. PANEL_Y + PANEL_H) |y| {
+        for (PANEL_X + PANEL_W .. framebuffer_mod.WIDTH) |x| {
+            try std.testing.expectEqual(@as(u8, 0), fb.getPixel(@intCast(x), @intCast(y)));
+        }
+    }
 }

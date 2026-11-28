@@ -56,6 +56,7 @@ pub const MissionComputerUI = struct {
     offers: [MAX_OFFERED_MISSIONS]MissionOffer = undefined,
     offer_count: usize = 0,
     selected_idx: usize = 0,
+    active_missions: [MAX_ACTIVE_MISSIONS]MissionOffer = undefined,
     active_count: usize = 0,
     status_msg: [48]u8 = @splat(0),
     status_len: usize = 0,
@@ -74,7 +75,7 @@ pub const MissionComputerUI = struct {
         misntext_data: ?[]const u8,
         optshps_pak: *const pak.PakFile,
         optpals_pak: *const pak.PakFile,
-        active_missions: usize,
+        active: []const MissionOffer,
         seed: u64,
     ) !MissionComputerUI {
         var bg: ?sprite_mod.Sprite = null;
@@ -115,14 +116,23 @@ pub const MissionComputerUI = struct {
         } else |_| {}
 
         var ui = MissionComputerUI{
-            .active_count = active_missions,
             .bg = bg,
             .lights_frames = lights.toOwnedSlice(allocator) catch &.{},
             .palette = palette,
             .allocator = allocator,
         };
+        const n_active = @min(active.len, MAX_ACTIVE_MISSIONS);
+        for (0..n_active) |i| {
+            ui.active_missions[i] = active[i];
+            ui.active_missions[i].accepted = true;
+        }
+        ui.active_count = n_active;
         ui.populateOffers(misntext_data, seed);
         return ui;
+    }
+
+    pub fn activeMissions(self: *const MissionComputerUI) []const MissionOffer {
+        return self.active_missions[0..self.active_count];
     }
 
     pub fn deinit(self: *MissionComputerUI) void {
@@ -142,9 +152,15 @@ pub const MissionComputerUI = struct {
         return self.status_msg[0..self.status_len];
     }
 
-    /// Generate offered missions from MISNTEXT.IFF templates (with safe fallback).
+    /// Generate offered missions from MISNTEXT.IFF templates (with safe fallback),
+    /// preserving any already-accepted active missions at the front of the list.
     pub fn populateOffers(self: *MissionComputerUI, misntext_data: ?[]const u8, seed: u64) void {
-        self.offer_count = 0;
+        const preserved = @min(self.active_count, MAX_ACTIVE_MISSIONS);
+        for (0..preserved) |i| {
+            self.offers[i] = self.active_missions[i];
+            self.offers[i].accepted = true;
+        }
+        self.offer_count = preserved;
         self.selected_idx = 0;
 
         const Spec = struct { form: [4]u8, title: []const u8, reward_base: i32 };
@@ -218,6 +234,7 @@ pub const MissionComputerUI = struct {
             return false;
         }
         self.offers[self.selected_idx].accepted = true;
+        self.active_missions[self.active_count] = self.offers[self.selected_idx];
         self.active_count += 1;
         self.setStatus("Mission accepted. Thank you.");
         return true;
@@ -507,6 +524,18 @@ test "MissionComputerUI browses, accepts up to max 4, and exits on bottom strip"
     try std.testing.expectEqual(ActionResult.none, ui.handleClick(150, 160, null, 42));
     try std.testing.expectEqual(@as(usize, 1), ui.active_count);
     try std.testing.expect(ui.offers[1].accepted);
+    const accepted_reward = ui.offers[1].reward;
+    var accepted_title_buf: [32]u8 = undefined;
+    const accepted_title_len = ui.offers[1].title_len;
+    @memcpy(accepted_title_buf[0..accepted_title_len], ui.offers[1].titleSlice());
+
+    // Click Scan / Refresh (handprint 175..271, 149..177) -> accepted mission stays preserved!
+    try std.testing.expectEqual(ActionResult.none, ui.handleClick(220, 160, null, 999));
+    try std.testing.expectEqual(@as(usize, 1), ui.active_count);
+    try std.testing.expect(ui.offers[0].accepted);
+    try std.testing.expectEqual(accepted_reward, ui.offers[0].reward);
+    try std.testing.expectEqualStrings(accepted_title_buf[0..accepted_title_len], ui.offers[0].titleSlice());
+    try std.testing.expect(ui.offer_count > 1);
 
     // Click bottom Exit strip -> .exit
     try std.testing.expectEqual(ActionResult.exit, ui.handleClick(160, 190, null, 42));
