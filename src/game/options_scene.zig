@@ -325,7 +325,8 @@ pub const AnimatedLayer = struct {
     /// Advance animation state by one DOS animation tick (matches PRCD.EXE vtable slot 7).
     /// `rand15` is a 15-bit random number in `[0, 32767]` (like Borland C `rand()`).
     pub fn tick(self: *AnimatedLayer, rand15: u15) void {
-        if (self.frames.len <= 1) return;
+        if (self.frames.len == 0) return;
+        if (self.frames.len == 1 and self.anim_type != .random_hidden) return;
 
         switch (self.anim_type) {
             .loop => {
@@ -515,8 +516,10 @@ pub const LoadedScene = struct {
                 }
             }
             // Only expose hotspots that are active in this base's GAMEFLOW definition
-            // (e.g., Achilles has no Merchants' Guild if GAMEFLOW omits it, or includes it if present).
+            // (skip unmatched entries and decorative/disabled `.none` actions so they
+            // cannot display stray hover labels or swallow clicks for underlying hotspots).
             const action = matched_action orelse continue;
+            if (action == .none) continue;
 
             const owned_label = allocator.dupe(u8, hs.label) catch return Error.OutOfMemory;
             labels.append(allocator, owned_label) catch {
@@ -835,6 +838,41 @@ test "AnimatedLayer random_hidden stays hidden until triggered and hides after c
     try std.testing.expect(layer.isVisible());
     try std.testing.expectEqual(@as(usize, 1), layer.current_frame);
     // Wraps -> hides again
+    layer.tick(30000);
+    try std.testing.expect(!layer.isVisible());
+}
+
+test "AnimatedLayer single-frame random_hidden flashes in for one tick and hides again" {
+    const allocator = std.testing.allocator;
+    const frames = try allocator.alloc(sprite_mod.Sprite, 1);
+    const px = try allocator.alloc(u8, 1);
+    px[0] = 1;
+    frames[0] = .{
+        .header = .{ .x2 = 0, .x1 = 0, .y1 = 0, .y2 = 0 },
+        .width = 1,
+        .height = 1,
+        .pixels = px,
+        .allocator = allocator,
+    };
+
+    var layer = AnimatedLayer{
+        .anim_type = .random_hidden,
+        .x = 0,
+        .y = 0,
+        .param = 10,
+        .frames = frames,
+        .allocator = allocator,
+    };
+    defer layer.deinit();
+
+    try std.testing.expect(!layer.isVisible());
+    layer.tick(30000);
+    try std.testing.expect(!layer.isVisible());
+    // Trigger -> flashes visible on frame 0
+    layer.tick(0);
+    try std.testing.expect(layer.isVisible());
+    try std.testing.expectEqual(@as(usize, 0), layer.current_frame);
+    // Next tick -> wraps and hides again
     layer.tick(30000);
     try std.testing.expect(!layer.isVisible());
 }
