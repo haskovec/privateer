@@ -24,12 +24,21 @@
 //! | LTOBASES.PAK | `..\..\DATA\MIDGAMES\LTOBASES.PAK` | 10 landing transition sprites |
 
 /// TRE path for the main scene sprite PAK file.
-/// Contains 226 L1 entries; entries 0-61 are scene backgrounds indexed by scene ID.
+/// Contains 226 L1 entries referenced by OPTIONS.IFF FORM:BACK SHAP chunks.
 pub const OPTSHPS_PAK = "OPTSHPS.PAK";
 
 /// TRE path for the scene palette PAK file.
-/// Contains 42 L1 entries; entries 0-41 are palettes indexed by scene ID.
+/// Contains 42 L1 entries referenced by OPTIONS.IFF FORM:BACK PALT chunks.
 pub const OPTPALS_PAK = "OPTPALS.PAK";
+
+/// TRE path for the scene layout/animation/hotspot database.
+pub const OPTIONS_IFF = "OPTIONS.IFF";
+
+/// TRE path for the base screen hover-label font.
+pub const OPTFONT_SHP = "OPTFONT.SHP";
+
+/// TRE path for the base screen mouse crosshair cursor sprites.
+pub const PNT_SHP = "PNT.SHP";
 
 /// TRE path for the NPC close-up sprite PAK file.
 /// Contains 30 L1 entries; used for conversation/character views.

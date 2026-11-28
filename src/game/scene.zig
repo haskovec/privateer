@@ -62,6 +62,21 @@ pub const Room = struct {
         }
         self.allocator.free(self.scenes);
     }
+
+    /// Return the initial entry scene ID when arriving at this base/room.
+    /// In GAMEFLOW.IFF, every FORM:MISS block's EFCT chunk encodes `0x01 <scene_id>`
+    /// (e.g., `01 0F` = scene 15 for Achilles's landing pad). Falls back to the
+    /// first scene in the room if EFCT does not specify a scene transition.
+    pub fn initialSceneId(self: Room) ?u8 {
+        if (self.effect.len >= 2 and self.effect[0] == 0x01) {
+            const target = self.effect[1];
+            for (self.scenes) |scn| {
+                if (scn.info == target) return target;
+            }
+        }
+        if (self.scenes.len > 0) return self.scenes[0].info;
+        return null;
+    }
 };
 
 /// The complete game flow / room navigation graph.
@@ -405,4 +420,26 @@ test "parseGameFlow rejects non-GAME form" {
 
 test "parseGameFlow rejects truncated data" {
     try std.testing.expectError(SceneError.InvalidFormat, parseGameFlow(std.testing.allocator, "FORM"));
+}
+
+test "Room.initialSceneId uses EFCT 0x01 scene transition when present" {
+    const allocator = std.testing.allocator;
+    const scenes = try allocator.alloc(Scene, 2);
+    scenes[0] = .{ .info = 13, .sprites = &.{}, .allocator = allocator };
+    scenes[1] = .{ .info = 15, .sprites = &.{}, .allocator = allocator };
+
+    var room = Room{
+        .info = 0,
+        .tune = 4,
+        .effect = &.{ 0x01, 0x0F }, // 0x0F = 15 (Achilles landing pad)
+        .scenes = scenes,
+        .allocator = allocator,
+    };
+    defer allocator.free(scenes);
+
+    try std.testing.expectEqual(@as(?u8, 15), room.initialSceneId());
+
+    // Without 0x01 effect, falls back to first scene
+    room.effect = &.{ 0x05, 0x0A };
+    try std.testing.expectEqual(@as(?u8, 13), room.initialSceneId());
 }

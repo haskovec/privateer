@@ -3625,3 +3625,124 @@ test "integration: QuineTerminal renders full registration text with PCFONT.SHP 
     try std.testing.expect(lcd_text_pixels > 500);
     try std.testing.expectEqual(@as(usize, 0), bezel_text_pixels);
 }
+
+test "integration: OPTIONS.IFF loads Achilles landing pad (scene 15) with spotlight animation, Tarsus, and Main Concourse hotspot" {
+    const allocator = std.testing.allocator;
+    const loaded = try loadTreData(allocator) orelse return;
+    defer allocator.free(loaded.data);
+
+    var tre_index = try tre.TreIndex.build(allocator, loaded.tre_data);
+    defer tre_index.deinit();
+
+    const options_scene = @import("game/options_scene.zig");
+    const text_mod = @import("render/text.zig");
+
+    // 1. Load GAMEFLOW.IFF and verify Base 0 (Achilles) enters on Scene 15 (Landing Pad)
+    const gf_entry = tre_index.findEntry("GAMEFLOW.IFF") orelse return error.FileNotFound;
+    const gf_data = try tre.extractFileData(loaded.tre_data, gf_entry.offset, gf_entry.size);
+    var gf = try scene.parseGameFlow(allocator, gf_data);
+    defer gf.deinit();
+
+    const achilles = gf.findRoom(0) orelse return error.RoomNotFound;
+    try std.testing.expectEqual(@as(?u8, 15), achilles.initialSceneId());
+
+    // Find Scene 15 and Scene 13 in Achilles room
+    var gf_scen15: ?scene.Scene = null;
+    var gf_scen13: ?scene.Scene = null;
+    for (achilles.scenes) |s| {
+        if (s.info == 15) gf_scen15 = s;
+        if (s.info == 13) gf_scen13 = s;
+    }
+    try std.testing.expect(gf_scen15 != null);
+    try std.testing.expect(gf_scen13 != null);
+
+    // 2. Load OPTIONS.IFF, OPTSHPS.PAK, OPTPALS.PAK
+    const opt_entry = tre_index.findEntry(room_assets.OPTIONS_IFF) orelse return error.FileNotFound;
+    const opt_data = try tre.extractFileData(loaded.tre_data, opt_entry.offset, opt_entry.size);
+    var opt_archive = try options_scene.OptionsArchive.parse(allocator, opt_data);
+    defer opt_archive.deinit();
+    try std.testing.expectEqual(@as(usize, 71), opt_archive.sceneCount());
+
+    const shps_entry = tre_index.findEntry(room_assets.OPTSHPS_PAK) orelse return error.FileNotFound;
+    const shps_data = try tre.extractFileData(loaded.tre_data, shps_entry.offset, shps_entry.size);
+    var shps_pak = try pak.parse(allocator, shps_data);
+    defer shps_pak.deinit();
+
+    const pals_entry = tre_index.findEntry(room_assets.OPTPALS_PAK) orelse return error.FileNotFound;
+    const pals_data = try tre.extractFileData(loaded.tre_data, pals_entry.offset, pals_entry.size);
+    var pals_pak = try pak.parse(allocator, pals_data);
+    defer pals_pak.deinit();
+
+    // 3. Load Achilles Landing Pad (Scene 15) with Tarsus (ship_id = 0)
+    var pad = try options_scene.LoadedScene.load(allocator, opt_archive, &shps_pak, &pals_pak, gf_scen15.?, 0);
+    defer pad.deinit();
+
+    try std.testing.expectEqual(@as(usize, 3), pad.layers.len);
+    try std.testing.expectEqual(@as(usize, 1), pad.layers[0].frames.len); // static canyon/pad
+    try std.testing.expectEqual(@as(usize, 31), pad.layers[1].frames.len); // sweeping spotlight!
+    try std.testing.expectEqual(@as(i16, 220), pad.layers[1].x);
+    try std.testing.expectEqual(@as(usize, 22), pad.layers[2].frames.len); // overhead flyby ship
+    try std.testing.expect(pad.ship_sprite != null);
+    try std.testing.expect(pad.palette != null);
+    try std.testing.expectEqual(@as(usize, 2), pad.click_regions.len);
+
+    // Hit-test "Main Concourse" doorway (right doorway around x=280, y=110)
+    const concourse_hit = click_region.hitTest(pad.click_regions, 280, 110);
+    try std.testing.expect(concourse_hit != null);
+    try std.testing.expectEqualStrings("Main Concourse", concourse_hit.?.region.label);
+    try std.testing.expectEqual(click_region.Action{ .scene_transition = 13 }, concourse_hit.?.region.action);
+
+    // Hit-test "Launch" ship area (center around x=165, y=125)
+    const launch_hit = click_region.hitTest(pad.click_regions, 165, 125);
+    try std.testing.expect(launch_hit != null);
+    try std.testing.expectEqualStrings("Launch", launch_hit.?.region.label);
+    try std.testing.expectEqual(click_region.Action.launch, launch_hit.?.region.action);
+
+    // Render frame 0 and frame 15 — verify the sweeping spotlight animates pixels in (220..319, 0..65)
+    var fb0 = framebuffer_mod.Framebuffer.create();
+    pad.render(&fb0);
+
+    for (0..15) |_| pad.stepAnimations();
+    var fb15 = framebuffer_mod.Framebuffer.create();
+    pad.render(&fb15);
+
+    var spotlight_changed: usize = 0;
+    for (0..66) |y| {
+        for (220..320) |x| {
+            if (fb0.pixels[y * 320 + x] != fb15.pixels[y * 320 + x]) {
+                spotlight_changed += 1;
+            }
+        }
+    }
+    try std.testing.expect(spotlight_changed > 500);
+
+    // 4. Load Achilles Main Concourse (Scene 13) and verify clean scene + hotspots
+    var concourse = try options_scene.LoadedScene.load(allocator, opt_archive, &shps_pak, &pals_pak, gf_scen13.?, 0);
+    defer concourse.deinit();
+    try std.testing.expectEqual(@as(usize, 3), concourse.layers.len);
+    try std.testing.expect(concourse.palette != null);
+    try std.testing.expectEqual(@as(usize, 7), concourse.click_regions.len);
+
+    // 5. Verify OPTFONT.SHP hover label and PNT.SHP crosshair render cleanly onto the framebuffer
+    const optfont_entry = tre_index.findEntry(room_assets.OPTFONT_SHP) orelse return error.FileNotFound;
+    const optfont_data = try tre.extractFileData(loaded.tre_data, optfont_entry.offset, optfont_entry.size);
+    var opt_font = try text_mod.Font.load(allocator, optfont_data, 0);
+    defer opt_font.deinit();
+
+    const pnt_entry = tre_index.findEntry(room_assets.PNT_SHP) orelse return error.FileNotFound;
+    const pnt_data = try tre.extractFileData(loaded.tre_data, pnt_entry.offset, pnt_entry.size);
+    var pnt_shp = try shp.parse(allocator, pnt_data);
+    defer pnt_shp.deinit();
+    var pnt0 = try pnt_shp.decodeSprite(allocator, 0);
+    defer pnt0.deinit();
+
+    var fb_with_ui = fb0;
+    options_scene.renderHoverLabel(&fb_with_ui, &opt_font, &pad.palette.?, "Main Concourse");
+    options_scene.renderCrosshair(&fb_with_ui, pnt0, &pad.palette.?, 283, 110);
+
+    var ui_changed: usize = 0;
+    for (0..320 * 200) |i| {
+        if (fb_with_ui.pixels[i] != fb0.pixels[i]) ui_changed += 1;
+    }
+    try std.testing.expect(ui_changed > 200);
+}

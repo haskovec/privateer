@@ -33,6 +33,7 @@ pub const kitty_graphics = @import("render/kitty_graphics.zig");
 
 // Game systems
 pub const scene = @import("game/scene.zig");
+pub const options_scene = @import("game/options_scene.zig");
 pub const click_region = @import("game/click_region.zig");
 pub const game_state = @import("game/game_state.zig");
 pub const midgame = @import("game/midgame.zig");

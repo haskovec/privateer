@@ -6,6 +6,7 @@ const tre = privateer.tre;
 const pak = privateer.pak;
 const pal = privateer.pal;
 const scene_mod = privateer.scene;
+const options_scene_mod = privateer.options_scene;
 const scene_renderer = privateer.scene_renderer;
 const framebuffer_mod = privateer.framebuffer;
 const viewport_mod = privateer.viewport;
@@ -35,19 +36,27 @@ const GameState = struct {
     // Rendering
     fb: framebuffer_mod.Framebuffer,
     palette: pal.Palette,
+    /// Saved PCMAIN.PAL so returning to title/registration restores UI colors.
+    main_palette: pal.Palette,
     renderer: *privateer.sdl.raw.SDL_Renderer,
     window: *privateer.window.Window,
     viewport_mode: viewport_mod.Mode,
 
     // Scene system
     gameflow: scene_mod.GameFlow,
+    options_archive: ?options_scene_mod.OptionsArchive,
     state_machine: game_state_mod.GameStateMachine,
 
-    // Currently decoded background sprite (owned pixels)
+    // Active OPTIONS.IFF animated base scene (layers, parked ship, palette, click regions)
+    loaded_scene: ?options_scene_mod.LoadedScene,
+    // Hover label font (OPTFONT.SHP) and crosshair cursors (PNT.SHP sprites 0 & 1)
+    opt_font: ?text_mod.Font,
+    cursor_hover: ?sprite_mod.Sprite,
+    cursor_idle: ?sprite_mod.Sprite,
+
+    // Legacy fallback background/overlays/click regions (used only if OPTIONS.IFF is absent)
     current_bg: ?sprite_mod.Sprite,
-    // Overlay sprites for interactive hotspots (owned pixels)
     current_overlays: []scene_renderer.PositionedSprite,
-    // Click regions for the current scene
     click_regions: []click_region.ClickRegion,
 
     // Title screen state
@@ -77,6 +86,23 @@ const GameState = struct {
 
     fn deinit(self: *GameState) void {
         if (self.movie_player) |*mp| mp.deinit();
+        if (self.loaded_scene) |*ls| {
+            ls.deinit();
+        }
+        if (self.options_archive) |*oa| {
+            oa.deinit();
+        }
+        if (self.opt_font) |*f| {
+            f.deinit();
+        }
+        if (self.cursor_hover) |*s| {
+            var spr = s.*;
+            spr.deinit();
+        }
+        if (self.cursor_idle) |*s| {
+            var spr = s.*;
+            spr.deinit();
+        }
         if (self.current_bg) |*bg| {
             var s = bg.*;
             s.deinit();
@@ -283,8 +309,9 @@ fn loadScenePalette(state: *GameState, scene_id: u8) void {
     }
 }
 
-/// Load a landing scene: background from OPTSHPS.PAK, click regions from sprite headers,
-/// and palette from OPTPALS.PAK. Scene ID is used directly as the OPTSHPS.PAK resource index.
+/// Load a landing scene using OPTIONS.IFF (`FORM:BACK`, `FORM:SHIP`, `FORM:RECT`/`FORM:REGN`),
+/// paired with `GAMEFLOW.IFF` hotspot actions, `OPTSHPS.PAK` sprite packs, and `OPTPALS.PAK`.
+/// Falls back to direct resource indexing only when `OPTIONS.IFF` is unavailable.
 fn loadLandingScene(state: *GameState, room_id: u8, scene_id: u8) void {
     // Find the room in gameflow
     const room = state.gameflow.findRoom(room_id) orelse return;
@@ -302,51 +329,84 @@ fn loadLandingScene(state: *GameState, room_id: u8, scene_id: u8) void {
     // Update state machine
     state.state_machine.setScene(room_id, scene_id);
 
-    // Free previous background
+    // Free previous OPTIONS.IFF animated scene
+    if (state.loaded_scene) |*ls| {
+        ls.deinit();
+        state.loaded_scene = null;
+    }
+
+    // Free previous legacy fallback buffers
     if (state.current_bg) |*bg| {
         var s = bg.*;
         s.deinit();
         state.current_bg = null;
     }
-
-    // Free previous overlays
     freeOverlays(state.allocator, state.current_overlays);
     state.current_overlays = &.{};
-
-    // Free previous click regions
     state.allocator.free(state.click_regions);
     state.click_regions = &.{};
 
-    // Load scene pack from OPTSHPS.PAK (scene_id = resource index)
+    // Open OPTSHPS.PAK and OPTPALS.PAK
     const optshps_entry = state.tre_index.findEntry(room_assets.OPTSHPS_PAK) orelse return;
     const optshps_data = tre.extractFileData(state.tre_data, optshps_entry.offset, optshps_entry.size) catch return;
     var optshps_pak = pak.parse(state.allocator, optshps_data) catch return;
     defer optshps_pak.deinit();
 
-    // Load background from scene pack (scene_id = PAK resource index for background)
+    // Primary path: OPTIONS.IFF scene engine (exact backgrounds, palettes, animations, ship, hotspots)
+    if (state.options_archive) |opt_archive| {
+        const optpals_entry = state.tre_index.findEntry(room_assets.OPTPALS_PAK) orelse return;
+        const optpals_data = tre.extractFileData(state.tre_data, optpals_entry.offset, optpals_entry.size) catch return;
+        var optpals_pak = pak.parse(state.allocator, optpals_data) catch return;
+        defer optpals_pak.deinit();
+
+        const ship_id: u8 = if (state.current_save) |sv| @truncate(sv.current_ship_id) else 0;
+        if (options_scene_mod.LoadedScene.load(
+            state.allocator,
+            opt_archive,
+            &optshps_pak,
+            &optpals_pak,
+            scn,
+            ship_id,
+        )) |loaded| {
+            if (loaded.palette) |scene_pal| {
+                state.palette = scene_pal;
+            }
+            std.debug.print(
+                "Scene loaded (OPTIONS.IFF): room={d} scene={d} layers={d} ship={} regions={d}\n",
+                .{ room_id, scene_id, loaded.layers.len, loaded.ship_sprite != null, loaded.click_regions.len },
+            );
+            state.loaded_scene = loaded;
+            return;
+        } else |err| {
+            std.debug.print("Warning: OPTIONS.IFF scene {d} load failed ({}), falling back\n", .{ scene_id, err });
+        }
+    }
+
+    // Legacy fallback (only if OPTIONS.IFF is missing)
     const bg_resource = optshps_pak.getResource(scene_id) catch return;
     var bg_pack = scene_renderer.parseScenePack(state.allocator, bg_resource) catch return;
     defer bg_pack.deinit();
-
-    // Decode background sprite (index 0 in the scene pack)
     state.current_bg = bg_pack.decodeSprite(state.allocator, 0) catch null;
-
-    // Build click regions (each sprite INFO = separate OPTSHPS.PAK resource)
     state.click_regions = buildClickRegions(state.allocator, scn, &optshps_pak) catch &.{};
-
-    // Load overlay sprites for interactive hotspots
     state.current_overlays = loadOverlaySprites(state.allocator, scn, &optshps_pak);
-
-    // Load the appropriate palette from OPTPALS.PAK
     loadScenePalette(state, scene_id);
-
-    std.debug.print("Scene loaded: room={d} scene={d} regions={d} overlays={d}\n", .{ room_id, scene_id, state.click_regions.len, state.current_overlays.len });
 }
 
 /// Main per-frame update callback.
 fn update(state_ptr: *anyopaque) void {
     const state: *GameState = @ptrCast(@alignCast(state_ptr));
     state.frame_count += 1;
+
+    // Hide OS cursor while landed so only the authentic PNT.SHP crosshair is visible
+    if (state.state_machine.state == .landed) {
+        if (privateer.sdl.raw.SDL_CursorVisible()) {
+            _ = privateer.sdl.raw.SDL_HideCursor();
+        }
+    } else {
+        if (!privateer.sdl.raw.SDL_CursorVisible()) {
+            _ = privateer.sdl.raw.SDL_ShowCursor();
+        }
+    }
 
     switch (state.state_machine.state) {
         .intro_movie => updateIntroMovie(state),
@@ -475,6 +535,7 @@ fn updateTitle(state: *GameState) void {
 
     switch (action) {
         .new_game => {
+            state.palette = state.main_palette;
             state.state_machine.transition(.registration) catch return;
             state.quine_terminal = quine_terminal_mod.QuineTerminal.init();
         },
@@ -483,8 +544,8 @@ fn updateTitle(state: *GameState) void {
             state.state_machine.transition(.landed) catch return;
             if (state.gameflow.rooms.len > 0) {
                 const room = state.gameflow.rooms[0];
-                if (room.scenes.len > 0) {
-                    loadLandingScene(state, room.info, room.scenes[0].info);
+                if (room.initialSceneId()) |entry_scene| {
+                    loadLandingScene(state, room.info, entry_scene);
                 }
             }
         },
@@ -555,17 +616,16 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
     save.credits = 10000; // Starting credits
     save.current_ship_id = 0; // Tarsus
     save.current_system = 0; // Troy system
-    save.current_base = 0; // New Detroit
+    save.current_base = 0; // Achilles
     save.state = .landed;
     state.current_save = save;
 
     state.quine_terminal = null;
     state.state_machine.transition(.loading) catch return;
     state.state_machine.transition(.landed) catch return;
-    if (state.gameflow.rooms.len > 0) {
-        const room = state.gameflow.rooms[0];
-        if (room.scenes.len > 0) {
-            loadLandingScene(state, room.info, room.scenes[0].info);
+    if (state.gameflow.findRoom(save.current_base) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
+        if (room.initialSceneId()) |entry_scene| {
+            loadLandingScene(state, room.info, entry_scene);
         }
     }
     std.debug.print("New game started: name=\"{s}\" callsign=\"{s}\"\n", .{
@@ -574,15 +634,42 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
 }
 
 fn updateLanded(state: *GameState) void {
-    // Render current scene with overlay sprites
-    if (state.current_bg) |bg| {
-        const view = scene_renderer.SceneView{
-            .background = bg,
-            .sprites = state.current_overlays,
-        };
-        scene_renderer.renderScene(&state.fb, view);
-    } else {
-        state.fb.clear(0);
+    const fb_pos = windowToFb(state.window, state.window.mouse_x, state.window.mouse_y, state.viewport_mode);
+
+    // Advance scene animations and render current scene
+    const active_regions: []const click_region.ClickRegion = if (state.loaded_scene) |*ls| blk: {
+        ls.update();
+        ls.render(&state.fb);
+        break :blk ls.click_regions;
+    } else blk: {
+        if (state.current_bg) |bg| {
+            const view = scene_renderer.SceneView{
+                .background = bg,
+                .sprites = state.current_overlays,
+            };
+            scene_renderer.renderScene(&state.fb, view);
+        } else {
+            state.fb.clear(0);
+        }
+        break :blk state.click_regions;
+    };
+
+    // Hit-test mouse hover for label display and crosshair style
+    const hovered = click_region.hitTest(active_regions, fb_pos.x, fb_pos.y);
+    if (hovered) |hit| {
+        if (hit.region.label.len > 0) {
+            if (state.opt_font) |*font| {
+                options_scene_mod.renderHoverLabel(&state.fb, font, &state.palette, hit.region.label);
+            }
+        }
+    }
+
+    // Draw in-game crosshair cursor (PNT.SHP) when mouse is over the 320x200 viewport
+    if (fb_pos.x >= 0 and fb_pos.x < framebuffer_mod.WIDTH and fb_pos.y >= 0 and fb_pos.y < framebuffer_mod.HEIGHT) {
+        const maybe_cursor = if (hovered != null) state.cursor_hover orelse state.cursor_idle else state.cursor_idle orelse state.cursor_hover;
+        if (maybe_cursor) |cursor| {
+            options_scene_mod.renderCrosshair(&state.fb, cursor, &state.palette, fb_pos.x, fb_pos.y);
+        }
     }
 
     state.fb.applyPalette(&state.palette);
@@ -595,9 +682,7 @@ fn updateLanded(state: *GameState) void {
 
     // Handle mouse clicks for scene transitions
     if (state.window.mouse_clicked) {
-        const fb_pos = windowToFb(state.window, state.window.mouse_x, state.window.mouse_y, state.viewport_mode);
-        const hit = click_region.hitTest(state.click_regions, fb_pos.x, fb_pos.y);
-        if (hit) |result| {
+        if (hovered) |result| {
             const action = state.state_machine.handleAction(result.region.action) catch return;
             switch (action) {
                 .scene_transition => |target| {
@@ -620,6 +705,11 @@ fn updateLanded(state: *GameState) void {
     if (state.window.key_pressed == privateer.sdl.raw.SDLK_ESCAPE) {
         // Reset to title
         state.state_machine = game_state_mod.GameStateMachine.init();
+        state.palette = state.main_palette;
+        if (state.loaded_scene) |*ls| {
+            ls.deinit();
+            state.loaded_scene = null;
+        }
         if (state.current_bg) |*bg| {
             var s = bg.*;
             s.deinit();
@@ -632,7 +722,9 @@ fn updateLanded(state: *GameState) void {
 
 fn updateConversation(state: *GameState) void {
     // Render the current scene as background during conversation
-    if (state.current_bg) |bg| {
+    if (state.loaded_scene) |*ls| {
+        ls.render(&state.fb);
+    } else if (state.current_bg) |bg| {
         const view = scene_renderer.SceneView{
             .background = bg,
             .sprites = state.current_overlays,
@@ -819,6 +911,48 @@ fn initGameState(
         std.debug.print("Warning: Could not load DEMOFONT.SHP\n", .{});
     }
 
+    // Load OPTIONS.IFF (base scene layouts, animations, hotspots, ship overlays)
+    var options_archive: ?options_scene_mod.OptionsArchive = null;
+    if (tre_index.findEntry(room_assets.OPTIONS_IFF)) |opt_entry| {
+        const opt_data = tre.extractFileData(tre_data, opt_entry.offset, opt_entry.size) catch null;
+        if (opt_data) |od| {
+            options_archive = options_scene_mod.OptionsArchive.parse(allocator, od) catch null;
+            if (options_archive) |oa| {
+                std.debug.print("OPTIONS.IFF loaded ({d} scene entries)\n", .{oa.sceneCount()});
+            }
+        }
+    }
+    if (options_archive == null) {
+        std.debug.print("Warning: Could not load OPTIONS.IFF\n", .{});
+    }
+
+    // Load OPTFONT.SHP for base hotspot hover labels
+    var opt_font: ?text_mod.Font = null;
+    if (tre_index.findEntry(room_assets.OPTFONT_SHP)) |font_entry| {
+        const font_data = tre.extractFileData(tre_data, font_entry.offset, font_entry.size) catch null;
+        if (font_data) |fd| {
+            opt_font = text_mod.Font.load(allocator, fd, 0) catch null;
+            if (opt_font != null) {
+                std.debug.print("OPTFONT.SHP loaded ({d} glyphs)\n", .{opt_font.?.glyphCount()});
+            }
+        }
+    }
+
+    // Load PNT.SHP for base crosshair mouse cursor (sprite 0 = hover, sprite 1 = idle)
+    var cursor_hover: ?sprite_mod.Sprite = null;
+    var cursor_idle: ?sprite_mod.Sprite = null;
+    if (tre_index.findEntry(room_assets.PNT_SHP)) |pnt_entry| {
+        const pnt_data = tre.extractFileData(tre_data, pnt_entry.offset, pnt_entry.size) catch null;
+        if (pnt_data) |pd| {
+            var pnt_shp = shp_mod.parse(allocator, pd) catch null;
+            if (pnt_shp) |*ps| {
+                defer ps.deinit();
+                cursor_hover = ps.decodeSprite(allocator, 0) catch null;
+                cursor_idle = ps.decodeSprite(allocator, 1) catch null;
+            }
+        }
+    }
+
     // Allocate GameState on the heap first so borrowed pointers (&state.fb,
     // &state.tre_index) given to MoviePlayer remain valid for its entire lifetime.
     const state = try allocator.create(GameState);
@@ -829,11 +963,17 @@ fn initGameState(
         .tre_index = tre_index,
         .fb = fb,
         .palette = palette,
+        .main_palette = palette,
         .renderer = win.renderer,
         .window = win,
         .viewport_mode = cfg.settings.viewport_mode,
         .gameflow = gameflow,
+        .options_archive = options_archive,
         .state_machine = game_state_mod.GameStateMachine.init(),
+        .loaded_scene = null,
+        .opt_font = opt_font,
+        .cursor_hover = cursor_hover,
+        .cursor_idle = cursor_idle,
         .current_bg = null,
         .current_overlays = &.{},
         .click_regions = &.{},
