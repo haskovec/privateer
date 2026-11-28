@@ -60,8 +60,10 @@ const GameState = struct {
     exchange_ui: ?commodity_exchange_ui_mod.CommodityExchangeUI,
     mission_ui: ?mission_computer_ui_mod.MissionComputerUI,
     active_mission_count: usize,
-    // Hover label font (OPTFONT.SHP), small terminal font (MSSGFONT.SHP), cockpit font (PRIVFNT.SHP), cursors
+    // Hover label font (OPTFONT.SHP), crisp 7x8 terminal font (CONVFONT.SHP),
+    // compact briefing font (MSSGFONT.SHP), cockpit font (PRIVFNT.SHP), cursors
     opt_font: ?text_mod.Font,
+    conv_font: ?text_mod.Font,
     comm_font: ?text_mod.Font,
     hud_font: ?text_mod.Font,
     cursor_hover: ?sprite_mod.Sprite,
@@ -119,6 +121,9 @@ const GameState = struct {
             oa.deinit();
         }
         if (self.opt_font) |*f| {
+            f.deinit();
+        }
+        if (self.conv_font) |*f| {
             f.deinit();
         }
         if (self.comm_font) |*f| {
@@ -975,7 +980,7 @@ fn updateLanded(state: *GameState) void {
             return;
         }
 
-        const small_font: ?*const text_mod.Font = if (state.comm_font) |*f| f else if (state.hud_font) |*f| f else null;
+        const small_font: ?*const text_mod.Font = if (state.conv_font) |*f| f else if (state.comm_font) |*f| f else if (state.hud_font) |*f| f else null;
         const opt_font: ?*const text_mod.Font = if (state.opt_font) |*f| f else null;
         const is_hover = ex.hoverLabel(fb_pos.x, fb_pos.y).len > 0;
         const cursor = if (is_hover) state.cursor_hover orelse state.cursor_idle else state.cursor_idle orelse state.cursor_hover;
@@ -1320,7 +1325,19 @@ fn initGameState(
         } else |_| {}
     }
 
-    // Load MSSGFONT.SHP for crisp 4x5 Commodity Exchange terminal text
+    // Load CONVFONT.SHP for sharp 1-bit 7x8 Commodity Exchange terminal text
+    var conv_font: ?text_mod.Font = null;
+    if (tre_index.findEntry("CONVFONT.SHP")) |font_entry| {
+        const font_data = tre.extractFileData(tre_data, font_entry.offset, font_entry.size) catch null;
+        if (font_data) |fd| {
+            conv_font = text_mod.Font.load(allocator, fd, 0) catch null;
+            if (conv_font != null) {
+                std.debug.print("CONVFONT.SHP loaded ({d} glyphs)\n", .{conv_font.?.glyphCount()});
+            }
+        }
+    }
+
+    // Load MSSGFONT.SHP for compact 4x5 Mission Computer briefing text
     var comm_font: ?text_mod.Font = null;
     if (tre_index.findEntry("MSSGFONT.SHP")) |font_entry| {
         const font_data = tre.extractFileData(tre_data, font_entry.offset, font_entry.size) catch null;
@@ -1364,6 +1381,7 @@ fn initGameState(
         .mission_ui = null,
         .active_mission_count = 0,
         .opt_font = opt_font,
+        .conv_font = conv_font,
         .comm_font = comm_font,
         .hud_font = hud_font,
         .cursor_hover = cursor_hover,

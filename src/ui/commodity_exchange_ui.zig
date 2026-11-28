@@ -46,7 +46,7 @@ pub const ActionResult = enum {
 /// Visible item rows inside the left monitor screen (13, 11) - (111, 72).
 const VISIBLE_ROWS: usize = 6;
 const LIST_X: i16 = 13;
-const LIST_Y: i16 = 12;
+const LIST_Y: i16 = 11;
 const LIST_W: i16 = 98;
 const ROW_H: i16 = 10;
 
@@ -469,21 +469,26 @@ pub const CommodityExchangeUI = struct {
         const items = self.collectItems(cargo, &buf);
         self.clampSelection(items.len);
 
-        // Render left item list
+        // Render left item list (clipped cleanly inside the CRT bezel)
+        const monitor_clip = framebuffer_mod.ClipRect{ .x1 = 12, .y1 = 10, .x2 = 111, .y2 = 72 };
         if (small_font) |font| {
             if (items.len == 0) {
                 const empty_msg = if (self.mode == .buy) "NOTHING TO BUY" else "NOTHING TO SELL";
-                _ = font.drawTextColored(fb, 15, 36, empty_msg, highlight_idx);
+                var f = font.*;
+                if (f.measureText(empty_msg) > 96) f.spacing = 0;
+                _ = f.drawTextColoredClipped(fb, 14, 36, empty_msg, highlight_idx, monitor_clip);
             } else {
                 const end_idx = @min(items.len, self.scroll_offset + VISIBLE_ROWS);
                 for (self.scroll_offset..end_idx) |i| {
                     const row_y: u16 = @intCast(LIST_Y + @as(i16, @intCast(i - self.scroll_offset)) * ROW_H);
                     const is_sel = (i == self.selected_idx);
                     if (is_sel) {
-                        fb.fillRect(12, row_y, 100, 9, btn_idx);
+                        fb.fillRect(12, row_y, 100, 10, btn_idx);
                     }
                     const color = if (is_sel) bright_idx else accent_idx;
-                    _ = font.drawTextColored(fb, 14, row_y + 1, items[i].name, color);
+                    var f = font.*;
+                    if (f.measureText(items[i].name) > 96) f.spacing = 0;
+                    _ = f.drawTextColoredClipped(fb, 14, @as(i32, row_y) + 1, items[i].name, color, monitor_clip);
                 }
             }
         }
@@ -504,12 +509,12 @@ pub const CommodityExchangeUI = struct {
 
                 var line_buf: [48]u8 = undefined;
                 const price_str = std.fmt.bufPrint(&line_buf, "Price: {d}", .{item.price}) catch "";
-                _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 58, price_str, bright_idx);
+                _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 56, price_str, bright_idx);
 
                 const cid: tractor_cargo.CommodityId = @truncate(item.id);
                 const held = cargo.getQuantity(cid);
                 const qty_str = std.fmt.bufPrint(&line_buf, "Quantity: {d}  Free: {d}", .{ held, cargo.freeSpace() }) catch "";
-                _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 69, qty_str, accent_idx);
+                _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 68, qty_str, accent_idx);
 
                 const cred_str = std.fmt.bufPrint(&line_buf, "Credits: {d}", .{credits}) catch "";
                 _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 80, cred_str, highlight_idx);
@@ -517,9 +522,9 @@ pub const CommodityExchangeUI = struct {
         } else if (small_font) |font| {
             var line_buf: [48]u8 = undefined;
             const cred_str = std.fmt.bufPrint(&line_buf, "Credits: {d}", .{credits}) catch "";
-            _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 72, cred_str, highlight_idx);
+            _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 68, cred_str, highlight_idx);
             const cap_str = std.fmt.bufPrint(&line_buf, "Cargo Free: {d}", .{cargo.freeSpace()}) catch "";
-            _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 83, cap_str, accent_idx);
+            _ = font.drawTextColored(fb, PANEL_X + 6, PANEL_Y + 80, cap_str, accent_idx);
         }
 
         // Action button: BUY 1 / SELL 1
