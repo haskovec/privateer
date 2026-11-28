@@ -1025,12 +1025,12 @@ test "pager inactive when index is set" {
 test "RawMode has expected fields" {
     // Verify RawMode struct has fd and original_termios fields
     const info = @typeInfo(RawMode);
-    const fields = info.@"struct".fields;
+    const field_names = info.@"struct".field_names;
 
     // Should have exactly 2 fields
-    try std.testing.expectEqual(@as(usize, 2), fields.len);
+    try std.testing.expectEqual(@as(usize, 2), field_names.len);
 
     // Verify field names
-    try std.testing.expectEqualStrings("fd", fields[0].name);
-    try std.testing.expectEqualStrings("original_termios", fields[1].name);
+    try std.testing.expectEqualStrings("fd", field_names[0]);
+    try std.testing.expectEqualStrings("original_termios", field_names[1]);
 }

@@ -9,13 +9,27 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .target = target,
     });
+    const sdl_lib = sdl_dep.artifact("SDL3");
+
+    // Translate SDL3 C headers to a Zig module (Zig 0.17+ replaces @cImport)
+    const sdl_include_tree = sdl_lib.getEmittedIncludeTree();
+    const sdl_c_translate = b.addTranslateC(.{
+        .root_source_file = sdl_include_tree.path(b, "SDL3/SDL.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    sdl_c_translate.addIncludePath(sdl_include_tree);
+    const sdl_c_mod = sdl_c_translate.createModule();
 
     // Core engine module (library)
     const engine_mod = b.addModule("privateer", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .imports = &.{
+            .{ .name = "sdl_c", .module = sdl_c_mod },
+        },
     });
-    engine_mod.linkLibrary(sdl_dep.artifact("SDL3"));
+    engine_mod.linkLibrary(sdl_lib);
 
     // Main game executable
     const exe = b.addExecutable(.{
@@ -65,27 +79,21 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     // Extract step
     const extract_step = b.step("extract", "Run the asset extraction tool");
     const extract_cmd = b.addRunArtifact(extract_exe);
     extract_step.dependOn(&extract_cmd.step);
     extract_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        extract_cmd.addArgs(args);
-    }
+    extract_cmd.addPassthruArgs();
 
     // Repack step
     const repack_step = b.step("repack", "Run the asset repacking tool");
     const repack_cmd = b.addRunArtifact(repack_exe);
     repack_step.dependOn(&repack_cmd.step);
     repack_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        repack_cmd.addArgs(args);
-    }
+    repack_cmd.addPassthruArgs();
 
     // Sprite viewer CLI tool
     const sprite_exe = b.addExecutable(.{
@@ -106,9 +114,7 @@ pub fn build(b: *std.Build) void {
     const sprite_cmd = b.addRunArtifact(sprite_exe);
     sprite_step.dependOn(&sprite_cmd.step);
     sprite_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        sprite_cmd.addArgs(args);
-    }
+    sprite_cmd.addPassthruArgs();
 
     // Engine module tests
     const mod_tests = b.addTest(.{

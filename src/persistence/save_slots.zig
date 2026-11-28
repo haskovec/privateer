@@ -373,7 +373,7 @@ test "getSlotMetadata detects corrupt file" {
     defer closeTmpDir(&tmp);
 
     // Write correct size but bad magic
-    var bad_data: [SLOT_FILE_SIZE]u8 = .{0} ** SLOT_FILE_SIZE;
+    var bad_data: [SLOT_FILE_SIZE]u8 = @splat(0);
     bad_data[SLOT_HEADER_SIZE] = 'X'; // corrupt magic
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "slot_00.sav", .data = &bad_data });
 

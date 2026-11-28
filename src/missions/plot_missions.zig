@@ -494,7 +494,7 @@ test "parsePlotMission with no cargo has null cargo" {
         const cast_chunk = iffChunk("CAST", "PLAYER\x00\x00");
         const flag_chunk = iffChunk("FLAG", &[_]u8{0});
         const prog_chunk = iffChunk("PROG", &[_]u8{ 0x47, 0x01, 0x00, 0x00 });
-        const part_chunk = iffChunk("PART", &([_]u8{0} ** 45));
+        const part_chunk = iffChunk("PART", &@as([45]u8, @splat(0)));
         const scen_chunk = iffChunk("SCEN", &[_]u8{ 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF });
         const play_form = iffForm("PLAY", &scen_chunk);
         const scrp_form = iffForm("SCRP", &(cast_chunk ++ flag_chunk ++ prog_chunk ++ part_chunk ++ play_form));

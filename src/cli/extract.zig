@@ -302,7 +302,7 @@ test "extractAll writes files to temp directory" {
     const tre_total_size = toc_size + file0_data.len + file1_data.len;
 
     // Build TRE data
-    var tre_buf: [512]u8 = [_]u8{0} ** 512;
+    var tre_buf: [512]u8 = @splat(0);
     // Header
     std.mem.writeInt(u32, tre_buf[0..4], entry_count, .little);
     std.mem.writeInt(u32, tre_buf[4..8], toc_size, .little);

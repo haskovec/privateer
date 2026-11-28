@@ -251,6 +251,6 @@ test "readFileData reads correct bytes at LBA" {
 }
 
 test "readPvd rejects invalid data" {
-    const data = [_]u8{0} ** (17 * 2048);
+    const data: [17 * 2048]u8 = @splat(0);
     try std.testing.expectError(Iso9660Error.InvalidPvd, readPvd(&data));
 }

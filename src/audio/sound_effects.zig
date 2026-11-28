@@ -148,7 +148,7 @@ pub const SoundBank = struct {
 
     pub fn init(allocator: std.mem.Allocator) SoundBank {
         return .{
-            .samples = [_]?SoundSample{null} ** SoundEffect.COUNT,
+            .samples = @splat(null),
             .allocator = allocator,
         };
     }
@@ -410,7 +410,7 @@ test "SoundEffect values are contiguous from 0" {
 
 test "SoundSample duration calculation" {
     const sample = SoundSample{
-        .data = &[_]u8{128} ** 22050,
+        .data = &@as([22050]u8, @splat(128)),
         .sample_rate = 22050,
         .owned = false,
     };
@@ -419,7 +419,7 @@ test "SoundSample duration calculation" {
 
 test "SoundSample duration zero rate" {
     const sample = SoundSample{
-        .data = &[_]u8{128} ** 100,
+        .data = &@as([100]u8, @splat(128)),
         .sample_rate = 0,
         .owned = false,
     };

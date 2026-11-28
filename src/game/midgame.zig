@@ -349,7 +349,7 @@ test "MidgameSequence custom frame duration works" {
 
 test "MidgameSequence init rejects empty PAK data" {
     const allocator = std.testing.allocator;
-    const data = [_]u8{0} ** 4; // too small for valid PAK
+    const data: [4]u8 = @splat(0); // too small for valid PAK
     try std.testing.expectError(SequenceError.InvalidPak, MidgameSequence.init(allocator, &data));
 }
 

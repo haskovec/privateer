@@ -103,8 +103,8 @@ pub const MovieVoiceSet = struct {
 
     pub fn init(allocator: std.mem.Allocator) MovieVoiceSet {
         return .{
-            .player_clips = [_]?VoiceClip{null} ** PLAYER_CLIP_COUNT,
-            .pirate_clips = [_]?VoiceClip{null} ** PIRATE_CLIP_COUNT,
+            .player_clips = @splat(null),
+            .pirate_clips = @splat(null),
             .allocator = allocator,
         };
     }
@@ -210,7 +210,12 @@ test "loadVoiceClip rejects empty data" {
 
 test "loadVoiceClip rejects non-VOC data" {
     const allocator = std.testing.allocator;
-    const garbage = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF } ** 8;
+    const garbage = [_]u8{
+        0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF,
+        0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF,
+        0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF,
+        0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF,
+    };
     try std.testing.expectError(MovieVoiceError.InvalidVocData, loadVoiceClip(allocator, &garbage));
 }
 

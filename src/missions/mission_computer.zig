@@ -45,7 +45,7 @@ pub const MissionComputer = struct {
     pub fn init(allocator: std.mem.Allocator) MissionComputer {
         return .{
             .available = &.{},
-            .active = .{null} ** MAX_ACTIVE_MISSIONS,
+            .active = @splat(null),
             .active_count = 0,
             .allocator = allocator,
         };

@@ -402,13 +402,13 @@ test "VPK single entry decompresses to valid VOC" {
 
 test "parse rejects too-small data" {
     const allocator = std.testing.allocator;
-    const data = [_]u8{0} ** 8;
+    const data: [8]u8 = @splat(0);
     try std.testing.expectError(VpkError.InvalidSize, parse(allocator, &data));
 }
 
 test "parse rejects mismatched file size" {
     const allocator = std.testing.allocator;
-    var data = [_]u8{0} ** 16;
+    var data: [16]u8 = @splat(0);
     // Set file_size to 100 but actual data is only 16 bytes
     std.mem.writeInt(u32, data[0..4], 100, .little);
     try std.testing.expectError(VpkError.FileSizeMismatch, parse(allocator, &data));

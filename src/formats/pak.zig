@@ -332,7 +332,7 @@ test "getResource rejects out-of-bounds index" {
 }
 
 test "parse rejects too-small data" {
-    const data = [_]u8{0} ** 4; // below MIN_FILE_SIZE
+    const data: [4]u8 = @splat(0); // below MIN_FILE_SIZE
     try std.testing.expectError(PakError.InvalidSize, parse(std.testing.allocator, &data));
 }
 

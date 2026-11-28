@@ -199,7 +199,7 @@ test "drawCentered places text horizontally centered on 320px screen" {
 /// Build a minimal PAK file in a static buffer for testing.
 /// Each string becomes a null-terminated resource.
 fn makeTestPak(strings: []const []const u8) [256]u8 {
-    var buf: [256]u8 = [_]u8{0} ** 256;
+    var buf: [256]u8 = @splat(0);
     const header_size: u32 = 4 + @as(u32, @intCast(strings.len)) * 4 + 4;
     var total: u32 = header_size;
     for (strings) |s| {
