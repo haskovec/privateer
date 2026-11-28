@@ -127,7 +127,7 @@ pub const MissionTracker = struct {
     /// Create an empty mission tracker.
     pub fn init() MissionTracker {
         return .{
-            .tracked = .{null} ** MAX_TRACKED,
+            .tracked = @splat(null),
             .count = 0,
         };
     }
@@ -335,9 +335,9 @@ fn allNavPointsVisited(state: *const PatrolState) bool {
 /// Create a patrol objective for a mission.
 pub fn makePatrolObjective(nav_points: []const u8) ObjectiveState {
     var state = PatrolState{
-        .required_nav_points = .{0} ** MAX_NAV_POINTS,
+        .required_nav_points = @splat(0),
         .required_count = @intCast(@min(nav_points.len, MAX_NAV_POINTS)),
-        .visited = .{false} ** MAX_NAV_POINTS,
+        .visited = @splat(false),
     };
     for (0..state.required_count) |i| {
         state.required_nav_points[i] = nav_points[i];

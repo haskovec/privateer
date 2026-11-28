@@ -202,7 +202,7 @@ fn parseEquipment(allocator: std.mem.Allocator, form: *const iff.Chunk) ParseErr
     const compat_count = cmpt.data[0];
     if (cmpt.data.len < 1 + @as(usize, compat_count) * 2) return ParseError.MissingChunk;
 
-    var compatible_ships: [MAX_COMPATIBLE_SHIPS]u16 = [_]u16{0} ** MAX_COMPATIBLE_SHIPS;
+    var compatible_ships: [MAX_COMPATIBLE_SHIPS]u16 = @splat(0);
     const count = @min(compat_count, MAX_COMPATIBLE_SHIPS);
     for (0..count) |i| {
         const offset = 1 + i * 2;

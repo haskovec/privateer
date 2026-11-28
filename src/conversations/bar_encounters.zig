@@ -41,7 +41,7 @@ pub const PlotState = struct {
         return .{
             .current_series = 0,
             .current_mission = 0,
-            .flags = .{0} ** MAX_FLAGS,
+            .flags = @splat(0),
             .flag_count = 0,
             .completed = false,
         };

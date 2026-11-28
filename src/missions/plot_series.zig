@@ -100,7 +100,7 @@ pub const ValidationError = enum {
 
 /// Result of validating a plot mission.
 pub const ValidationResult = struct {
-    errors: [MAX_ERRORS]?ValidationError = .{null} ** MAX_ERRORS,
+    errors: [MAX_ERRORS]?ValidationError = @splat(null),
     error_count: usize = 0,
 
     const MAX_ERRORS = 16;
@@ -159,7 +159,7 @@ pub fn expectedMissionCount(series: u8) ?u8 {
 /// Count missions per series from an array of MissionIds.
 /// Returns an array indexed by series number (0-9) with counts.
 pub fn countBySeries(ids: []const MissionId) [10]u8 {
-    var counts = [_]u8{0} ** 10;
+    var counts: [10]u8 = @splat(0);
     for (ids) |id| {
         if (id.series < 10) {
             counts[id.series] += 1;

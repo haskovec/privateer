@@ -237,7 +237,7 @@ test "parseHeader reads 8-byte sprite header" {
 }
 
 test "parseHeader rejects too-small data" {
-    const data = [_]u8{0} ** 4; // only 4 bytes, need 8
+    const data: [4]u8 = @splat(0); // only 4 bytes, need 8
     try std.testing.expectError(SpriteError.UnexpectedEnd, parseHeader(&data));
 }
 
@@ -318,7 +318,7 @@ test "decode produces correct dimensions from header" {
 
 test "decode rejects zero-dimension sprite" {
     // Header with X1=-1, X2=0 => width = 0 + (-1) + 1 = 0
-    var data = [_]u8{0} ** 10;
+    var data: [10]u8 = @splat(0);
     data[2] = 0xFF; // X1 low byte
     data[3] = 0xFF; // X1 high byte => X1 = -1 (little-endian i16)
     data[4] = 1; // Y1=1

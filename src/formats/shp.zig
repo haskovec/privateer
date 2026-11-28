@@ -212,13 +212,13 @@ test "decodeSprite rejects out-of-bounds index" {
 }
 
 test "parse rejects too-small data" {
-    const data = [_]u8{0} ** 8; // below MIN_FILE_SIZE
+    const data: [8]u8 = @splat(0); // below MIN_FILE_SIZE
     try std.testing.expectError(ShpError.InvalidSize, parse(std.testing.allocator, &data));
 }
 
 test "parse rejects invalid offset table alignment" {
     // Craft data where first_offset - 4 is not divisible by 4
-    var data = [_]u8{0} ** 20;
+    var data: [20]u8 = @splat(0);
     // file_size = 20
     std.mem.writeInt(u32, data[0..4], 20, .little);
     // first_offset = 7 (not aligned: (7-4)%4 = 3 != 0)

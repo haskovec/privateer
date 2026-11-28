@@ -58,8 +58,8 @@ pub fn parseAttitude(allocator: std.mem.Allocator, data: []const u8) ParseError!
 
     var result = AttitudeData{
         .faction_count = 0,
-        .initial_dispositions = [_]i16{0} ** MAX_FACTIONS,
-        .kill_matrix = [_][MAX_FACTIONS]i8{[_]i8{0} ** MAX_FACTIONS} ** MAX_FACTIONS,
+        .initial_dispositions = @splat(0),
+        .kill_matrix = @splat(@splat(0)),
         .hostility_threshold = -30,
     };
 

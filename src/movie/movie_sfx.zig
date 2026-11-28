@@ -351,7 +351,7 @@ test "SfxBank.getSample returns null for out-of-range index" {
 
 test "SfxBank.loadFromPak rejects empty data" {
     const allocator = std.testing.allocator;
-    const too_small = [_]u8{0} ** 4;
+    const too_small: [4]u8 = @splat(0);
     var bank = SfxBank.init(allocator);
     defer bank.deinit();
 
@@ -360,7 +360,7 @@ test "SfxBank.loadFromPak rejects empty data" {
 
 test "SfxSample.durationMs calculates correctly" {
     const sample = SfxSample{
-        .samples = &[_]u8{128} ** 11025,
+        .samples = &@as([11025]u8, @splat(128)),
         .sample_rate = 11025,
         .allocator = std.testing.allocator,
     };
@@ -469,7 +469,7 @@ test "CombatSfxMap.getSfxIndex returns null for invalid indices" {
 
 test "CombatSfxMap.loadFromData rejects empty data" {
     const allocator = std.testing.allocator;
-    const too_small = [_]u8{0} ** 4;
+    const too_small: [4]u8 = @splat(0);
     var map = CombatSfxMap.init(allocator);
     defer map.deinit();
 

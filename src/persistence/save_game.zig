@@ -61,9 +61,9 @@ pub const CargoSlot = struct {
 /// No pointers, no allocations — designed for direct serialization.
 pub const SaveGameData = struct {
     // -- Player identity --
-    player_name: [MAX_NAME_LEN]u8 = [_]u8{0} ** MAX_NAME_LEN,
+    player_name: [MAX_NAME_LEN]u8 = @splat(0),
     player_name_len: u8 = 0,
-    player_callsign: [MAX_CALLSIGN_LEN]u8 = [_]u8{0} ** MAX_CALLSIGN_LEN,
+    player_callsign: [MAX_CALLSIGN_LEN]u8 = @splat(0),
     player_callsign_len: u8 = 0,
     credits: i32 = 0,
     current_ship_id: u16 = 0,
@@ -95,28 +95,28 @@ pub const SaveGameData = struct {
     // -- Cargo --
     cargo_capacity: u16 = 0,
     cargo_entry_count: u8 = 0,
-    cargo_entries: [MAX_CARGO_ENTRIES]CargoSlot = .{CargoSlot{}} ** MAX_CARGO_ENTRIES,
+    cargo_entries: [MAX_CARGO_ENTRIES]CargoSlot = @splat(CargoSlot{}),
 
     // -- Tractor beam --
     tractor_installed: bool = false,
     tractor_active: bool = false,
 
     // -- Reputation --
-    standings: [reputation_mod.MAX_FACTIONS]i16 = .{0} ** reputation_mod.MAX_FACTIONS,
+    standings: [reputation_mod.MAX_FACTIONS]i16 = @splat(0),
 
     // -- Plot state --
     plot_series: u8 = 0,
     plot_mission: u8 = 0,
     plot_completed: bool = false,
     plot_flag_count: u8 = 0,
-    plot_flags: [MAX_PLOT_FLAGS]u8 = .{0} ** MAX_PLOT_FLAGS,
+    plot_flags: [MAX_PLOT_FLAGS]u8 = @splat(0),
 
     // -- Equipment --
     equipment_count: u8 = 0,
-    equipment_ids: [MAX_EQUIPMENT]u16 = .{0} ** MAX_EQUIPMENT,
+    equipment_ids: [MAX_EQUIPMENT]u16 = @splat(0),
 
     // -- Kill statistics --
-    kills_by_faction: [reputation_mod.FACTION_COUNT]u32 = .{0} ** reputation_mod.FACTION_COUNT,
+    kills_by_faction: [reputation_mod.FACTION_COUNT]u32 = @splat(0),
 
     /// Get the player name as a string slice.
     pub fn getPlayerName(self: *const SaveGameData) []const u8 {
@@ -621,7 +621,7 @@ test "round-trip plot completed flag" {
 // -- Error handling tests --
 
 test "deserialize rejects invalid magic" {
-    var bytes = [_]u8{0} ** SAVE_SIZE;
+    var bytes: [SAVE_SIZE]u8 = @splat(0);
     bytes[0] = 'X'; // Bad magic
     bytes[1] = 'X';
     bytes[2] = 'X';

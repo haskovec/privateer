@@ -2,9 +2,7 @@
 //! Provides a safe Zig interface for SDL3 lifecycle management.
 
 const std = @import("std");
-const c = @cImport({
-    @cInclude("SDL3/SDL.h");
-});
+const c = @import("sdl_c");
 
 pub const InitError = error{
     SdlInitFailed,

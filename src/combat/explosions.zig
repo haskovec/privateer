@@ -212,7 +212,7 @@ pub const ExplosionSystem = struct {
     /// Create a new empty explosion system.
     pub fn init() ExplosionSystem {
         return .{
-            .explosions = [_]?Explosion{null} ** MAX_EXPLOSIONS,
+            .explosions = @splat(null),
             .active_count = 0,
         };
     }
@@ -297,7 +297,7 @@ pub const DebrisSystem = struct {
     /// Create a new empty debris system.
     pub fn init() DebrisSystem {
         return .{
-            .particles = [_]?DebrisParticle{null} ** MAX_DEBRIS,
+            .particles = @splat(null),
             .active_count = 0,
         };
     }

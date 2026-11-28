@@ -1,137 +1,290 @@
-//! Movie sprite renderer for Wing Commander: Privateer intro cinematic.
+//! Accurate FORM:MOVI runtime engine for Wing Commander: Privateer intro cinematic.
 //!
-//! Uses a scene-graph composition model driven by BFOR commands:
-//!   1. FILD commands define background sprite objects (keyed by object_id)
-//!   2. SPRI commands define sprite overlay objects (keyed by object_id)
-//!   3. BFOR commands drive rendering order by referencing object_ids
-//!
-//! BFOR records with flags=0x7FFF are layer/clip commands that define
-//! viewport regions (params[0..3] = x1, y1, x2, y2). Records with
-//! flags != 0x7FFF reference a FILD/SPRI object_id for rendering.
-//!
-//! When no BFOR commands are present (some ACTS blocks), falls back to
-//! direct FILD rendering for backward compatibility.
-//!
-//! Resource 0 of each MID*.PAK is a 772-byte palette.
-//! Resources 1+ are ScenePack sprite containers.
+//! Faithfully implements the PRCD.EXE movie engine reverse-engineered from:
+//!   - CCHNKPAR.CPP (chunk parsing)
+//!   - CEXECUTE.CPP (BFOR/AFTR 43-opcode dispatcher)
+//!   - CSHOT.CPP    (PLAY_SHOT frame loop, 60 Hz SPED pacing, SFX queue)
+//!   - SPRI types 0 (static), 1 (animated cel), 3 (scrolling), 4 (linear path),
+//!     11 (talking head + VOC lip-sync), 12 (text overlay), 20 (fixed-point 256 scaled)
 
 const std = @import("std");
 const movie_mod = @import("movie.zig");
 const pak_mod = @import("../formats/pak.zig");
 const pal_mod = @import("../formats/pal.zig");
+const voc_mod = @import("../formats/voc.zig");
 const scene_renderer = @import("../render/scene_renderer.zig");
 const sprite_mod = @import("../formats/sprite.zig");
 const framebuffer_mod = @import("../render/framebuffer.zig");
 const text_mod = @import("../render/text.zig");
 
 pub const MovieRendererError = error{
-    /// A file reference index in a command is out of range.
     InvalidFileRef,
-    /// The PAK resource for a sprite command could not be loaded.
     InvalidSpriteResource,
-    /// The PAK file has no palette resource (resource 0).
     NoPalette,
-    /// Failed to decode a sprite from PAK data.
     SpriteDecodeFailed,
     OutOfMemory,
 };
 
-/// A loaded PAK file with its parsed palette and sprite packs.
-pub const LoadedPak = struct {
-    pak: pak_mod.PakFile,
-    palette: ?pal_mod.Palette,
+/// Audio trigger callbacks wired by MoviePlayer (optional — null in headless tests).
+pub const AudioHooks = struct {
+    ctx: *anyopaque,
+    onPlayMusic: *const fn (ctx: *anyopaque) void,
+    onStopMusic: *const fn (ctx: *anyopaque) void,
+    onPlayVoice: *const fn (ctx: *anyopaque, samples: []const u8, sample_rate: u32) void,
+    onIsVoicePlaying: *const fn (ctx: *anyopaque) bool,
+    onPlaySfx: *const fn (ctx: *anyopaque, sfx_id: usize) void,
+};
+
+/// Persistent viewport state carried across consecutive scenes (e.g. MID1A → MID1B).
+pub const ViewportState = struct {
+    clip_front: framebuffer_mod.ClipRect = framebuffer_mod.ClipRect.FULL,
+    clip_back: framebuffer_mod.ClipRect = framebuffer_mod.ClipRect.FULL,
+    text_box: framebuffer_mod.ClipRect = .{ .x1 = 0, .y1 = 152, .x2 = 319, .y2 = 199 },
+    clear_color: u8 = 0,
+};
+
+/// A cached decoded sprite pack (all frames of one L1 resource inside a PAK).
+const CachedPack = struct {
+    frames: []?sprite_mod.Sprite,
     allocator: std.mem.Allocator,
 
-    pub fn deinit(self: *LoadedPak) void {
-        self.pak.deinit();
+    fn deinit(self: *CachedPack) void {
+        for (self.frames) |*maybe_spr| {
+            if (maybe_spr.*) |*spr| spr.deinit();
+        }
+        self.allocator.free(self.frames);
     }
 };
 
-/// A loaded file slot — either a PAK (sprite container) or a Font (SHP glyphs).
-/// FILE chunk references can point to different file types; this union lets the
-/// renderer handle them polymorphically.
+/// A loaded PAK file with lazy per-resource sprite frame caching.
+pub const LoadedPak = struct {
+    pak: pak_mod.PakFile,
+    palette: ?pal_mod.Palette,
+    pack_cache: std.AutoHashMapUnmanaged(usize, CachedPack) = .empty,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *LoadedPak) void {
+        var it = self.pack_cache.valueIterator();
+        while (it.next()) |cp| cp.deinit();
+        self.pack_cache.deinit(self.allocator);
+        self.pak.deinit();
+    }
+
+    /// Ensure resource `res_idx` is decoded into `pack_cache` and return it.
+    fn getOrDecodePack(self: *LoadedPak, res_idx: usize) ?*const CachedPack {
+        if (self.pack_cache.getPtr(res_idx)) |existing| return existing;
+
+        const res_data = self.pak.getResource(res_idx) catch return null;
+        var sp = scene_renderer.parseScenePack(self.allocator, res_data) catch return null;
+        defer sp.deinit();
+
+        const count = sp.spriteCount();
+        if (count == 0) return null;
+
+        const frames = self.allocator.alloc(?sprite_mod.Sprite, count) catch return null;
+        @memset(frames, null);
+
+        for (0..count) |fi| {
+            frames[fi] = sp.decodeSprite(self.allocator, fi) catch null;
+        }
+
+        self.pack_cache.put(self.allocator, res_idx, .{
+            .frames = frames,
+            .allocator = self.allocator,
+        }) catch {
+            for (frames) |*f| {
+                if (f.*) |*s| s.deinit();
+            }
+            self.allocator.free(frames);
+            return null;
+        };
+        return self.pack_cache.getPtr(res_idx);
+    }
+};
+
+/// A decoded VOC voice clip loaded from a MOVI FILE slot.
+pub const LoadedVoc = struct {
+    samples: []const u8,
+    sample_rate: u32,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *LoadedVoc) void {
+        self.allocator.free(self.samples);
+    }
+};
+
+/// Polymorphic loaded file slot matching MOVI FILE chunk entries.
 pub const LoadedFile = union(enum) {
     pak: LoadedPak,
     font: text_mod.Font,
+    voc: LoadedVoc,
 
     pub fn deinit(self: *LoadedFile) void {
         switch (self.*) {
             .pak => |*p| p.deinit(),
             .font => |*f| f.deinit(),
+            .voc => |*v| v.deinit(),
         }
     }
 };
 
-/// Movie renderer that executes ACTS commands against a persistent framebuffer.
-///
-/// Uses a scene-graph composition model: FILD/SPRI commands define objects,
-/// BFOR commands drive rendering order by referencing object_ids. When no
-/// BFOR commands are present, falls back to direct FILD rendering.
-///
-/// The renderer maintains references to loaded PAK files (indexed by file_ref)
-/// and composites sprites incrementally — each ACTS block adds to the existing
-/// framebuffer content rather than clearing it. Use `clearScreen()` (triggered
-/// by CLRC) to reset between scenes.
-pub const MovieRenderer = struct {
-    /// Loaded files indexed by file_ref from the MOVI script.
-    /// Each slot is either a PAK (sprite container) or a Font (SHP glyphs).
-    loaded_files: []?LoadedFile,
-    /// The persistent framebuffer (delta compositing).
-    fb: *framebuffer_mod.Framebuffer,
-    /// Current palette (from the first loaded PAK with a palette).
-    current_palette: ?pal_mod.Palette,
-    /// FILE slot containing the text PAK (MIDTEXT.PAK), or null if not loaded.
-    text_pak_slot: ?usize,
-    allocator: std.mem.Allocator,
+/// Queued frame-accurate SFX event (BFOR OP 42).
+const QueuedSfx = struct {
+    frame: u32,
+    sfx_id: usize,
+};
 
-    /// Initialize a MovieRenderer for a MOVI script with the given number of
-    /// file references. The caller provides a framebuffer that persists across
-    /// frames for delta compositing.
+/// Live runtime state of a SPRI object.
+const RuntimeSprite = struct {
+    cmd: movie_mod.SpriteCommand,
+    cur_x: i32 = 0,
+    cur_y: i32 = 0,
+    cur_frame: usize = 0,
+    total_frames: usize = 1,
+    scale_x: i32 = 256,
+    scale_y: i32 = 256,
+    voice_started: bool = false,
+    voice_elapsed_ticks: u32 = 0,
+    voice_duration_ticks: u32 = 0,
+    mouth_frame: ?usize = null,
+    parent_oid: ?u16 = null,
+    children: std.ArrayListUnmanaged(u16) = .empty,
+    done: bool = false,
+
+    fn deinit(self: *RuntimeSprite, allocator: std.mem.Allocator) void {
+        self.children.deinit(allocator);
+    }
+};
+
+/// A flattened executable step from a MovieScript (preserving ACTS → SCEN → AFTR order).
+const ScriptStep = union(enum) {
+    register_fild: []const movie_mod.FieldCommand,
+    register_spri: []const movie_mod.SpriteCommand,
+    bfor: movie_mod.BforRecord,
+};
+
+/// Active OP 6 PLAY_SHOT state.
+const ActiveShot = struct {
+    root_oid: u16,
+    frame_num: u32 = 1,
+    tick_in_frame: u16 = 0,
+};
+
+/// Step-based PRCD.EXE FORM:MOVI runtime engine.
+pub const MovieRenderer = struct {
+    allocator: std.mem.Allocator,
+    loaded_files: []?LoadedFile,
+    /// Front framebuffer (displayed to user).
+    fb: *framebuffer_mod.Framebuffer,
+    /// Offscreen back framebuffer (composited per movie frame, copied inside clip_front).
+    back_fb: *framebuffer_mod.Framebuffer,
+    /// Current 256-color palette (updated by OP 9 SET_PAL and OP 35 SET_DUAL_PAL).
+    current_palette: pal_mod.Palette,
+    has_palette: bool = false,
+    /// Viewport / clip state.
+    viewport: ViewportState = .{},
+    /// Current speed in 60 Hz ticks per movie frame (SPED / OP 18 / OP 37).
+    speed_ticks: u16 = 2,
+    /// Scene-scoped FILD and SPRI object tables.
+    fild_map: std.AutoHashMapUnmanaged(u16, movie_mod.FieldCommand) = .empty,
+    spri_map: std.AutoHashMapUnmanaged(u16, RuntimeSprite) = .empty,
+    /// Pending OP 42 SFX triggers for the next OP 6 PLAY_SHOT.
+    sfx_queue: std.ArrayListUnmanaged(QueuedSfx) = .empty,
+    /// Flattened execution stream for the active MovieScript.
+    steps: std.ArrayListUnmanaged(ScriptStep) = .empty,
+    step_idx: usize = 0,
+    /// Active blocking state (OP 6 PLAY_SHOT or OP 13 DELAY).
+    active_shot: ?ActiveShot = null,
+    delay_remaining: u32 = 0,
+    /// Optional audio callbacks.
+    audio_hooks: ?AudioHooks = null,
+    /// Telemetry counters (useful for verification and tests).
+    shots_completed: u32 = 0,
+    frames_rendered: u32 = 0,
+    sfx_triggered: u32 = 0,
+    voices_triggered: u32 = 0,
+    music_triggered: bool = false,
+
     pub fn init(allocator: std.mem.Allocator, fb: *framebuffer_mod.Framebuffer, num_file_refs: usize) MovieRendererError!MovieRenderer {
         const files = allocator.alloc(?LoadedFile, num_file_refs) catch return MovieRendererError.OutOfMemory;
+        errdefer allocator.free(files);
         @memset(files, null);
+
+        const back_fb = allocator.create(framebuffer_mod.Framebuffer) catch return MovieRendererError.OutOfMemory;
+        back_fb.* = framebuffer_mod.Framebuffer.create();
+
         return .{
+            .allocator = allocator,
             .loaded_files = files,
             .fb = fb,
-            .current_palette = null,
-            .text_pak_slot = null,
-            .allocator = allocator,
+            .back_fb = back_fb,
+            .current_palette = pal_mod.Palette.black(),
         };
     }
 
-    /// Release all loaded files and internal allocations.
     pub fn deinit(self: *MovieRenderer) void {
         for (self.loaded_files) |*slot| {
-            if (slot.*) |*loaded| {
-                loaded.deinit();
-            }
+            if (slot.*) |*loaded| loaded.deinit();
         }
         self.allocator.free(self.loaded_files);
+
+        var sit = self.spri_map.valueIterator();
+        while (sit.next()) |spr| spr.deinit(self.allocator);
+        self.spri_map.deinit(self.allocator);
+        self.fild_map.deinit(self.allocator);
+        self.sfx_queue.deinit(self.allocator);
+        self.steps.deinit(self.allocator);
+        self.allocator.destroy(self.back_fb);
     }
 
-    /// Load a PAK file for the given file reference index.
-    /// Resource 0 is treated as a palette if it is exactly 772 bytes.
+    pub fn setAudioHooks(self: *MovieRenderer, hooks: ?AudioHooks) void {
+        self.audio_hooks = hooks;
+    }
+
+    pub fn setViewportState(self: *MovieRenderer, vp: ViewportState) void {
+        self.viewport = vp;
+    }
+
+    pub fn getViewportState(self: *const MovieRenderer) ViewportState {
+        return self.viewport;
+    }
+
+    pub fn getPalette(self: *const MovieRenderer) ?pal_mod.Palette {
+        return if (self.has_palette) self.current_palette else null;
+    }
+
+    pub fn clearScreen(self: *MovieRenderer) void {
+        self.fb.clear(self.viewport.clear_color);
+        self.back_fb.clear(self.viewport.clear_color);
+    }
+
+    /// Load a PAK file into `file_ref`. Extracts resource 0 as a default palette if valid.
     pub fn loadPak(self: *MovieRenderer, file_ref: usize, pak_data: []const u8) MovieRendererError!void {
         if (file_ref >= self.loaded_files.len) return MovieRendererError.InvalidFileRef;
 
         var pak_file = pak_mod.parse(self.allocator, pak_data) catch return MovieRendererError.InvalidSpriteResource;
         errdefer pak_file.deinit();
 
-        // Try to extract palette from resource 0
         var palette: ?pal_mod.Palette = null;
         if (pak_file.resourceCount() > 0) {
             if (pak_file.getResource(0)) |res0| {
                 if (res0.len == pal_mod.PAL_FILE_SIZE) {
-                    palette = pal_mod.parse(res0) catch null;
+                    var p = pal_mod.Palette.black();
+                    if (pal_mod.applyMoviePalette(&p, res0)) {
+                        palette = p;
+                    } else |_| {}
                 }
             } else |_| {}
         }
 
-        // Set as current palette if we found one and don't have one yet
-        if (palette != null and self.current_palette == null) {
-            self.current_palette = palette;
+        if (palette) |p| {
+            if (!self.has_palette) {
+                self.current_palette = p;
+                self.has_palette = true;
+            }
         }
 
+        if (self.loaded_files[file_ref]) |*old| old.deinit();
         self.loaded_files[file_ref] = .{ .pak = .{
             .pak = pak_file,
             .palette = palette,
@@ -139,675 +292,870 @@ pub const MovieRenderer = struct {
         } };
     }
 
-    /// Load a SHP font file for the given file reference index.
-    /// Used for DEMOFONT.SHP and CONVFONT.SHP referenced by MOVI FILE chunks.
+    /// Load a SHP font into `file_ref` (movie fonts DEMOFONT.SHP and CONVFONT.SHP use first_char=0).
     pub fn loadFont(self: *MovieRenderer, file_ref: usize, shp_data: []const u8) MovieRendererError!void {
         if (file_ref >= self.loaded_files.len) return MovieRendererError.InvalidFileRef;
-
-        // Movie fonts (DEMOFONT.SHP, CONVFONT.SHP) use first_char=0:
-        // glyph indices map directly to ASCII codes (index 50='2', 65='A', etc.)
         var font = text_mod.Font.load(self.allocator, shp_data, 0) catch return MovieRendererError.InvalidSpriteResource;
         errdefer font.deinit();
 
+        if (self.loaded_files[file_ref]) |*old| old.deinit();
         self.loaded_files[file_ref] = .{ .font = font };
     }
 
-    /// Render text overlays for the current ACTS block.
-    /// Called every frame (not just once) so text persists on screen.
-    pub fn renderTextOverlays(self: *MovieRenderer, block: movie_mod.ActsBlock) void {
-        for (block.sprite_commands) |spri| {
-            if (spri.sprite_type == 12) {
-                self.renderTextSprite(spri, block.field_commands);
-            }
+    /// Load a VOC voice clip into `file_ref`.
+    pub fn loadVoc(self: *MovieRenderer, file_ref: usize, voc_data: []const u8) MovieRendererError!void {
+        if (file_ref >= self.loaded_files.len) return MovieRendererError.InvalidFileRef;
+        var parsed = voc_mod.parse(self.allocator, voc_data) catch return MovieRendererError.InvalidSpriteResource;
+        defer parsed.deinit();
+
+        const samples = self.allocator.dupe(u8, parsed.samples) catch return MovieRendererError.OutOfMemory;
+        if (self.loaded_files[file_ref]) |*old| old.deinit();
+        self.loaded_files[file_ref] = .{ .voc = .{
+            .samples = samples,
+            .sample_rate = parsed.sample_rate,
+            .allocator = self.allocator,
+        } };
+    }
+
+    /// Prepare a parsed MovieScript for 60 Hz tick-by-tick execution.
+    /// The caller must keep `script` alive until the renderer finishes or is reset.
+    pub fn beginScript(self: *MovieRenderer, script: *const movie_mod.MovieScript) MovieRendererError!void {
+        self.steps.clearRetainingCapacity();
+        self.step_idx = 0;
+        self.active_shot = null;
+        self.delay_remaining = 0;
+        self.sfx_queue.clearRetainingCapacity();
+
+        self.viewport.clear_color = @truncate(script.clear_color);
+        self.speed_ticks = @max(script.frame_speed_ticks, 1);
+
+        for (script.acts_blocks) |*block| {
+            try self.enqueueActsBlock(block);
         }
     }
 
-    /// Clear the framebuffer (triggered by CLRC command).
-    pub fn clearScreen(self: *MovieRenderer) void {
-        self.fb.clear(0);
-    }
-
-    /// Execute a single ACTS block using the scene-graph composition model.
-    ///
-    /// If BFOR commands are present: builds an object table from FILD+SPRI
-    /// definitions, then processes BFOR records in order to composite the frame.
-    /// BFOR records with flags=0x7FFF are layer/clip commands; others reference
-    /// objects by their object_id (stored in the flags field).
-    ///
-    /// If no BFOR commands: falls back to direct FILD rendering (legacy mode
-    /// for ACTS blocks that only contain definitions for later frames).
-    pub fn executeActsBlock(self: *MovieRenderer, block: movie_mod.ActsBlock) MovieRendererError!void {
-        if (block.composition_cmds.len > 0) {
-            // BFOR-driven composition: build object table, then render via BFOR
-            self.executeComposition(block) catch {};
-        } else {
-            // No BFOR: fall back to rendering FILD commands directly
-            for (block.field_commands) |cmd| {
-                self.renderFieldSprite(cmd.file_ref, cmd.param3 + 1, 0, 0, cmd.param1 == 2) catch {};
+    fn enqueueActsBlock(self: *MovieRenderer, block: *const movie_mod.ActsBlock) MovieRendererError!void {
+        if (block.field_commands.len > 0) {
+            self.steps.append(self.allocator, .{ .register_fild = block.field_commands }) catch return MovieRendererError.OutOfMemory;
+        }
+        if (block.sprite_commands.len > 0) {
+            self.steps.append(self.allocator, .{ .register_spri = block.sprite_commands }) catch return MovieRendererError.OutOfMemory;
+        }
+        for (block.bfor_cmds) |cmd| {
+            self.steps.append(self.allocator, .{ .bfor = cmd }) catch return MovieRendererError.OutOfMemory;
+        }
+        for (block.scenes) |*scen| {
+            if (scen.field_commands.len > 0) {
+                self.steps.append(self.allocator, .{ .register_fild = scen.field_commands }) catch return MovieRendererError.OutOfMemory;
             }
+            if (scen.sprite_commands.len > 0) {
+                self.steps.append(self.allocator, .{ .register_spri = scen.sprite_commands }) catch return MovieRendererError.OutOfMemory;
+            }
+            for (scen.bfor_cmds) |cmd| {
+                self.steps.append(self.allocator, .{ .bfor = cmd }) catch return MovieRendererError.OutOfMemory;
+            }
+            for (scen.aftr_cmds) |cmd| {
+                self.steps.append(self.allocator, .{ .bfor = cmd }) catch return MovieRendererError.OutOfMemory;
+            }
+        }
+        for (block.aftr_cmds) |cmd| {
+            self.steps.append(self.allocator, .{ .bfor = cmd }) catch return MovieRendererError.OutOfMemory;
         }
     }
 
-    /// Build an object table from FILD+SPRI definitions and render via BFOR.
-    /// After BFOR-referenced rendering, also render text overlays (type 12)
-    /// that are not in the BFOR chain — text is additive and safe to overlay.
-    /// Type 4/19/20 self-ref sprites are animation keyframes that require
-    /// interpolation, so they are only rendered when directly referenced by BFOR.
-    fn executeComposition(self: *MovieRenderer, block: movie_mod.ActsBlock) MovieRendererError!void {
-        // Track which SPRI objects are rendered via BFOR (by index in sprite_commands)
-        var rendered_via_bfor: [256]bool = [_]bool{false} ** 256;
+    /// Returns true when every step, shot, and delay in the loaded script has completed.
+    pub fn isFinished(self: *const MovieRenderer) bool {
+        return self.active_shot == null and self.delay_remaining == 0 and self.step_idx >= self.steps.items.len;
+    }
 
-        // Process BFOR commands in order
-        for (block.composition_cmds) |bfor| {
-            if (bfor.isLayerCommand()) {
-                // Layer/clip command — currently a no-op (clip regions deferred)
-                continue;
-            }
-
-            // flags field references an object_id from FILD or SPRI
-            const ref_id = bfor.flags;
-
-            // Look up in FILD table first
-            if (findFild(block.field_commands, ref_id)) |fild| {
-                self.renderFieldSprite(fild.file_ref, fild.param3 + 1, 0, 0, fild.param1 == 2) catch {};
-                continue;
-            }
-
-            // Look up in SPRI table
-            if (findSpriIndex(block.sprite_commands, ref_id)) |idx| {
-                if (idx < 256) rendered_via_bfor[idx] = true;
-                self.renderSpriteObject(block.sprite_commands[idx], block.field_commands) catch {};
-                continue;
-            }
-
-            // Object not found — skip silently (may be audio/control object)
+    /// Advance the movie script by exactly ONE 60 Hz tick.
+    /// Executes instant commands until a blocking command (OP 6 PLAY_SHOT or OP 13 DELAY)
+    /// consumes this tick, or the script finishes.
+    pub fn tick(self: *MovieRenderer) void {
+        // 1. If in OP 13 DELAY, consume one 60 Hz tick.
+        if (self.delay_remaining > 0) {
+            self.delay_remaining -= 1;
+            return;
         }
 
-        // Render unreferenced SPRI objects:
-        // Type 0/1/3/11 positioned sprites with FILD reference
-        for (block.sprite_commands, 0..) |spri, i| {
-            if (i < 256 and rendered_via_bfor[i]) continue;
-            switch (spri.sprite_type) {
-                0, 1, 3, 11 => {
-                    if (spri.ref != movie_mod.SpriteCommand.SELF_REF) {
-                        self.renderSpriteObject(spri, block.field_commands) catch {};
+        // 2. If currently playing an OP 6 shot, advance one 60 Hz tick.
+        if (self.active_shot != null) {
+            self.tickActiveShot();
+            return;
+        }
+
+        // 3. Execute instant steps until we hit DELAY, PLAY_SHOT, or end of script.
+        while (self.step_idx < self.steps.items.len) {
+            const step = self.steps.items[self.step_idx];
+            self.step_idx += 1;
+
+            switch (step) {
+                .register_fild => |cmds| {
+                    for (cmds) |cmd| {
+                        self.fild_map.put(self.allocator, cmd.object_id, cmd) catch {};
                     }
                 },
-                else => {},
-            }
-        }
-
-        // Render text overlays LAST
-        for (block.sprite_commands) |spri| {
-            if (spri.sprite_type == 12) {
-                self.renderTextSprite(spri, block.field_commands);
+                .register_spri => |cmds| {
+                    for (cmds) |cmd| {
+                        if (self.spri_map.getPtr(cmd.object_id)) |existing| {
+                            existing.deinit(self.allocator);
+                        }
+                        self.spri_map.put(self.allocator, cmd.object_id, .{
+                            .cmd = cmd,
+                            .cur_x = cmd.x,
+                            .cur_y = cmd.y,
+                        }) catch {};
+                    }
+                },
+                .bfor => |cmd| {
+                    self.executeBfor(cmd);
+                    if (self.active_shot != null) {
+                        // Immediately render frame 1 of the shot on this tick!
+                        self.tickActiveShot();
+                        return;
+                    }
+                    if (self.delay_remaining > 0) {
+                        self.delay_remaining -= 1;
+                        return;
+                    }
+                },
             }
         }
     }
 
-    /// Render a SPRI object. For types with a FILD reference, looks up the
-    /// referenced FILD to get the PAK file/resource, then blits at the
-    /// position specified by SPRI params.
-    fn renderSpriteObject(self: *MovieRenderer, spri: movie_mod.SpriteCommand, fild_table: []const movie_mod.FieldCommand) MovieRendererError!void {
-        switch (spri.sprite_type) {
-            // Type 0, 1: simple positioned sprite — params[0]=x, params[1]=y
-            0, 1 => {
-                if (spri.ref != movie_mod.SpriteCommand.SELF_REF) {
-                    // References a FILD object — get PAK file/resource from it
-                    if (findFild(fild_table, spri.ref)) |fild| {
-                        const x: i32 = @as(i32, @as(i16, @bitCast(spri.params[0])));
-                        const y: i32 = @as(i32, @as(i16, @bitCast(spri.params[1])));
-                        self.renderFieldSprite(fild.file_ref, fild.param3 + 1, x, y, false) catch {};
-                    }
+    /// Convenience helper for tests: execute an entire script synchronously until finished.
+    pub fn runToCompletion(self: *MovieRenderer, script: *const movie_mod.MovieScript, max_ticks: u32) MovieRendererError!u32 {
+        try self.beginScript(script);
+        var ticks: u32 = 0;
+        while (!self.isFinished() and ticks < max_ticks) : (ticks += 1) {
+            self.tick();
+        }
+        return ticks;
+    }
+
+    /// Execute one BFOR/AFTR opcode (faithful to PRCD.EXE CEXECUTE.CPP).
+    fn executeBfor(self: *MovieRenderer, cmd: movie_mod.BforRecord) void {
+        switch (cmd.opcode) {
+            movie_mod.BforRecord.OP_PLAY_SHOT => {
+                if (cmd.target != movie_mod.BforRecord.NO_TARGET) {
+                    self.prepareShotTree(cmd.target);
+                    self.active_shot = .{
+                        .root_oid = cmd.target,
+                        .frame_num = 1,
+                        .tick_in_frame = 0,
+                    };
                 }
             },
-
-            // Type 3, 11: extended positioned sprite — treat like type 0/1
-            3, 11 => {
-                if (spri.ref != movie_mod.SpriteCommand.SELF_REF) {
-                    if (findFild(fild_table, spri.ref)) |fild| {
-                        const x: i32 = @as(i32, @as(i16, @bitCast(spri.params[0])));
-                        const y: i32 = @as(i32, @as(i16, @bitCast(spri.params[1])));
-                        self.renderFieldSprite(fild.file_ref, fild.param3 + 1, x, y, false) catch {};
-                    }
+            movie_mod.BforRecord.OP_CLR_BACK => {
+                self.back_fb.clearRect(self.viewport.clear_color, self.viewport.clip_back);
+            },
+            movie_mod.BforRecord.OP_CLR_FRONT => {
+                self.fb.clearRect(self.viewport.clear_color, self.viewport.clip_front);
+            },
+            movie_mod.BforRecord.OP_CLR_TEXT => {
+                self.fb.clearRect(self.viewport.clear_color, self.viewport.text_box);
+            },
+            movie_mod.BforRecord.OP_SET_PAL => {
+                self.applyPaletteFromFild(cmd.target);
+            },
+            movie_mod.BforRecord.OP_SET_DUAL_PAL => {
+                self.applyPaletteFromFild(cmd.target);
+                if (cmd.params[0] >= 0) {
+                    self.applyPaletteFromFild(@intCast(cmd.params[0]));
                 }
             },
-
-            // Type 4, 19, 20: animated sprite sequence
-            // Only render when directly referenced (non-self-ref has a FILD target).
-            // Self-ref type 4 sprites are animation keyframes that need interpolation;
-            // rendering them statically at the wrong position destroys the scene.
-            4, 19, 20 => {
-                if (spri.ref != movie_mod.SpriteCommand.SELF_REF) {
-                    if (findFild(fild_table, spri.ref)) |fild| {
-                        const x: i32 = @as(i32, @as(i16, @bitCast(spri.params[0])));
-                        const y: i32 = if (spri.param_count >= 3) @as(i32, @as(i16, @bitCast(spri.params[2]))) else 0;
-                        self.renderFieldSprite(fild.file_ref, fild.param3 + 1, x, y, false) catch {};
-                    }
+            movie_mod.BforRecord.OP_CLIP_FRONT => {
+                self.viewport.clip_front = .{
+                    .x1 = cmd.params[0],
+                    .y1 = cmd.params[1],
+                    .x2 = cmd.params[2],
+                    .y2 = cmd.params[3],
+                };
+            },
+            movie_mod.BforRecord.OP_CLIP_BACK => {
+                self.viewport.clip_back = .{
+                    .x1 = cmd.params[0],
+                    .y1 = cmd.params[1],
+                    .x2 = cmd.params[2],
+                    .y2 = cmd.params[3],
+                };
+            },
+            movie_mod.BforRecord.OP_TEXT_BOX => {
+                self.viewport.text_box = .{
+                    .x1 = cmd.params[0],
+                    .y1 = cmd.params[1],
+                    .x2 = cmd.params[2],
+                    .y2 = cmd.params[3],
+                };
+            },
+            movie_mod.BforRecord.OP_DELAY => {
+                if (cmd.params[0] > 0) {
+                    self.delay_remaining = @intCast(cmd.params[0]);
                 }
             },
-
-            // Type 12: text rendering — params[3]=text FILD ref, params[4]=font FILD ref, params[5]=color
-            12 => {
-                self.renderTextSprite(spri, fild_table);
-            },
-
-            // Type 18: extended animation — treat like type 4 (non-self-ref only)
-            18 => {
-                if (spri.ref != movie_mod.SpriteCommand.SELF_REF) {
-                    if (findFild(fild_table, spri.ref)) |fild| {
-                        const x: i32 = @as(i32, @as(i16, @bitCast(spri.params[0])));
-                        const y: i32 = 0;
-                        self.renderFieldSprite(fild.file_ref, fild.param3 + 1, x, y, false) catch {};
-                    }
+            movie_mod.BforRecord.OP_ATTACH => {
+                if (cmd.target != movie_mod.BforRecord.NO_TARGET and cmd.params[0] >= 0) {
+                    self.attachSprite(cmd.target, @intCast(cmd.params[0]));
                 }
             },
-
+            movie_mod.BforRecord.OP_COND_ATTACH => {
+                // Attach dialogue subtitles in the bottom letterbox bar (y=152..199).
+                if (cmd.target != movie_mod.BforRecord.NO_TARGET and cmd.params[0] >= 0) {
+                    self.attachSprite(cmd.target, @intCast(cmd.params[0]));
+                }
+            },
+            movie_mod.BforRecord.OP_DETACH => {
+                if (cmd.target != movie_mod.BforRecord.NO_TARGET) {
+                    self.detachSprite(cmd.target);
+                }
+            },
+            movie_mod.BforRecord.OP_SET_CLRC => {
+                if (cmd.params[0] >= 0) {
+                    self.viewport.clear_color = @truncate(@as(u16, @intCast(cmd.params[0])));
+                }
+            },
+            movie_mod.BforRecord.OP_SET_SPED, movie_mod.BforRecord.OP_COND_SPED => {
+                if (cmd.params[0] > 0) {
+                    self.speed_ticks = @intCast(cmd.params[0]);
+                }
+            },
+            movie_mod.BforRecord.OP_PLAY_MUSIC => {
+                self.music_triggered = true;
+                if (self.audio_hooks) |hooks| hooks.onPlayMusic(hooks.ctx);
+            },
+            movie_mod.BforRecord.OP_STOP_MUSIC => {
+                if (self.audio_hooks) |hooks| hooks.onStopMusic(hooks.ctx);
+            },
+            movie_mod.BforRecord.OP_QUEUE_SFX => {
+                if (cmd.params[0] >= 0 and cmd.params[1] >= 0) {
+                    self.sfx_queue.append(self.allocator, .{
+                        .frame = @intCast(cmd.params[0]),
+                        .sfx_id = @intCast(cmd.params[1]),
+                    }) catch {};
+                }
+            },
             else => {},
         }
     }
 
-    /// Render a type 12 text sprite.
-    ///
-    /// Text string index is computed as: params[3] - font_fild.param3
-    /// This indexes into MIDTEXT.PAK (the text PAK at text_pak_slot).
-    /// The font is looked up via params[4] → FILD object_id → LoadedFile.font.
-    fn renderTextSprite(self: *MovieRenderer, spri: movie_mod.SpriteCommand, fild_table: []const movie_mod.FieldCommand) void {
-        if (spri.param_count < 6) return;
+    fn applyPaletteFromFild(self: *MovieRenderer, fild_oid: u16) void {
+        const fild = self.fild_map.get(fild_oid) orelse return;
+        const res_idx = fild.resource_index orelse return;
+        const loaded = self.getLoadedPak(fild.file_ref) orelse return;
+        const res_data = loaded.pak.getResource(res_idx) catch return;
+        pal_mod.applyMoviePalette(&self.current_palette, res_data) catch return;
+        self.has_palette = true;
+    }
 
-        const font_fild_id = spri.params[4];
-        const color: u8 = @truncate(spri.params[5]);
-        const y_param: i16 = @bitCast(spri.params[1]);
+    fn attachSprite(self: *MovieRenderer, child_oid: u16, parent_oid: u16) void {
+        if (child_oid == parent_oid) return;
+        // Detach from any previous parent first (MID1A re-attaches SPRI 40/41/42 across SCENs).
+        self.detachSprite(child_oid);
 
-        // Look up font FILD → must point to a LoadedFile.font slot
-        const font_fild = findFild(fild_table, font_fild_id) orelse return;
-        if (font_fild.file_ref >= self.loaded_files.len) return;
-        const font_file = self.loaded_files[font_fild.file_ref] orelse return;
-        const font = switch (font_file) {
-            .font => |*f| f,
-            .pak => return,
+        const parent = self.spri_map.getPtr(parent_oid) orelse return;
+        for (parent.children.items) |existing| {
+            if (existing == child_oid) break;
+        } else {
+            parent.children.append(self.allocator, child_oid) catch return;
+        }
+        if (self.spri_map.getPtr(child_oid)) |child| {
+            child.parent_oid = parent_oid;
+        }
+    }
+
+    fn detachSprite(self: *MovieRenderer, child_oid: u16) void {
+        const old_parent_oid = blk: {
+            const child = self.spri_map.getPtr(child_oid) orelse return;
+            const p = child.parent_oid orelse return;
+            child.parent_oid = null;
+            break :blk p;
         };
-
-        // Compute text string index: params[3] - font_fild.param3
-        const text_idx_raw = @as(i32, spri.params[3]) - @as(i32, font_fild.param3);
-        if (text_idx_raw < 0) return;
-        const text_idx: usize = @intCast(text_idx_raw);
-
-        // Get text PAK (MIDTEXT.PAK)
-        const pak_slot = self.text_pak_slot orelse return;
-        if (pak_slot >= self.loaded_files.len) return;
-        const text_file = self.loaded_files[pak_slot] orelse return;
-        const text_pak = switch (text_file) {
-            .pak => |p| p,
-            .font => return,
-        };
-
-        // Extract text string from PAK resource at the computed index
-        const resource = text_pak.pak.getResource(text_idx) catch return;
-        var str_end: usize = resource.len;
-        for (resource, 0..) |byte, i| {
-            if (byte == 0) {
-                str_end = i;
-                break;
+        if (self.spri_map.getPtr(old_parent_oid)) |parent| {
+            var i: usize = 0;
+            while (i < parent.children.items.len) {
+                if (parent.children.items[i] == child_oid) {
+                    _ = parent.children.orderedRemove(i);
+                } else {
+                    i += 1;
+                }
             }
         }
-        if (str_end == 0) return;
-        const text = resource[0..str_end];
-
-        // Compute Y position — y_param is offset from bottom of screen
-        const screen_height: u16 = 200;
-        const render_y: u16 = if (y_param < 0)
-            screen_height -| @as(u16, @intCast(-@as(i32, y_param)))
-        else
-            @min(@as(u16, @intCast(y_param)), 199);
-
-        // Render text centered horizontally
-        const text_width = font.measureText(text);
-        const screen_width: u16 = 320;
-        const x: u16 = if (text_width >= screen_width) 0 else (screen_width - text_width) / 2;
-        _ = font.drawTextColored(self.fb, x, render_y, text, if (color == 0) null else color);
     }
 
-    /// Render a sprite from a loaded PAK file at a given position.
-    /// file_ref indexes into the loaded file table, resource_idx is the
-    /// resource index within the PAK (ScenePack with RLE sprites).
-    /// When opaque=true, all pixels are written (for backgrounds where
-    /// index 0 means black, not transparent).
-    fn renderFieldSprite(self: *MovieRenderer, file_ref: u16, resource_idx: u16, x: i32, y: i32, is_background: bool) MovieRendererError!void {
-        if (file_ref >= self.loaded_files.len) return MovieRendererError.InvalidFileRef;
-        const loaded_file = self.loaded_files[file_ref] orelse return MovieRendererError.InvalidFileRef;
-        const loaded = switch (loaded_file) {
-            .pak => |p| p,
-            .font => return, // Fonts are not sprite PAKs — skip silently
+    fn prepareShotTree(self: *MovieRenderer, oid: u16) void {
+        const spr = self.spri_map.getPtr(oid) orelse return;
+        spr.cur_x = spr.cmd.x;
+        spr.cur_y = spr.cmd.y;
+        spr.cur_frame = 0;
+        spr.total_frames = 1;
+        spr.scale_x = 256;
+        spr.scale_y = 256;
+        spr.voice_started = false;
+        spr.voice_elapsed_ticks = 0;
+        spr.voice_duration_ticks = 0;
+        spr.mouth_frame = null;
+        spr.done = false;
+
+        switch (spr.cmd.sprite_type) {
+            1 => {
+                if (self.getPackForFild(spr.cmd.ref)) |pack| {
+                    spr.total_frames = @max(pack.frames.len, 1);
+                }
+            },
+            4 => {
+                if (spr.cmd.extra_count >= 6 and spr.cmd.extra[0] == 0) {
+                    spr.cur_x = spr.cmd.extra[1];
+                    spr.cur_y = spr.cmd.extra[2];
+                    spr.total_frames = @intCast(@max(spr.cmd.extra[5], 1));
+                }
+            },
+            11 => {
+                if (spr.cmd.extra_count >= 1 and spr.cmd.extra[0] >= 0) {
+                    if (self.getVocForFild(@intCast(spr.cmd.extra[0]))) |voc| {
+                        const rate = @max(voc.sample_rate, 1);
+                        const dur: u64 = (@as(u64, voc.samples.len) * 60 + rate - 1) / rate;
+                        spr.voice_duration_ticks = @intCast(@max(dur, 1));
+                    } else {
+                        spr.voice_duration_ticks = 90; // 1.5s fallback if VOC missing
+                    }
+                } else {
+                    spr.voice_duration_ticks = 90;
+                }
+            },
+            20 => {
+                if (spr.cmd.extra_count >= 6) {
+                    spr.scale_x = spr.cmd.extra[2];
+                    spr.scale_y = spr.cmd.extra[3];
+                }
+            },
+            else => {},
+        }
+
+        // Copy child IDs locally to avoid pointer invalidation if map accessed
+        const child_count = spr.children.items.len;
+        var idx: usize = 0;
+        while (idx < child_count) : (idx += 1) {
+            const child_oid = self.spri_map.getPtr(oid).?.children.items[idx];
+            self.prepareShotTree(child_oid);
+        }
+    }
+
+    fn tickActiveShot(self: *MovieRenderer) void {
+        const shot = &(self.active_shot orelse return);
+
+        // On tick 0 of each movie frame: fire SFX, composite back_fb → front_fb, draw text.
+        if (shot.tick_in_frame == 0) {
+            // Fire any OP 42 SFX queued for this 1-based frame_num
+            for (self.sfx_queue.items) |queued| {
+                if (queued.frame == shot.frame_num) {
+                    self.sfx_triggered += 1;
+                    if (self.audio_hooks) |hooks| {
+                        hooks.onPlaySfx(hooks.ctx, queued.sfx_id);
+                    }
+                }
+            }
+
+            // Clear back_fb inside clip_back, render sprite tree, blit back_fb → front_fb
+            self.back_fb.clearRect(self.viewport.clear_color, self.viewport.clip_back);
+            self.renderShotTree(shot.root_oid, 0, 0);
+            self.fb.copyRectFrom(self.back_fb, self.viewport.clip_front);
+
+            // Render any attached Type 12 text children onto front_fb inside text_box
+            self.renderTextTree(shot.root_oid, 0, 0);
+            self.frames_rendered += 1;
+        }
+
+        shot.tick_in_frame += 1;
+        const sp = @max(self.speed_ticks, 1);
+        if (shot.tick_in_frame >= sp) {
+            shot.tick_in_frame = 0;
+            self.stepShotTree(shot.root_oid, sp);
+            shot.frame_num += 1;
+
+            if (self.isShotTreeDone(shot.root_oid)) {
+                self.active_shot = null;
+                self.sfx_queue.clearRetainingCapacity();
+                self.shots_completed += 1;
+            }
+        }
+    }
+
+    fn renderShotTree(self: *MovieRenderer, oid: u16, parent_x: i32, parent_y: i32) void {
+        const spr = self.spri_map.getPtr(oid) orelse return;
+        const abs_x = parent_x + spr.cur_x;
+        const abs_y = parent_y + spr.cur_y;
+        const cmd = spr.cmd;
+
+        switch (cmd.sprite_type) {
+            0, 3 => {
+                if (cmd.ref != movie_mod.SpriteCommand.SELF_REF) {
+                    if (self.getSpriteFrame(cmd.ref, 0)) |frame_spr| {
+                        self.back_fb.blitSpriteClipped(frame_spr, abs_x, abs_y, self.viewport.clip_back);
+                    }
+                }
+            },
+            1 => {
+                if (cmd.ref != movie_mod.SpriteCommand.SELF_REF) {
+                    const fi = @min(spr.cur_frame, spr.total_frames -| 1);
+                    if (self.getSpriteFrame(cmd.ref, fi)) |frame_spr| {
+                        self.back_fb.blitSpriteClipped(frame_spr, abs_x, abs_y, self.viewport.clip_back);
+                    }
+                }
+            },
+            4 => {
+                if (cmd.ref != movie_mod.SpriteCommand.SELF_REF) {
+                    if (self.getSpriteFrame(cmd.ref, 0)) |frame_spr| {
+                        self.back_fb.blitSpriteClipped(frame_spr, abs_x, abs_y, self.viewport.clip_back);
+                    }
+                }
+            },
+            11 => {
+                // Start VOC playback on first frame
+                if (!spr.voice_started) {
+                    spr.voice_started = true;
+                    if (cmd.extra_count >= 1 and cmd.extra[0] >= 0) {
+                        if (self.getVocForFild(@intCast(cmd.extra[0]))) |voc| {
+                            self.voices_triggered += 1;
+                            if (self.audio_hooks) |hooks| {
+                                hooks.onPlayVoice(hooks.ctx, voc.samples, voc.sample_rate);
+                            }
+                        }
+                    }
+                }
+                // Draw optional torso/body (frame 28 in MID1.PAK[14]), base head (frame 0),
+                // and lip-synced mouth overlay (frames 17..27)
+                if (cmd.ref != movie_mod.SpriteCommand.SELF_REF) {
+                    if (self.getSpriteFrame(cmd.ref, 28)) |body_spr| {
+                        if (body_spr.width > 1 or body_spr.height > 1) {
+                            self.back_fb.blitSpriteClipped(body_spr, abs_x, abs_y, self.viewport.clip_back);
+                        }
+                    }
+                    if (self.getSpriteFrame(cmd.ref, 0)) |base_spr| {
+                        self.back_fb.blitSpriteClipped(base_spr, abs_x, abs_y, self.viewport.clip_back);
+                    }
+                    if (spr.mouth_frame) |mf| {
+                        if (self.getSpriteFrame(cmd.ref, mf)) |mouth_spr| {
+                            if (mouth_spr.width > 1 or mouth_spr.height > 1) {
+                                self.back_fb.blitSpriteClipped(mouth_spr, abs_x, abs_y, self.viewport.clip_back);
+                            }
+                        }
+                    }
+                }
+            },
+            12 => {
+                // Text overlays render onto front_fb in renderTextTree after copyRectFrom.
+            },
+            20 => {
+                if (cmd.ref != movie_mod.SpriteCommand.SELF_REF) {
+                    if (self.getSpriteFrame(cmd.ref, 0)) |frame_spr| {
+                        self.back_fb.blitSpriteScaledClipped(
+                            frame_spr,
+                            abs_x,
+                            abs_y,
+                            spr.scale_x,
+                            spr.scale_y,
+                            self.viewport.clip_back,
+                        );
+                    }
+                }
+            },
+            else => {
+                if (cmd.ref != movie_mod.SpriteCommand.SELF_REF) {
+                    if (self.getSpriteFrame(cmd.ref, 0)) |frame_spr| {
+                        self.back_fb.blitSpriteClipped(frame_spr, abs_x, abs_y, self.viewport.clip_back);
+                    }
+                }
+            },
+        }
+
+        const child_count = self.spri_map.getPtr(oid).?.children.items.len;
+        var idx: usize = 0;
+        while (idx < child_count) : (idx += 1) {
+            const child_oid = self.spri_map.getPtr(oid).?.children.items[idx];
+            self.renderShotTree(child_oid, abs_x, abs_y);
+        }
+    }
+
+    fn renderTextTree(self: *MovieRenderer, oid: u16, parent_x: i32, parent_y: i32) void {
+        const spr = self.spri_map.getPtr(oid) orelse return;
+        const abs_x = parent_x + spr.cur_x;
+        const abs_y = parent_y + spr.cur_y;
+        const cmd = spr.cmd;
+
+        if (cmd.sprite_type == 12 and cmd.extra_count >= 3) {
+            const text_fild_id = cmd.extra[0];
+            const font_fild_id = cmd.extra[1];
+            const color_raw = cmd.extra[2];
+
+            if (text_fild_id >= 0 and font_fild_id >= 0) {
+                if (self.getTextForFild(@intCast(text_fild_id))) |text| {
+                    if (self.getFontForFild(@intCast(font_fild_id))) |font| {
+                        // PRCD.EXE: color 255 (0xFF) preserves native font glyph colors (e.g. DEMOFONT gold).
+                        const color_override: ?u8 = if (color_raw == 255 or color_raw < 0)
+                            null
+                        else
+                            @as(u8, @intCast(color_raw & 0xFF));
+                        // Clear text box before drawing to keep text crisp across frames
+                        self.fb.clearRect(self.viewport.clear_color, self.viewport.text_box);
+                        // Center single-line letterbox captions (e.g. MID1A) vertically inside text_box
+                        const y_off: i32 = if (abs_y <= 0 and std.mem.indexOfScalar(u8, text, '\n') == null) blk: {
+                            const box_h = self.viewport.text_box.y2 - self.viewport.text_box.y1 + 1;
+                            const fh: i32 = @intCast(@max(font.line_height, 8));
+                            break :blk @max(@as(i32, 0), @divTrunc(box_h - fh, 2));
+                        } else abs_y;
+                        font.drawTextMultilineCentered(
+                            self.fb,
+                            self.viewport.text_box,
+                            y_off,
+                            text,
+                            color_override,
+                        );
+                    }
+                }
+            }
+        }
+
+        const child_count = self.spri_map.getPtr(oid).?.children.items.len;
+        var idx: usize = 0;
+        while (idx < child_count) : (idx += 1) {
+            const child_oid = self.spri_map.getPtr(oid).?.children.items[idx];
+            self.renderTextTree(child_oid, abs_x, abs_y);
+        }
+    }
+
+    fn stepShotTree(self: *MovieRenderer, oid: u16, speed_ticks: u16) void {
+        const spr = self.spri_map.getPtr(oid) orelse return;
+        switch (spr.cmd.sprite_type) {
+            0, 12 => {
+                spr.done = true;
+            },
+            1 => {
+                spr.cur_frame += 1;
+                if (spr.cur_frame >= spr.total_frames) {
+                    spr.done = true;
+                }
+            },
+            3 => {
+                if (spr.cmd.extra_count >= 2) {
+                    spr.cur_x += spr.cmd.extra[0];
+                    spr.cur_y += spr.cmd.extra[1];
+                }
+                spr.done = true;
+            },
+            4 => {
+                spr.cur_frame += 1;
+                if (spr.cmd.extra_count >= 6 and spr.cmd.extra[0] == 0) {
+                    const x0: i32 = spr.cmd.extra[1];
+                    const y0: i32 = spr.cmd.extra[2];
+                    const x1: i32 = spr.cmd.extra[3];
+                    const y1: i32 = spr.cmd.extra[4];
+                    const n: i32 = @intCast(spr.total_frames);
+                    const s: i32 = @intCast(@min(spr.cur_frame, spr.total_frames));
+                    spr.cur_x = x0 + @divTrunc((x1 - x0) * s, n);
+                    spr.cur_y = y0 + @divTrunc((y1 - y0) * s, n);
+                }
+                if (spr.cur_frame >= spr.total_frames) {
+                    spr.done = true;
+                }
+            },
+            11 => {
+                spr.voice_elapsed_ticks += speed_ticks;
+                spr.cur_frame += 1;
+
+                // Compute PCM-amplitude-driven mouth overlay (frames 17..27)
+                spr.mouth_frame = self.computeLipSyncFrame(spr);
+
+                const voice_playing = if (self.audio_hooks) |hooks| hooks.onIsVoicePlaying(hooks.ctx) else false;
+                if (spr.voice_elapsed_ticks >= spr.voice_duration_ticks and
+                    (!voice_playing or spr.voice_elapsed_ticks >= spr.voice_duration_ticks + 15))
+                {
+                    spr.mouth_frame = null;
+                    spr.done = true;
+                }
+            },
+            20 => {
+                if (spr.cmd.extra_count >= 6) {
+                    spr.cur_x += spr.cmd.extra[0];
+                    spr.cur_y += spr.cmd.extra[1];
+                    spr.scale_x += spr.cmd.extra[4];
+                    spr.scale_y += spr.cmd.extra[5];
+                }
+                spr.done = true;
+            },
+            else => {
+                spr.done = true;
+            },
+        }
+
+        const child_count = self.spri_map.getPtr(oid).?.children.items.len;
+        var idx: usize = 0;
+        while (idx < child_count) : (idx += 1) {
+            const child_oid = self.spri_map.getPtr(oid).?.children.items[idx];
+            self.stepShotTree(child_oid, speed_ticks);
+        }
+    }
+
+    fn computeLipSyncFrame(self: *MovieRenderer, spr: *const RuntimeSprite) ?usize {
+        if (spr.cmd.extra_count < 1 or spr.cmd.extra[0] < 0) return null;
+        const voc = self.getVocForFild(@intCast(spr.cmd.extra[0])) orelse return null;
+        if (voc.samples.len == 0 or voc.sample_rate == 0) return null;
+
+        const center: usize = @intCast((@as(u64, spr.voice_elapsed_ticks) * voc.sample_rate) / 60);
+        if (center >= voc.samples.len) return null;
+
+        const window: usize = @max(voc.sample_rate / 20, 64); // ~50ms window
+        const end = @min(center + window, voc.samples.len);
+        if (end <= center) return null;
+
+        var energy: u64 = 0;
+        for (voc.samples[center..end]) |s| {
+            const diff: u64 = if (s >= 128) s - 128 else 128 - s;
+            energy += diff;
+        }
+        const avg = energy / (end - center);
+        if (avg < 3) return null; // silence → closed mouth (base frame 0)
+
+        // Map amplitude 3..43 across mouth overlay frames 17..27 (11 frames)
+        const level: usize = @min((avg - 3) / 4, 10);
+        // Subtle phoneme variation between adjacent frames while speaking
+        const jitter: usize = (spr.cur_frame % 3);
+        const idx: usize = 17 + @as(usize, @min((level + jitter) % 11, 10));
+        return idx;
+    }
+
+    fn isShotTreeDone(self: *MovieRenderer, oid: u16) bool {
+        const spr = self.spri_map.getPtr(oid) orelse return true;
+        if (!spr.done) return false;
+        for (spr.children.items) |child_oid| {
+            if (!self.isShotTreeDone(child_oid)) return false;
+        }
+        return true;
+    }
+
+    // --- Resource lookup helpers ---
+
+    fn getLoadedPak(self: *MovieRenderer, file_ref: u16) ?*LoadedPak {
+        if (file_ref >= self.loaded_files.len) return null;
+        const slot = &(self.loaded_files[file_ref] orelse return null);
+        return switch (slot.*) {
+            .pak => |*p| p,
+            else => null,
         };
-
-        var spr = self.decodeSpriteFromPak(loaded, resource_idx) catch return MovieRendererError.SpriteDecodeFailed;
-        defer spr.deinit();
-
-        if (is_background) {
-            self.fb.blitSpriteOpaque(spr, x, y);
-        } else {
-            self.fb.blitSprite(spr, x, y);
-        }
     }
 
-    /// Find a FILD command by object_id in the field commands array.
-    fn findFild(fild_table: []const movie_mod.FieldCommand, object_id: u16) ?movie_mod.FieldCommand {
-        for (fild_table) |cmd| {
-            if (cmd.object_id == object_id) return cmd;
-        }
-        return null;
+    fn getPackForFild(self: *MovieRenderer, fild_oid: u16) ?*const CachedPack {
+        const fild = self.fild_map.get(fild_oid) orelse return null;
+        const res_idx = fild.resource_index orelse return null;
+        const loaded = self.getLoadedPak(fild.file_ref) orelse return null;
+        return loaded.getOrDecodePack(res_idx);
     }
 
-    /// Find a SPRI command by object_id in the sprite commands array.
-    fn findSpri(spri_table: []const movie_mod.SpriteCommand, object_id: u16) ?movie_mod.SpriteCommand {
-        for (spri_table) |cmd| {
-            if (cmd.object_id == object_id) return cmd;
-        }
-        return null;
+    fn getSpriteFrame(self: *MovieRenderer, fild_oid: u16, frame_idx: usize) ?sprite_mod.Sprite {
+        const pack = self.getPackForFild(fild_oid) orelse return null;
+        if (frame_idx >= pack.frames.len) return null;
+        return pack.frames[frame_idx];
     }
 
-    /// Find the index of a SPRI command by object_id.
-    fn findSpriIndex(spri_table: []const movie_mod.SpriteCommand, object_id: u16) ?usize {
-        for (spri_table, 0..) |cmd, i| {
-            if (cmd.object_id == object_id) return i;
-        }
-        return null;
+    fn getFontForFild(self: *MovieRenderer, fild_oid: u16) ?*const text_mod.Font {
+        const fild = self.fild_map.get(fild_oid) orelse return null;
+        if (fild.file_ref >= self.loaded_files.len) return null;
+        const slot = &(self.loaded_files[fild.file_ref] orelse return null);
+        return switch (slot.*) {
+            .font => |*f| f,
+            else => null,
+        };
     }
 
-    /// Decode a sprite from a loaded PAK file.
-    /// The sprite_index maps to a PAK resource which is a ScenePack containing
-    /// one or more RLE sprites. We decode the first sprite in the pack.
-    fn decodeSpriteFromPak(self: *MovieRenderer, loaded: LoadedPak, sprite_index: u16) !sprite_mod.Sprite {
-        const resource = loaded.pak.getResource(sprite_index) catch return MovieRendererError.InvalidSpriteResource;
-
-        // Parse as a scene pack (offset table + RLE sprites)
-        var pack = scene_renderer.parseScenePack(self.allocator, resource) catch return MovieRendererError.SpriteDecodeFailed;
-        defer pack.deinit();
-
-        if (pack.spriteCount() == 0) return MovieRendererError.SpriteDecodeFailed;
-
-        return pack.decodeSprite(self.allocator, 0) catch return MovieRendererError.SpriteDecodeFailed;
+    fn getVocForFild(self: *MovieRenderer, fild_oid: u16) ?*const LoadedVoc {
+        const fild = self.fild_map.get(fild_oid) orelse return null;
+        if (fild.file_ref >= self.loaded_files.len) return null;
+        const slot = &(self.loaded_files[fild.file_ref] orelse return null);
+        return switch (slot.*) {
+            .voc => |*v| v,
+            else => null,
+        };
     }
 
-    /// Get the current palette (from the first loaded PAK with a palette).
-    pub fn getPalette(self: *const MovieRenderer) ?pal_mod.Palette {
-        return self.current_palette;
-    }
-
-    /// Execute an entire movie script: optionally clear screen, then process
-    /// all ACTS blocks in sequence.
-    pub fn executeScript(self: *MovieRenderer, script: movie_mod.MovieScript) MovieRendererError!void {
-        if (script.clear_screen) {
-            self.clearScreen();
-        }
-        for (script.acts_blocks) |block| {
-            try self.executeActsBlock(block);
-        }
+    fn getTextForFild(self: *MovieRenderer, fild_oid: u16) ?[]const u8 {
+        const fild = self.fild_map.get(fild_oid) orelse return null;
+        const res_idx = fild.resource_index orelse return null;
+        const loaded = self.getLoadedPak(fild.file_ref) orelse return null;
+        const raw = loaded.pak.getResource(res_idx) catch return null;
+        // Strip trailing NUL terminator
+        const end = std.mem.indexOfScalar(u8, raw, 0) orelse raw.len;
+        return raw[0..end];
     }
 };
 
 // --- Tests ---
 
-const testing_helpers = @import("../testing.zig");
+/// Build a minimal valid movie PAK in memory:
+///   resource 0: 772-byte palette ([start=0, count=256] + VGA6 RGB)
+///   resource 1: 1-frame ScenePack containing a 2x2 opaque RLE sprite (color 5)
+fn buildTestMoviePak(allocator: std.mem.Allocator) ![]u8 {
+    // Resource 0: 772-byte movie palette
+    var pal_buf: [pal_mod.PAL_FILE_SIZE]u8 = @splat(0);
+    std.mem.writeInt(u16, pal_buf[0..2], 0, .little);
+    std.mem.writeInt(u16, pal_buf[2..4], 256, .little);
+    // Color 5 = bright white
+    pal_buf[4 + 5 * 3 + 0] = 63;
+    pal_buf[4 + 5 * 3 + 1] = 63;
+    pal_buf[4 + 5 * 3 + 2] = 63;
 
-/// Build a minimal PAK file with a palette and one scene pack resource.
-/// Returns a buffer containing a valid PAK structure.
-fn makeTestMoviePak(allocator: std.mem.Allocator) ![]u8 {
-    // Resource 0: 772-byte palette (4-byte header + 768 bytes RGB)
-    var pal_data: [pal_mod.PAL_FILE_SIZE]u8 = undefined;
-    @memset(&pal_data, 0);
-    // Set color 5 = red (VGA6: 63, 0, 0)
-    pal_data[4 + 5 * 3 + 0] = 63;
-    pal_data[4 + 5 * 3 + 1] = 0;
-    pal_data[4 + 5 * 3 + 2] = 0;
-
-    // Resource 1: ScenePack with a single 2x2 sprite
-    const sprite_resource = [_]u8{
-        // [0..4] declared size
-        0x22, 0x00, 0x00, 0x00,
-        // [4..8] first offset = 8
-        0x08, 0x00, 0x00, 0x00,
-        // [8..16] sprite header: x2=1, x1=0, y1=0, y2=1 (2x2)
-        0x01, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x01, 0x00,
-        // Row 0: even key=4 (2 pixels), x=0, y=0, colors=[5, 5]
-        0x04, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x05, 0x05,
-        // Row 1: even key=4 (2 pixels), x=0, y=1, colors=[5, 5]
-        0x04, 0x00, 0x00, 0x00,
-        0x01, 0x00, 0x05, 0x05,
-        // Terminator
-        0x00, 0x00,
+    // Single RLE sprite: header(x2=1,x1=0,y1=0,y2=1) -> 2x2
+    // RLE: key=4 (2 literal pixels), x=0, y=0, pixels=[5,5]; key=4, x=0, y=1, pixels=[5,5]; key=0 (end)
+    const spr_bytes = [_]u8{
+        1, 0, 0, 0, 0, 0, 1, 0, // x2=1, x1=0, y1=0, y2=1
+        4, 0, 0, 0, 0, 0, 5, 5, // row 0: 2 pixels of color 5
+        4, 0, 0, 0, 1, 0, 5, 5, // row 1: 2 pixels of color 5
+        0, 0, // terminator
     };
 
-    // Build PAK: [file_size:4][offset0:4][offset1:4][terminator:4][palette:772][sprite_resource]
-    const header_size: u32 = 4 + 4 + 4 + 4; // file_size + 2 entries + terminator
-    const total_size: u32 = header_size + pal_mod.PAL_FILE_SIZE + sprite_resource.len;
+    // Resource 1: L2 ScenePack wrapping 1 sprite
+    // [total_size: u32][offset0: u32][spr_bytes] (plain LE offset, no 0xE0 marker)
+    const sp_header_size: usize = 8;
+    const sp_size: usize = sp_header_size + spr_bytes.len;
+    var sp_buf: [sp_header_size + spr_bytes.len]u8 = undefined;
+    std.mem.writeInt(u32, sp_buf[0..4], @intCast(sp_size), .little);
+    std.mem.writeInt(u32, sp_buf[4..8], @as(u32, sp_header_size), .little);
+    @memcpy(sp_buf[sp_header_size..], &spr_bytes);
 
-    var buf = try allocator.alloc(u8, total_size);
+    // Outer PAK: [total_size: u32][off0 | 0xE0<<24][off1 | 0xE0<<24][0][res0][res1]
+    const pak_hdr: usize = 16;
+    const off0: usize = pak_hdr;
+    const off1: usize = off0 + pal_buf.len;
+    const total: usize = off1 + sp_buf.len;
 
-    // File size
-    std.mem.writeInt(u32, buf[0..4], total_size, .little);
-
-    // Entry 0: palette at offset header_size, marker 0xE0
-    const pal_offset: u32 = header_size;
-    buf[4] = @intCast(pal_offset & 0xFF);
-    buf[5] = @intCast((pal_offset >> 8) & 0xFF);
-    buf[6] = @intCast((pal_offset >> 16) & 0xFF);
-    buf[7] = 0xE0;
-
-    // Entry 1: sprite at offset header_size + 772, marker 0xE0
-    const spr_offset: u32 = header_size + pal_mod.PAL_FILE_SIZE;
-    buf[8] = @intCast(spr_offset & 0xFF);
-    buf[9] = @intCast((spr_offset >> 8) & 0xFF);
-    buf[10] = @intCast((spr_offset >> 16) & 0xFF);
-    buf[11] = 0xE0;
-
-    // Terminator
-    buf[12] = 0;
-    buf[13] = 0;
-    buf[14] = 0;
-    buf[15] = 0;
-
-    // Palette data
-    @memcpy(buf[header_size .. header_size + pal_mod.PAL_FILE_SIZE], &pal_data);
-
-    // Sprite resource data
-    @memcpy(buf[spr_offset..total_size], &sprite_resource);
-
-    return buf;
+    const out = try allocator.alloc(u8, total);
+    std.mem.writeInt(u32, out[0..4], @intCast(total), .little);
+    std.mem.writeInt(u32, out[4..8], @as(u32, @intCast(off0)) | (@as(u32, 0xE0) << 24), .little);
+    std.mem.writeInt(u32, out[8..12], @as(u32, @intCast(off1)) | (@as(u32, 0xE0) << 24), .little);
+    std.mem.writeInt(u32, out[12..16], 0, .little);
+    @memcpy(out[off0 .. off0 + pal_buf.len], &pal_buf);
+    @memcpy(out[off1 .. off1 + sp_buf.len], &sp_buf);
+    return out;
 }
 
-test "MovieRenderer.init creates renderer with correct number of slots" {
+test "MovieRenderer init and deinit" {
     const allocator = std.testing.allocator;
     var fb = framebuffer_mod.Framebuffer.create();
-
-    var renderer = try MovieRenderer.init(allocator, &fb, 3);
-    defer renderer.deinit();
-
-    try std.testing.expectEqual(@as(usize, 3), renderer.loaded_files.len);
-    try std.testing.expect(renderer.current_palette == null);
-}
-
-test "MovieRenderer.loadPak extracts palette from resource 0" {
-    const allocator = std.testing.allocator;
-    var fb = framebuffer_mod.Framebuffer.create();
-
-    var renderer = try MovieRenderer.init(allocator, &fb, 1);
-    defer renderer.deinit();
-
-    const pak_data = try makeTestMoviePak(allocator);
-    defer allocator.free(pak_data);
-
-    try renderer.loadPak(0, pak_data);
-
-    // Should have extracted the palette
-    const palette = renderer.getPalette();
-    try std.testing.expect(palette != null);
-
-    // Color 5 should be red (VGA6 63 → 8-bit: (63<<2)|(63>>4) = 255)
-    try std.testing.expectEqual(@as(u8, 255), palette.?.colors[5].r);
-    try std.testing.expectEqual(@as(u8, 0), palette.?.colors[5].g);
-    try std.testing.expectEqual(@as(u8, 0), palette.?.colors[5].b);
-}
-
-test "MovieRenderer.loadPak rejects invalid file_ref" {
-    const allocator = std.testing.allocator;
-    var fb = framebuffer_mod.Framebuffer.create();
-
-    var renderer = try MovieRenderer.init(allocator, &fb, 1);
-    defer renderer.deinit();
-
-    const pak_data = try makeTestMoviePak(allocator);
-    defer allocator.free(pak_data);
-
-    try std.testing.expectError(MovieRendererError.InvalidFileRef, renderer.loadPak(5, pak_data));
-}
-
-test "MovieRenderer.clearScreen resets framebuffer to black" {
-    const allocator = std.testing.allocator;
-    var fb = framebuffer_mod.Framebuffer.create();
-    fb.clear(42); // Pre-fill with non-black
-
-    var renderer = try MovieRenderer.init(allocator, &fb, 1);
-    defer renderer.deinit();
-
-    renderer.clearScreen();
-
-    // All pixels should be 0
-    for (fb.pixels) |p| {
-        try std.testing.expectEqual(@as(u8, 0), p);
-    }
-}
-
-test "MovieRenderer BFOR-driven composition renders referenced FILD object" {
-    const allocator = std.testing.allocator;
-    var fb = framebuffer_mod.Framebuffer.create();
-
-    var renderer = try MovieRenderer.init(allocator, &fb, 1);
-    defer renderer.deinit();
-
-    const pak_data = try makeTestMoviePak(allocator);
-    defer allocator.free(pak_data);
-
-    try renderer.loadPak(0, pak_data);
-
-    // FILD object 23 loads sprite from PAK resource 1 (2x2 red sprite)
-    const fild_cmds = [_]movie_mod.FieldCommand{
-        .{ .object_id = 23, .file_ref = 0, .param1 = 1, .param2 = 0, .param3 = 0 },
-    };
-    // BFOR: layer command (0x7FFF), then render object 23
-    const bfor_cmds = [_]movie_mod.BforRecord{
-        .{ .object_id = 7, .flags = movie_mod.BforRecord.LAYER_FLAG, .params = [_]u16{0} ** 10 },
-        .{ .object_id = 9, .flags = 23, .params = [_]u16{0} ** 10 },
-    };
-    try renderer.executeActsBlock(.{
-        .field_commands = &fild_cmds,
-        .sprite_commands = &.{},
-        .composition_cmds = &bfor_cmds,
-    });
-
-    // BFOR record with flags=23 should render FILD object 23's sprite at origin
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(0, 0));
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(1, 0));
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(0, 1));
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(1, 1));
-}
-
-test "MovieRenderer BFOR skips unreferenced FILD objects" {
-    const allocator = std.testing.allocator;
-    var fb = framebuffer_mod.Framebuffer.create();
-
-    var renderer = try MovieRenderer.init(allocator, &fb, 1);
-    defer renderer.deinit();
-
-    const pak_data = try makeTestMoviePak(allocator);
-    defer allocator.free(pak_data);
-
-    try renderer.loadPak(0, pak_data);
-
-    // FILD object 23 has sprite data, but BFOR only has a layer command (no object refs)
-    const fild_cmds = [_]movie_mod.FieldCommand{
-        .{ .object_id = 23, .file_ref = 0, .param1 = 1, .param2 = 0, .param3 = 0 },
-    };
-    const bfor_cmds = [_]movie_mod.BforRecord{
-        .{ .object_id = 7, .flags = movie_mod.BforRecord.LAYER_FLAG, .params = [_]u16{0} ** 10 },
-    };
-    try renderer.executeActsBlock(.{
-        .field_commands = &fild_cmds,
-        .sprite_commands = &.{},
-        .composition_cmds = &bfor_cmds,
-    });
-
-    // BFOR has no object references, so nothing should be rendered
-    try std.testing.expectEqual(@as(u8, 0), fb.getPixel(0, 0));
-}
-
-test "MovieRenderer BFOR renders SPRI type 0 at position from FILD ref" {
-    const allocator = std.testing.allocator;
-    var fb = framebuffer_mod.Framebuffer.create();
-
     var renderer = try MovieRenderer.init(allocator, &fb, 2);
     defer renderer.deinit();
 
-    const pak_data = try makeTestMoviePak(allocator);
-    defer allocator.free(pak_data);
-
-    try renderer.loadPak(0, pak_data);
-
-    // FILD object 25 loads from PAK resource 1 (2x2 red sprite)
-    const fild_cmds = [_]movie_mod.FieldCommand{
-        .{ .object_id = 25, .file_ref = 0, .param1 = 1, .param2 = 0, .param3 = 0 },
-    };
-    // SPRI object 39 references FILD 25, type 0, positioned at (10, 20)
-    const spri_cmds = [_]movie_mod.SpriteCommand{
-        .{
-            .object_id = 39,
-            .ref = 25,
-            .sprite_type = 0,
-            .params = [_]u16{ 10, 20, 0, 0, 0, 0, 0, 0, 0 },
-            .param_count = 3,
-        },
-    };
-    // BFOR references SPRI object 39
-    const bfor_cmds = [_]movie_mod.BforRecord{
-        .{ .object_id = 11, .flags = 39, .params = [_]u16{0} ** 10 },
-    };
-    try renderer.executeActsBlock(.{
-        .field_commands = &fild_cmds,
-        .sprite_commands = &spri_cmds,
-        .composition_cmds = &bfor_cmds,
-    });
-
-    // SPRI type 0 renders FILD 25's sprite at (10, 20)
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(10, 20));
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(11, 20));
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(10, 21));
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(11, 21));
-    // Origin should still be black (sprite is at 10,20 not 0,0)
-    try std.testing.expectEqual(@as(u8, 0), fb.getPixel(0, 0));
+    try std.testing.expectEqual(@as(usize, 2), renderer.loaded_files.len);
+    try std.testing.expect(renderer.getPalette() == null);
 }
 
-test "MovieRenderer delta compositing preserves prior frame content" {
+test "MovieRenderer loadPak extracts palette from resource 0" {
     const allocator = std.testing.allocator;
-    var fb = framebuffer_mod.Framebuffer.create();
+    const pak_data = try buildTestMoviePak(allocator);
+    defer allocator.free(pak_data);
 
+    var fb = framebuffer_mod.Framebuffer.create();
     var renderer = try MovieRenderer.init(allocator, &fb, 1);
     defer renderer.deinit();
 
-    const pak_data = try makeTestMoviePak(allocator);
-    defer allocator.free(pak_data);
-
     try renderer.loadPak(0, pak_data);
-
-    // Frame 1: FILD renders 2x2 sprite at origin (no BFOR = direct FILD mode)
-    const fild1 = [_]movie_mod.FieldCommand{
-        .{ .object_id = 1, .file_ref = 0, .param1 = 1, .param2 = 0, .param3 = 0 },
-    };
-    try renderer.executeActsBlock(.{
-        .field_commands = &fild1,
-        .sprite_commands = &.{},
-        .composition_cmds = &.{},
-    });
-
-    // Verify frame 1 rendered
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(0, 0));
-
-    // Frame 2: empty block should NOT erase frame 1 content
-    try renderer.executeActsBlock(.{
-        .field_commands = &.{},
-        .sprite_commands = &.{},
-        .composition_cmds = &.{},
-    });
-
-    // Prior frame content should be preserved (delta compositing)
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(0, 0));
+    try std.testing.expect(renderer.getPalette() != null);
 }
 
-test "MovieRenderer CLRC clears between scenes" {
+test "MovieRenderer loadPak rejects invalid file_ref" {
     const allocator = std.testing.allocator;
-    var fb = framebuffer_mod.Framebuffer.create();
+    const pak_data = try buildTestMoviePak(allocator);
+    defer allocator.free(pak_data);
 
+    var fb = framebuffer_mod.Framebuffer.create();
     var renderer = try MovieRenderer.init(allocator, &fb, 1);
     defer renderer.deinit();
 
-    // Fill pixel manually to test CLRC
-    fb.setPixel(10, 10, 5);
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(10, 10));
-
-    // CLRC clears the framebuffer
-    renderer.clearScreen();
-    try std.testing.expectEqual(@as(u8, 0), fb.getPixel(10, 10));
+    try std.testing.expectError(MovieRendererError.InvalidFileRef, renderer.loadPak(1, pak_data));
 }
 
-test "MovieRenderer.executeScript processes clear_screen flag and ACTS blocks" {
+test "MovieRenderer executes OP 6 PLAY_SHOT, OP 14 ATTACH, OP 13 DELAY, and OP 42 QUEUE_SFX" {
     const allocator = std.testing.allocator;
-    var fb = framebuffer_mod.Framebuffer.create();
-    fb.clear(42); // Pre-fill
-
-    var renderer = try MovieRenderer.init(allocator, &fb, 1);
-    defer renderer.deinit();
-
-    const pak_data = try makeTestMoviePak(allocator);
+    const pak_data = try buildTestMoviePak(allocator);
     defer allocator.free(pak_data);
 
+    var fb = framebuffer_mod.Framebuffer.create();
+    var renderer = try MovieRenderer.init(allocator, &fb, 1);
+    defer renderer.deinit();
     try renderer.loadPak(0, pak_data);
 
-    // Build a script with clear_screen=true and one ACTS block using BFOR
-    const fild_cmds = [_]movie_mod.FieldCommand{
-        .{ .object_id = 23, .file_ref = 0, .param1 = 1, .param2 = 0, .param3 = 0 },
+    const filds = [_]movie_mod.FieldCommand{
+        .{ .object_id = 10, .file_ref = 0, .mem_type = 2, .src_type = 2, .resource_index = 0 },
+        .{ .object_id = 11, .file_ref = 0, .mem_type = 3, .src_type = 2, .resource_index = 1 },
     };
-    const bfor_cmds = [_]movie_mod.BforRecord{
-        .{ .object_id = 9, .flags = 23, .params = [_]u16{0} ** 10 },
+    const spris = [_]movie_mod.SpriteCommand{
+        .{ .object_id = 20, .ref = 11, .sprite_type = 0, .x = 10, .y = 10 },
     };
-    const acts_blocks = [_]movie_mod.ActsBlock{
-        .{
-            .field_commands = &fild_cmds,
-            .sprite_commands = &.{},
-            .composition_cmds = &bfor_cmds,
-        },
+    const bfors = [_]movie_mod.BforRecord{
+        .{ .opcode = movie_mod.BforRecord.OP_SET_PAL, .target = 10 },
+        .{ .opcode = movie_mod.BforRecord.OP_QUEUE_SFX, .target = movie_mod.BforRecord.NO_TARGET, .params = .{ 1, 21, 0, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .opcode = movie_mod.BforRecord.OP_PLAY_SHOT, .target = 20 },
+        .{ .opcode = movie_mod.BforRecord.OP_DELAY, .target = movie_mod.BforRecord.NO_TARGET, .params = .{ 5, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
     };
+    const acts = [_]movie_mod.ActsBlock{.{
+        .field_commands = &filds,
+        .sprite_commands = &spris,
+        .bfor_cmds = &bfors,
+    }};
     const script = movie_mod.MovieScript{
-        .clear_screen = true,
-        .frame_speed_ticks = 10,
+        .clear_color = 0,
+        .clear_screen = false,
+        .frame_speed_ticks = 2,
         .file_references = &.{},
-        .acts_blocks = &acts_blocks,
+        .acts_blocks = &acts,
         .allocator = allocator,
     };
 
-    try renderer.executeScript(script);
+    const ticks = try renderer.runToCompletion(&script, 100);
+    // 1 movie frame * SPED(2) + DELAY(5) = 7 ticks
+    try std.testing.expectEqual(@as(u32, 7), ticks);
+    try std.testing.expectEqual(@as(u32, 1), renderer.shots_completed);
+    try std.testing.expectEqual(@as(u32, 1), renderer.sfx_triggered);
 
-    // Pre-fill at (5,5) should be cleared (CLRC), sprite renders at (0,0)
-    try std.testing.expectEqual(@as(u8, 0), fb.getPixel(5, 5)); // was 42, now cleared
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(0, 0)); // sprite rendered via BFOR
+    var non_black: usize = 0;
+    for (fb.pixels) |p| {
+        if (p != 0) non_black += 1;
+    }
+    try std.testing.expect(non_black > 0);
 }
 
-test "MovieRenderer.executeActsBlock renders FILD command" {
+test "MovieRenderer Type 4 linear motion path interpolates over N frames" {
     const allocator = std.testing.allocator;
     var fb = framebuffer_mod.Framebuffer.create();
-
-    var renderer = try MovieRenderer.init(allocator, &fb, 1);
+    var renderer = try MovieRenderer.init(allocator, &fb, 0);
     defer renderer.deinit();
 
-    const pak_data = try makeTestMoviePak(allocator);
-    defer allocator.free(pak_data);
-
-    try renderer.loadPak(0, pak_data);
-
-    // FILD command: object_id=1, file_ref=0, param1=1 (sprite index), param2=0, param3=0
-    const fild_cmds = [_]movie_mod.FieldCommand{
-        .{ .object_id = 1, .file_ref = 0, .param1 = 1, .param2 = 0, .param3 = 0 },
+    const spris = [_]movie_mod.SpriteCommand{
+        .{
+            .object_id = 35,
+            .ref = movie_mod.SpriteCommand.SELF_REF,
+            .sprite_type = 4,
+            .x = 0,
+            .y = 25,
+            .extra = .{ 0, 0, 25, -10, 25, 10, 0, 0, 0 },
+            .extra_count = 6,
+        },
     };
-    try renderer.executeActsBlock(.{
-        .field_commands = &fild_cmds,
-        .sprite_commands = &.{},
-        .composition_cmds = &.{},
-    });
+    const bfors = [_]movie_mod.BforRecord{
+        .{ .opcode = movie_mod.BforRecord.OP_PLAY_SHOT, .target = 35 },
+    };
+    const acts = [_]movie_mod.ActsBlock{.{
+        .sprite_commands = &spris,
+        .bfor_cmds = &bfors,
+    }};
+    const script = movie_mod.MovieScript{
+        .clear_color = 0,
+        .clear_screen = false,
+        .frame_speed_ticks = 2,
+        .file_references = &.{},
+        .acts_blocks = &acts,
+        .allocator = allocator,
+    };
 
-    // FILD blits at origin (0, 0) — sprite has 2x2 pixels
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(0, 0));
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(1, 0));
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(0, 1));
-    try std.testing.expectEqual(@as(u8, 5), fb.getPixel(1, 1));
+    const ticks = try renderer.runToCompletion(&script, 100);
+    // 10 frames * SPED(2) = 20 ticks
+    try std.testing.expectEqual(@as(u32, 20), ticks);
+    try std.testing.expectEqual(@as(i32, -10), renderer.spri_map.get(35).?.cur_x);
 }

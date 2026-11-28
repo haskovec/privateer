@@ -58,7 +58,7 @@ pub const MessageColors = struct {
 /// A single queued message.
 pub const Message = struct {
     /// The message text (null-padded fixed buffer).
-    text: [MAX_MESSAGE_LEN]u8 = .{0} ** MAX_MESSAGE_LEN,
+    text: [MAX_MESSAGE_LEN]u8 = @splat(0),
     /// Actual length of the text.
     len: u8 = 0,
     /// Message category for color selection.
@@ -77,7 +77,7 @@ pub const Message = struct {
 /// Ring-buffered message queue with rendering support.
 pub const MessageQueue = struct {
     /// Fixed-size message buffer.
-    messages: [MAX_MESSAGES]Message = .{Message{}} ** MAX_MESSAGES,
+    messages: [MAX_MESSAGES]Message = @splat(Message{}),
     /// Index where the next message will be written.
     write_index: u8 = 0,
     /// Display rectangle in 320x200 coordinates.
@@ -310,8 +310,8 @@ test "addMessage wraps around when buffer is full" {
 
 test "addMessage truncates text longer than MAX_MESSAGE_LEN" {
     var q = MessageQueue.init(Rect{ .x1 = 0, .y1 = 0, .x2 = 100, .y2 = 20 });
-    const long_text = "A" ** (MAX_MESSAGE_LEN + 20);
-    q.addMessage(.status, long_text);
+    const long_text: [MAX_MESSAGE_LEN + 20]u8 = @splat('A');
+    q.addMessage(.status, &long_text);
 
     try testing.expectEqual(@as(u8, MAX_MESSAGE_LEN), q.messages[0].len);
 }

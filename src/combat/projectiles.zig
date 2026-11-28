@@ -43,7 +43,7 @@ pub const ProjectileSystem = struct {
     /// Create a new empty projectile system.
     pub fn init() ProjectileSystem {
         return .{
-            .projectiles = [_]?Projectile{null} ** MAX_PROJECTILES,
+            .projectiles = @splat(null),
             .active_count = 0,
         };
     }

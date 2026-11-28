@@ -60,9 +60,9 @@ pub const QuineTerminal = struct {
     pub fn init() QuineTerminal {
         return .{
             .phase = .enter_name,
-            .name_buf = [_]u8{0} ** MAX_NAME_LEN,
+            .name_buf = @splat(0),
             .name_len = 0,
-            .callsign_buf = [_]u8{0} ** MAX_CALLSIGN_LEN,
+            .callsign_buf = @splat(0),
             .callsign_len = 0,
             .cursor_counter = 0,
         };

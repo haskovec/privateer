@@ -573,18 +573,18 @@ pub fn formatName(format: FileFormat) []const u8 {
 // --- Tests ---
 
 test "detectFormat identifies SHP by extension" {
-    const data = [_]u8{0} ** 16;
+    const data: [16]u8 = @splat(0);
     try std.testing.expectEqual(FileFormat.shp, detectFormat("PCFONT.SHP", &data));
     try std.testing.expectEqual(FileFormat.shp, detectFormat("test.shp", &data));
 }
 
 test "detectFormat identifies IFF by extension" {
-    const data = [_]u8{0} ** 16;
+    const data: [16]u8 = @splat(0);
     try std.testing.expectEqual(FileFormat.iff, detectFormat("ATTITUDE.IFF", &data));
 }
 
 test "detectFormat identifies PAK by extension" {
-    const data = [_]u8{0} ** 16;
+    const data: [16]u8 = @splat(0);
     try std.testing.expectEqual(FileFormat.pak, detectFormat("CLUNKCK.PAK", &data));
 }
 
@@ -609,7 +609,7 @@ test "sniffFormat detects IFF by CAT magic" {
 }
 
 test "sniffFormat returns unknown for unrecognized data" {
-    const data = [_]u8{ 0xFF, 0xFF, 0xFF, 0xFF } ++ [_]u8{0} ** 12;
+    const data = [_]u8{ 0xFF, 0xFF, 0xFF, 0xFF } ++ @as([12]u8, @splat(0));
     try std.testing.expectEqual(FileFormat.unknown, sniffFormat(&data));
 }
 
@@ -640,7 +640,7 @@ test "extensionFormat detects known extensions" {
 }
 
 test "findEmbeddedPalette returns null for non-PAK data" {
-    const data = [_]u8{0} ** 16;
+    const data: [16]u8 = @splat(0);
     try std.testing.expectEqual(@as(?pal_mod.Palette, null), findEmbeddedPalette(std.testing.allocator, &data));
 }
 

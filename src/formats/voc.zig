@@ -247,18 +247,18 @@ test "parse VOC multi-block concatenates audio" {
 }
 
 test "parseHeader rejects too-small data" {
-    const data = [_]u8{0} ** 20;
+    const data: [20]u8 = @splat(0);
     try std.testing.expectError(VocError.InvalidSize, parseHeader(&data));
 }
 
 test "parseHeader rejects invalid signature" {
-    var data = [_]u8{0} ** 26;
+    var data: [26]u8 = @splat(0);
     @memcpy(data[0..20], "Not A Voice File\x1a\x00\x00\x00");
     try std.testing.expectError(VocError.InvalidSignature, parseHeader(&data));
 }
 
 test "parseHeader rejects invalid version check" {
-    var data = [_]u8{0} ** 27;
+    var data: [27]u8 = @splat(0);
     @memcpy(data[0..SIGNATURE_LEN], SIGNATURE);
     // data_offset = 26, version = 0x010A, but wrong validity
     std.mem.writeInt(u16, data[20..22], 26, .little);

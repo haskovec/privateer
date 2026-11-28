@@ -18,6 +18,44 @@ pub const WIDTH = window_mod.BASE_WIDTH; // 320
 pub const HEIGHT = window_mod.BASE_HEIGHT; // 200
 pub const PIXEL_COUNT: usize = WIDTH * HEIGHT; // 64000
 
+/// Inclusive clipping rectangle in 320x200 framebuffer coordinates.
+/// Matches Origin's FORM:MOVI clip rectangles (BFOR OP 10/11/12: x1, y1, x2, y2).
+pub const ClipRect = struct {
+    x1: i32 = 0,
+    y1: i32 = 0,
+    x2: i32 = @as(i32, WIDTH) - 1,
+    y2: i32 = @as(i32, HEIGHT) - 1,
+
+    pub const FULL: ClipRect = .{
+        .x1 = 0,
+        .y1 = 0,
+        .x2 = @as(i32, WIDTH) - 1,
+        .y2 = @as(i32, HEIGHT) - 1,
+    };
+
+    pub const Clamped = struct {
+        x1: usize,
+        y1: usize,
+        x2: usize,
+        y2: usize,
+    };
+
+    /// Clamp inclusive bounds to the 320x200 framebuffer. Returns null if empty.
+    pub fn clamped(self: ClipRect) ?Clamped {
+        const cx1 = @max(@as(i32, 0), self.x1);
+        const cy1 = @max(@as(i32, 0), self.y1);
+        const cx2 = @min(@as(i32, WIDTH) - 1, self.x2);
+        const cy2 = @min(@as(i32, HEIGHT) - 1, self.y2);
+        if (cx1 > cx2 or cy1 > cy2) return null;
+        return .{
+            .x1 = @intCast(cx1),
+            .y1 = @intCast(cy1),
+            .x2 = @intCast(cx2),
+            .y2 = @intCast(cy2),
+        };
+    }
+};
+
 pub const Framebuffer = struct {
     /// 8-bit palette-indexed pixel buffer (320x200).
     pixels: [PIXEL_COUNT]u8,
@@ -67,6 +105,123 @@ pub const Framebuffer = struct {
     /// Clear the entire framebuffer to a single palette index.
     pub fn clear(self: *Framebuffer, color_index: u8) void {
         @memset(&self.pixels, color_index);
+    }
+
+    /// Clear pixels inside an inclusive ClipRect to a single palette index.
+    pub fn clearRect(self: *Framebuffer, color_index: u8, clip: ClipRect) void {
+        const b = clip.clamped() orelse return;
+        const row_len = b.x2 - b.x1 + 1;
+        var y = b.y1;
+        while (y <= b.y2) : (y += 1) {
+            const start = y * WIDTH + b.x1;
+            @memset(self.pixels[start .. start + row_len], color_index);
+        }
+    }
+
+    /// Copy pixels inside an inclusive ClipRect from `src` into `self`.
+    pub fn copyRectFrom(self: *Framebuffer, src: *const Framebuffer, clip: ClipRect) void {
+        const b = clip.clamped() orelse return;
+        const row_len = b.x2 - b.x1 + 1;
+        var y = b.y1;
+        while (y <= b.y2) : (y += 1) {
+            const start = y * WIDTH + b.x1;
+            @memcpy(self.pixels[start .. start + row_len], src.pixels[start .. start + row_len]);
+        }
+    }
+
+    /// Blit a decoded sprite clipped to an inclusive ClipRect (index 0 = transparent).
+    pub fn blitSpriteClipped(self: *Framebuffer, spr: sprite_mod.Sprite, center_x: i32, center_y: i32, clip: ClipRect) void {
+        const b = clip.clamped() orelse return;
+        const src_w: i32 = @intCast(spr.width);
+        const src_h: i32 = @intCast(spr.height);
+        if (src_w <= 0 or src_h <= 0) return;
+
+        const top_x = center_x - @as(i32, spr.header.x1);
+        const top_y = center_y - @as(i32, spr.header.y1);
+
+        const clip_x1: i32 = @intCast(b.x1);
+        const clip_y1: i32 = @intCast(b.y1);
+        const clip_x2: i32 = @intCast(b.x2 + 1);
+        const clip_y2: i32 = @intCast(b.y2 + 1);
+
+        const start_dx: i32 = @max(0, clip_x1 - top_x);
+        const start_dy: i32 = @max(0, clip_y1 - top_y);
+        const end_dx: i32 = @min(src_w, clip_x2 - top_x);
+        const end_dy: i32 = @min(src_h, clip_y2 - top_y);
+        if (start_dx >= end_dx or start_dy >= end_dy) return;
+
+        var dy: i32 = start_dy;
+        while (dy < end_dy) : (dy += 1) {
+            const src_y: usize = @intCast(dy);
+            const fb_y: usize = @intCast(top_y + dy);
+            if (src_y >= spr.height) continue;
+
+            var dx: i32 = start_dx;
+            while (dx < end_dx) : (dx += 1) {
+                const src_x: usize = @intCast(dx);
+                if (src_x >= spr.width) continue;
+
+                const color = spr.pixels[src_y * @as(usize, spr.width) + src_x];
+                if (color == 0) continue;
+                const fb_x: usize = @intCast(top_x + dx);
+                self.pixels[fb_y * WIDTH + fb_x] = color;
+            }
+        }
+    }
+
+    /// Blit a decoded sprite scaled by 8.8 fixed-point factors (256 = 1.0x),
+    /// clipped to an inclusive ClipRect. Matches PRCD.EXE Type 20 sprites.
+    pub fn blitSpriteScaledClipped(
+        self: *Framebuffer,
+        spr: sprite_mod.Sprite,
+        center_x: i32,
+        center_y: i32,
+        scale_x_fp256: i32,
+        scale_y_fp256: i32,
+        clip: ClipRect,
+    ) void {
+        if (scale_x_fp256 <= 0 or scale_y_fp256 <= 0) return;
+        const b = clip.clamped() orelse return;
+
+        const src_w: i32 = @intCast(spr.width);
+        const src_h: i32 = @intCast(spr.height);
+        const dst_w = @divTrunc(src_w * scale_x_fp256, 256);
+        const dst_h = @divTrunc(src_h * scale_y_fp256, 256);
+        if (dst_w <= 0 or dst_h <= 0) return;
+
+        const scaled_x1 = @divTrunc(@as(i32, spr.header.x1) * scale_x_fp256, 256);
+        const scaled_y1 = @divTrunc(@as(i32, spr.header.y1) * scale_y_fp256, 256);
+        const top_x = center_x - scaled_x1;
+        const top_y = center_y - scaled_y1;
+
+        const clip_x1: i32 = @intCast(b.x1);
+        const clip_y1: i32 = @intCast(b.y1);
+        const clip_x2: i32 = @intCast(b.x2 + 1);
+        const clip_y2: i32 = @intCast(b.y2 + 1);
+
+        const start_dx: i32 = @max(0, clip_x1 - top_x);
+        const start_dy: i32 = @max(0, clip_y1 - top_y);
+        const end_dx: i32 = @min(dst_w, clip_x2 - top_x);
+        const end_dy: i32 = @min(dst_h, clip_y2 - top_y);
+        if (start_dx >= end_dx or start_dy >= end_dy) return;
+
+        var dy: i32 = start_dy;
+        while (dy < end_dy) : (dy += 1) {
+            const src_y: usize = @intCast(@divTrunc(dy * 256, scale_y_fp256));
+            if (src_y >= spr.height) continue;
+            const fb_y: usize = @intCast(top_y + dy);
+
+            var dx: i32 = start_dx;
+            while (dx < end_dx) : (dx += 1) {
+                const src_x: usize = @intCast(@divTrunc(dx * 256, scale_x_fp256));
+                if (src_x >= spr.width) continue;
+
+                const color = spr.pixels[src_y * @as(usize, spr.width) + src_x];
+                if (color == 0) continue;
+                const fb_x: usize = @intCast(top_x + dx);
+                self.pixels[fb_y * WIDTH + fb_x] = color;
+            }
+        }
     }
 
     /// Set a single pixel at (x, y) to a palette index.

@@ -80,7 +80,7 @@ pub const FloatingCargoSystem = struct {
     /// Create a new empty floating cargo system.
     pub fn init() FloatingCargoSystem {
         return .{
-            .items = [_]?FloatingCargo{null} ** MAX_FLOATING_CARGO,
+            .items = @splat(null),
             .active_count = 0,
         };
     }
@@ -318,7 +318,7 @@ pub const CargoHold = struct {
     /// Create a new empty cargo hold with the given capacity.
     pub fn init(capacity: u16) CargoHold {
         return .{
-            .entries = [_]?CargoEntry{null} ** MAX_CARGO_TYPES,
+            .entries = @splat(null),
             .capacity = capacity,
             .used = 0,
         };

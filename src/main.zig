@@ -784,53 +784,8 @@ fn initGameState(
         std.debug.print("Warning: Could not load DEMOFONT.SHP\n", .{});
     }
 
-    // Load opening sequence for intro movie (only with --movie flag)
-    var movie_player: ?movie_player_mod.MoviePlayer = null;
-    var initial_state = game_state_mod.GameStateMachine.init();
-    load_opening: {
-        if (!play_movie) break :load_opening;
-        // Parse GFMIDGAM.IFF to find OPENING.PAK filename
-        const gfmidgam_entry = tre_index.findEntry("GFMIDGAM.IFF") orelse break :load_opening;
-        const gfmidgam_data = tre.extractFileData(tre_data, gfmidgam_entry.offset, gfmidgam_entry.size) catch break :load_opening;
-        var midgame_table = opening_mod.parseMidgameTable(allocator, gfmidgam_data) catch break :load_opening;
-        defer midgame_table.deinit();
-
-        // Get the opening playlist filename (index 2 = "OPENING.PAK")
-        const opening_filename = midgame_table.getOpeningFilename() orelse break :load_opening;
-        const opening_entry = tre_index.findEntry(opening_filename) orelse break :load_opening;
-        const opening_data = tre.extractFileData(tre_data, opening_entry.offset, opening_entry.size) catch break :load_opening;
-
-        // Parse the playlist into scene names
-        var sequence = opening_mod.parsePlaylist(allocator, opening_data) catch break :load_opening;
-
-        // Collapse variant groups (mid1c1-c4, mid1e1-e4 → random pick per group)
-        collapse_variants: {
-            const seed = std.Io.Clock.real.now(io).nanoseconds;
-            var prng = std.Random.DefaultPrng.init(@bitCast(@as(i64, @truncate(seed))));
-            const collapsed = opening_mod.selectVariants(allocator, &sequence, prng.random()) catch break :collapse_variants;
-            sequence.deinit();
-            sequence = collapsed;
-        }
-
-        std.debug.print("Opening sequence loaded ({d} scenes)\n", .{sequence.sceneCount()});
-
-        // Create movie player — takes ownership of sequence
-        movie_player = movie_player_mod.MoviePlayer.init(
-            allocator,
-            sequence,
-            tre_data,
-            &tre_index,
-            &fb,
-        );
-
-        // Load and start movie audio (music, voice, SFX)
-        movie_player.?.initAudio();
-
-        // Start in intro_movie state
-        initial_state = .{ .state = .intro_movie, .current_room = null, .current_scene = null };
-    }
-
-    // Allocate GameState on the heap (too large for stack)
+    // Allocate GameState on the heap first so borrowed pointers (&state.fb,
+    // &state.tre_index) given to MoviePlayer remain valid for its entire lifetime.
     const state = try allocator.create(GameState);
     state.* = .{
         .allocator = allocator,
@@ -843,7 +798,7 @@ fn initGameState(
         .window = win,
         .viewport_mode = cfg.settings.viewport_mode,
         .gameflow = gameflow,
-        .state_machine = initial_state,
+        .state_machine = game_state_mod.GameStateMachine.init(),
         .current_bg = null,
         .current_overlays = &.{},
         .click_regions = &.{},
@@ -851,18 +806,37 @@ fn initGameState(
         .title_palette = title_palette,
         .title_font = title_font,
         .title_fade_frame = 0,
-        .movie_player = movie_player,
+        .movie_player = null,
         .quine_terminal = null,
         .quine_bg = quine_bg,
         .current_save = null,
         .frame_count = 0,
     };
 
-    // Fix movie player's borrowed pointers — they were pointing at stack locals,
-    // now redirect to the heap-allocated GameState fields.
-    if (state.movie_player) |*mp| {
-        mp.fb = &state.fb;
-        mp.tre_index = &state.tre_index;
+    // Load opening sequence for intro movie (all 12 sequential scenes from OPENING.PAK)
+    load_opening: {
+        if (!play_movie) break :load_opening;
+        const gfmidgam_entry = state.tre_index.findEntry("GFMIDGAM.IFF") orelse break :load_opening;
+        const gfmidgam_data = tre.extractFileData(state.tre_data, gfmidgam_entry.offset, gfmidgam_entry.size) catch break :load_opening;
+        var midgame_table = opening_mod.parseMidgameTable(allocator, gfmidgam_data) catch break :load_opening;
+        defer midgame_table.deinit();
+
+        const opening_filename = midgame_table.getOpeningFilename() orelse break :load_opening;
+        const opening_entry = state.tre_index.findEntry(opening_filename) orelse break :load_opening;
+        const opening_data = tre.extractFileData(state.tre_data, opening_entry.offset, opening_entry.size) catch break :load_opening;
+
+        const sequence = opening_mod.parsePlaylist(allocator, opening_data) catch break :load_opening;
+        std.debug.print("Opening sequence loaded ({d} scenes)\n", .{sequence.sceneCount()});
+
+        state.movie_player = movie_player_mod.MoviePlayer.init(
+            allocator,
+            sequence,
+            state.tre_data,
+            &state.tre_index,
+            &state.fb,
+        );
+        state.movie_player.?.initAudio();
+        state.state_machine = .{ .state = .intro_movie, .current_room = null, .current_scene = null };
     }
 
     return state;
@@ -889,12 +863,14 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(arena);
     const args = try privateer.config.argSlices(arena, argv);
 
-    // Check for --movie flag (plays intro movie before title screen)
-    var play_movie = false;
+    // Intro movie plays by default (like original Privateer); pass --no-movie to skip
+    var play_movie = true;
     if (args.len > 1) {
         for (args[1..]) |arg| {
             if (std.mem.eql(u8, arg, "--movie")) {
                 play_movie = true;
+            } else if (std.mem.eql(u8, arg, "--no-movie")) {
+                play_movie = false;
             }
         }
         try privateer.config.applyArgs(&cfg, args[1..]);
