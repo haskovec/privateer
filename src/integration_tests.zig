@@ -3316,269 +3316,125 @@ test "integration: MIDTEXT.PAK parses as movie text with expected first entry" {
 
 // --- Movie renderer integration tests ---
 
-test "integration: MovieRenderer loads MID1.PAK and renders SPRI command from MID1A.IFF" {
+test "integration: MovieRenderer loads MID1.PAK and renders MID1A.IFF with captions" {
     const allocator = std.testing.allocator;
     const loaded = try loadTreData(allocator) orelse return;
     defer allocator.free(loaded.data);
 
-    // Load MID1.PAK (the sprite/palette PAK referenced by MID1A.IFF)
-    const mid1_data = try findTreFileByPath(allocator, loaded.tre_data, "MIDGAMES", "MID1.PAK") orelse return;
-
-    // Load MID1A.IFF (first scene script)
-    const mid1a_data = try findTreFileByPath(allocator, loaded.tre_data, "MIDGAMES", "MID1A.IFF") orelse return;
-
-    // Parse the movie script
-    var script = try movie.parse(allocator, mid1a_data);
-    defer script.deinit();
-
-    // Create renderer with framebuffer
-    var fb = framebuffer_mod.Framebuffer.create();
-    var renderer = try movie_renderer.MovieRenderer.init(allocator, &fb, script.fileSlotCount());
-    defer renderer.deinit();
-
-    // Load MID1.PAK at slot 0 (the first FILE reference should point to it)
-    try renderer.loadPak(0, mid1_data);
-
-    // Verify palette was extracted
-    const palette = renderer.getPalette();
-    try std.testing.expect(palette != null);
-
-    // Execute the first ACTS block
-    try std.testing.expect(script.acts_blocks.len > 0);
-    // Try executing the first block — if any sprite resource fails, that's ok for this test
-    renderer.executeActsBlock(script.acts_blocks[0]) catch {};
-
-    // Framebuffer should have some non-black pixels after rendering
-    var non_black: usize = 0;
-    for (fb.pixels) |p| {
-        if (p != 0) non_black += 1;
-    }
-    std.debug.print("MovieRenderer: rendered {d} non-black pixels from MID1A.IFF first ACTS block\n", .{non_black});
-    // At least some pixels should be non-black after rendering the first ACTS block
-    try std.testing.expect(non_black > 0);
-}
-
-test "integration: MoviePlayer full loading path for MID1A.IFF" {
-    const allocator = std.testing.allocator;
-    const loaded = try loadTreData(allocator) orelse return;
-    defer allocator.free(loaded.data);
-
-    // Build TreIndex (same as main.zig)
     var tre_index = try tre.TreIndex.build(allocator, loaded.tre_data);
     defer tre_index.deinit();
 
-    // Load MID1A.IFF via TreIndex (like MoviePlayer does)
-    const mid1a_entry = tre_index.findEntry("MID1A.IFF") orelse {
-        std.debug.print("DIAG: MID1A.IFF not found via TreIndex\n", .{});
-        return;
-    };
-    const mid1a_data = try tre.extractFileData(loaded.tre_data, mid1a_entry.offset, mid1a_entry.size);
-
-    // Parse script
+    const mid1a_data = try findTreFileByPath(allocator, loaded.tre_data, "MIDGAMES", "MID1A.IFF") orelse return;
     var script = try movie.parse(allocator, mid1a_data);
     defer script.deinit();
 
-    std.debug.print("DIAG: MID1A.IFF file_references ({d} slots, max {d}):\n", .{ script.file_references.len, script.fileSlotCount() });
-    for (script.file_references) |slot| {
-        const basename = std.fs.path.basename(slot.path);
-        const found = tre_index.findEntry(basename);
-        std.debug.print("  [slot {d}] \"{s}\" → basename \"{s}\" → {s}\n", .{
-            slot.slot_id,
-            slot.path,
-            basename,
-            if (found != null) "FOUND" else "NOT FOUND",
-        });
-    }
+    // Verify exact LE SPED=2, 1 ACTS block with 5 FORM:SCEN sub-scenes
+    try std.testing.expectEqual(@as(u16, 2), script.frame_speed_ticks);
+    try std.testing.expectEqual(@as(usize, 1), script.acts_blocks.len);
+    try std.testing.expectEqual(@as(usize, 5), script.acts_blocks[0].scenes.len);
+    try std.testing.expectEqual(@as(usize, 10), script.acts_blocks[0].field_commands.len);
+    try std.testing.expectEqual(@as(usize, 12), script.acts_blocks[0].sprite_commands.len);
+    try std.testing.expectEqual(@as(usize, 8), script.acts_blocks[0].bfor_cmds.len);
 
-    // Create renderer and load PAKs (like MoviePlayer)
     var fb = framebuffer_mod.Framebuffer.create();
     var renderer = try movie_renderer.MovieRenderer.init(allocator, &fb, script.fileSlotCount());
     defer renderer.deinit();
 
+    // Load MID1.PAK, MIDTEXT.PAK, DEMOFONT.SHP
     for (script.file_references) |slot| {
         const ref_basename = std.fs.path.basename(slot.path);
-        if (tre_index.findEntry(ref_basename)) |ref_entry| {
-            const pak_data = tre.extractFileData(loaded.tre_data, ref_entry.offset, ref_entry.size) catch {
-                std.debug.print("DIAG: PAK[{d}] extract failed\n", .{slot.slot_id});
-                continue;
-            };
-            renderer.loadPak(@as(usize, slot.slot_id), pak_data) catch |err| {
-                std.debug.print("DIAG: PAK[{d}] loadPak failed: {}\n", .{ slot.slot_id, err });
-                continue;
-            };
+        const ref_entry = tre_index.findEntry(ref_basename) orelse continue;
+        const file_data = tre.extractFileData(loaded.tre_data, ref_entry.offset, ref_entry.size) catch continue;
+        if (std.ascii.endsWithIgnoreCase(ref_basename, ".pak")) {
+            try renderer.loadPak(@as(usize, slot.slot_id), file_data);
+        } else if (std.ascii.endsWithIgnoreCase(ref_basename, ".shp")) {
+            try renderer.loadFont(@as(usize, slot.slot_id), file_data);
         }
     }
 
-    std.debug.print("DIAG: Palette: {s}\n", .{if (renderer.getPalette() != null) "loaded" else "MISSING"});
+    try renderer.beginScript(&script);
+    // Run 100 ticks: past initial 60-tick DELAY into SCEN[1] scrolling + caption 0
+    for (0..100) |_| renderer.tick();
 
-    // Try rendering first ACTS block
-    if (script.acts_blocks.len > 0) {
-        const block = script.acts_blocks[0];
-        std.debug.print("DIAG: ACTS[0] has {d} FILD, {d} SPRI, {d} BFOR commands\n", .{ block.field_commands.len, block.sprite_commands.len, block.composition_cmds.len });
+    try std.testing.expect(renderer.music_triggered);
+    try std.testing.expect(renderer.getPalette() != null);
 
-        // Check what file_refs are used
-        for (block.field_commands) |cmd| {
-            std.debug.print("DIAG:   FILD object_id={d} file_ref={d} p1={d} p2={d} p3={d} (slot {s})\n", .{
-                cmd.object_id,
-                cmd.file_ref,
-                cmd.param1,
-                cmd.param2,
-                cmd.param3,
-                if (cmd.file_ref < renderer.loaded_files.len and renderer.loaded_files[cmd.file_ref] != null) "loaded" else "EMPTY",
-            });
-        }
-        for (block.sprite_commands) |cmd| {
-            std.debug.print("DIAG:   SPRI object_id={d} ref={d} type={d} params={d}\n", .{
-                cmd.object_id,
-                cmd.ref,
-                cmd.sprite_type,
-                cmd.param_count,
-            });
-        }
-        for (block.composition_cmds) |cmd| {
-            std.debug.print("DIAG:   BFOR object_id={d} flags=0x{x:0>4} params=[{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}]\n", .{
-                cmd.object_id,
-                cmd.flags,
-                cmd.params[0],
-                cmd.params[1],
-                cmd.params[2],
-                cmd.params[3],
-                cmd.params[4],
-                cmd.params[5],
-                cmd.params[6],
-                cmd.params[7],
-                cmd.params[8],
-                cmd.params[9],
-            });
-        }
-        // MID1A.IFF ACTS[0] should have 8 BFOR records (192 bytes / 24 bytes per record)
-        try std.testing.expectEqual(@as(usize, 8), block.composition_cmds.len);
-        // First record is a layer command (flags=0x7FFF)
-        try std.testing.expect(block.composition_cmds[0].isLayerCommand());
-
-        renderer.executeActsBlock(block) catch |err| {
-            std.debug.print("DIAG: ACTS[0] render error: {}\n", .{err});
-        };
-    }
-
-    // Dump raw FILD/SPRI chunk bytes from the IFF tree
-    const result2 = iff.parseChunk(allocator, mid1a_data, 0) catch return;
-    var root2 = result2.chunk;
-    defer root2.deinit();
-
-    const acts_forms = root2.findForms(allocator, "ACTS".*) catch return;
-    defer allocator.free(acts_forms);
-
-    if (acts_forms.len > 0) {
-        const acts0 = acts_forms[0];
-        const fild_chunks = acts0.findChildren(allocator, "FILD".*) catch return;
-        defer allocator.free(fild_chunks);
-        for (fild_chunks, 0..) |fild, fi| {
-            std.debug.print("DIAG: raw FILD[{d}] ({d} bytes):", .{ fi, fild.data.len });
-            for (fild.data) |b| {
-                std.debug.print(" {x:0>2}", .{b});
-            }
-            std.debug.print("\n", .{});
-        }
-        const spri_chunks = acts0.findChildren(allocator, "SPRI".*) catch return;
-        defer allocator.free(spri_chunks);
-        for (spri_chunks, 0..) |spri, si| {
-            std.debug.print("DIAG: raw SPRI[{d}] ({d} bytes):", .{ si, spri.data.len });
-            for (spri.data) |b| {
-                std.debug.print(" {x:0>2}", .{b});
-            }
-            std.debug.print("\n", .{});
+    // Count non-black pixels in video viewport (y=25..152) and text box (y=153..199)
+    var video_pixels: usize = 0;
+    var text_pixels: usize = 0;
+    for (25..153) |y| {
+        for (0..320) |x| {
+            if (fb.pixels[y * 320 + x] != 0) video_pixels += 1;
         }
     }
+    for (153..200) |y| {
+        for (0..320) |x| {
+            if (fb.pixels[y * 320 + x] != 0) text_pixels += 1;
+        }
+    }
+    std.debug.print("MID1A.IFF tick 100: video_pixels={d}, text_pixels={d}\n", .{ video_pixels, text_pixels });
+    try std.testing.expect(video_pixels > 1000);
+    try std.testing.expect(text_pixels > 50);
 }
 
-// TODO: Re-enable once movie rendering pipeline is fixed (non-black pixel assertion fails —
-// all 12 scenes parse and render but the framebuffer stays black, likely a palette or
-// BFOR composition issue in movie_renderer).
-//
-// test "integration: full opening sequence loads and renders all scenes without errors" {
-//     const allocator = std.testing.allocator;
-//     const loaded = try loadTreData(allocator) orelse return;
-//     defer allocator.free(loaded.data);
-//
-//     var tre_index = try tre.TreIndex.build(allocator, loaded.tre_data);
-//     defer tre_index.deinit();
-//
-//     // Load OPENING.PAK scene playlist
-//     const opening_data = try findTreFileByPath(allocator, loaded.tre_data, "MIDGAMES", "OPENING.PAK") orelse return;
-//     var seq = opening.parsePlaylist(allocator, opening_data) catch return;
-//     defer seq.deinit();
-//
-//     const scene_count = seq.sceneCount();
-//     try std.testing.expect(scene_count >= 6); // At least 6 scenes in the opening
-//
-//     var scenes_parsed: usize = 0;
-//     var scenes_rendered: usize = 0;
-//     var total_non_black: usize = 0;
-//
-//     for (0..scene_count) |i| {
-//         const scene_name = seq.getSceneName(i) orelse continue;
-//
-//         // Map scene name to TRE path and load
-//         const tre_path = (try seq.getSceneTrePath(allocator, i)) orelse continue;
-//         defer allocator.free(tre_path);
-//         const basename = std.fs.path.basename(tre_path);
-//
-//         const scene_data = findTreFileByPath(allocator, loaded.tre_data, "MIDGAMES", basename) catch continue orelse continue;
-//         if (!movie.isMovi(scene_data)) continue;
-//
-//         // Parse the MOVI script
-//         var script = movie.parse(allocator, scene_data) catch |err| {
-//             std.debug.print("Scene {s}: parse error: {}\n", .{ scene_name, err });
-//             continue;
-//         };
-//         defer script.deinit();
-//
-//         try std.testing.expect(script.frame_speed_ticks > 0);
-//         try std.testing.expect(script.acts_blocks.len > 0);
-//         scenes_parsed += 1;
-//
-//         // Create renderer and load PAKs for this scene
-//         var fb = framebuffer_mod.Framebuffer.create();
-//         var renderer = movie_renderer.MovieRenderer.init(allocator, &fb, script.fileSlotCount()) catch continue;
-//         defer renderer.deinit();
-//
-//         for (script.file_references) |slot| {
-//             const ref_basename = std.fs.path.basename(slot.path);
-//             if (tre_index.findEntry(ref_basename)) |ref_entry| {
-//                 const pak_data = tre.extractFileData(loaded.tre_data, ref_entry.offset, ref_entry.size) catch continue;
-//                 renderer.loadPak(@as(usize, slot.slot_id), pak_data) catch continue;
-//             }
-//         }
-//
-//         // Render all ACTS blocks
-//         var scene_rendered = false;
-//         for (script.acts_blocks) |block| {
-//             renderer.executeActsBlock(block) catch continue;
-//             scene_rendered = true;
-//         }
-//         if (scene_rendered) scenes_rendered += 1;
-//
-//         // Count non-black pixels
-//         for (fb.pixels) |p| {
-//             if (p != 0) total_non_black += 1;
-//         }
-//     }
-//
-//     std.debug.print("Opening sequence: {d}/{d} scenes parsed, {d} rendered, {d} total non-black pixels\n", .{
-//         scenes_parsed,
-//         scene_count,
-//         scenes_rendered,
-//         total_non_black,
-//     });
-//
-//     // All scenes should parse successfully
-//     try std.testing.expectEqual(scene_count, scenes_parsed);
-//     // All parsed scenes should render
-//     try std.testing.expectEqual(scenes_parsed, scenes_rendered);
-//     // At least some pixels should be non-black across the entire sequence
-//     try std.testing.expect(total_non_black > 0);
-// }
+test "integration: full 12-scene opening sequence plays completely through MoviePlayer" {
+    const allocator = std.testing.allocator;
+    const loaded = try loadTreData(allocator) orelse return;
+    defer allocator.free(loaded.data);
+
+    var tre_index = try tre.TreIndex.build(allocator, loaded.tre_data);
+    defer tre_index.deinit();
+
+    const opening_data = try findTreFileByPath(allocator, loaded.tre_data, "MIDGAMES", "OPENING.PAK") orelse return;
+    const seq = try opening.parsePlaylist(allocator, opening_data);
+    try std.testing.expectEqual(@as(usize, 12), seq.sceneCount());
+
+    var fb = framebuffer_mod.Framebuffer.create();
+    const movie_player_mod = @import("movie/movie_player.zig");
+    var player = movie_player_mod.MoviePlayer.init(allocator, seq, loaded.tre_data, &tre_index, &fb);
+    defer player.deinit();
+
+    var scene_non_black: [12]usize = @splat(0);
+    var ticks: u32 = 0;
+    while (player.status != .done and ticks < 10000) : (ticks += 1) {
+        const idx = player.current_scene_idx;
+        player.update();
+        if (idx < 12 and (ticks % 10 == 0)) {
+            var count: usize = 0;
+            for (fb.pixels) |p| {
+                if (p != 0) count += 1;
+            }
+            if (count > scene_non_black[idx]) scene_non_black[idx] = count;
+        }
+    }
+
+    std.debug.print(
+        "Full opening movie: status={}, ticks={d} ({d:.1}s), shots={d}, voices={d}, sfx={d}\n",
+        .{
+            player.status,
+            player.total_ticks,
+            @as(f64, @floatFromInt(player.total_ticks)) / 60.0,
+            player.total_shots,
+            player.total_voices,
+            player.total_sfx,
+        },
+    );
+
+    try std.testing.expectEqual(movie_player_mod.Status.done, player.status);
+    // Every one of the 12 scenes must have rendered non-black frames
+    for (scene_non_black, 0..) |px, si| {
+        if (px == 0) {
+            std.debug.print("Scene {d} rendered 0 non-black pixels!\n", .{si});
+        }
+        try std.testing.expect(px > 1000);
+    }
+    // All 17 dialogue voice clips (9 pirate + 8 player) must trigger
+    try std.testing.expectEqual(@as(u32, 17), player.total_voices);
+    // All 59 OP 42 SFX events across MID1B (6), MID1D (46), MID1F (7) must trigger
+    try std.testing.expectEqual(@as(u32, 59), player.total_sfx);
+    // Exact 60 Hz runtime (~97s = ~5856 ticks)
+    try std.testing.expect(player.total_ticks >= 5400 and player.total_ticks <= 6400);
+}
 
 test "integration: OPENING.GEN parses to valid XMIDI sequence with EVNT data" {
     const allocator = std.testing.allocator;

@@ -105,6 +105,104 @@ pub const AudioPlayer = struct {
     }
 };
 
+/// Multi-channel SDL3 audio player for overlapping sound effects.
+/// Binds up to CHANNELS independent AudioStreams to a single playback device,
+/// allowing rapid combat SFX (e.g., laser bursts + explosions) to overlap cleanly.
+pub const MultiChannelPlayer = struct {
+    pub const CHANNELS: usize = 8;
+
+    device: c.SDL_AudioDeviceID,
+    streams: [CHANNELS]?*c.SDL_AudioStream,
+    next_slot: usize,
+
+    pub fn init() AudioError!MultiChannelPlayer {
+        const spec = c.SDL_AudioSpec{
+            .format = c.SDL_AUDIO_S16,
+            .channels = 1,
+            .freq = 44100,
+        };
+        const device = c.SDL_OpenAudioDevice(c.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
+        if (device == 0) return AudioError.DeviceOpenFailed;
+
+        return .{
+            .device = device,
+            .streams = @splat(null),
+            .next_slot = 0,
+        };
+    }
+
+    pub fn deinit(self: *MultiChannelPlayer) void {
+        self.stopAll();
+        c.SDL_CloseAudioDevice(self.device);
+    }
+
+    /// Play 8-bit unsigned PCM on a free channel (or steal the oldest channel).
+    pub fn play(self: *MultiChannelPlayer, samples: []const u8, sample_rate: u32) AudioError!void {
+        // Reclaim finished streams and pick a free slot if available
+        var chosen: ?usize = null;
+        for (&self.streams, 0..) |*slot, i| {
+            if (slot.*) |s| {
+                if (c.SDL_GetAudioStreamQueued(s) <= 0) {
+                    c.SDL_DestroyAudioStream(s);
+                    slot.* = null;
+                    if (chosen == null) chosen = i;
+                }
+            } else if (chosen == null) {
+                chosen = i;
+            }
+        }
+
+        const idx = chosen orelse blk: {
+            const s_idx = self.next_slot % CHANNELS;
+            self.next_slot = (s_idx + 1) % CHANNELS;
+            if (self.streams[s_idx]) |old| {
+                _ = c.SDL_ClearAudioStream(old);
+                c.SDL_DestroyAudioStream(old);
+                self.streams[s_idx] = null;
+            }
+            break :blk s_idx;
+        };
+
+        const src_spec = c.SDL_AudioSpec{
+            .format = c.SDL_AUDIO_U8,
+            .channels = 1,
+            .freq = @intCast(sample_rate),
+        };
+        const dst_spec = c.SDL_AudioSpec{
+            .format = c.SDL_AUDIO_S16,
+            .channels = 1,
+            .freq = 44100,
+        };
+
+        const stream = c.SDL_CreateAudioStream(&src_spec, &dst_spec) orelse
+            return AudioError.StreamCreateFailed;
+
+        if (!c.SDL_BindAudioStream(self.device, stream)) {
+            c.SDL_DestroyAudioStream(stream);
+            return AudioError.StreamBindFailed;
+        }
+
+        if (!c.SDL_PutAudioStreamData(stream, samples.ptr, @intCast(samples.len))) {
+            c.SDL_DestroyAudioStream(stream);
+            return AudioError.PlaybackFailed;
+        }
+
+        _ = c.SDL_FlushAudioStream(stream);
+        self.streams[idx] = stream;
+    }
+
+    /// Stop and destroy all active SFX streams.
+    pub fn stopAll(self: *MultiChannelPlayer) void {
+        for (&self.streams) |*slot| {
+            if (slot.*) |s| {
+                _ = c.SDL_ClearAudioStream(s);
+                c.SDL_DestroyAudioStream(s);
+                slot.* = null;
+            }
+        }
+    }
+};
+
 // ── Tests ───────────────────────────────────────────────────────────
 
 test "convertU8ToS16 maps silence (128) to zero" {

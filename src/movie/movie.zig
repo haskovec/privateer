@@ -1,17 +1,19 @@
 //! FORM:MOVI IFF parser for Wing Commander: Privateer intro movie scripts.
 //!
-//! The intro cinematic is driven by a sequence of FORM:MOVI IFF files
-//! (MID1A.IFF through MID1F.IFF) that control frame-by-frame animation
-//! with sprite overlays, text, and audio triggers.
+//! Reverse-engineered directly from PRCD.EXE (Origin Systems' CCHNKPAR.CPP).
+//! The intro cinematic is driven by a sequence of 12 FORM:MOVI IFF files
+//! (MID1A.IFF through MID1F.IFF) with the exact structure:
 //!
-//! FORM:MOVI structure:
-//!   CLRC (2 bytes) — clear screen flag (big-endian u16, nonzero = clear)
-//!   SPED (2 bytes) — frame speed in ticks per frame (big-endian u16)
-//!   FILE (variable) — null-terminated indexed file path references
-//!   FORM:ACTS (one or more) — animation action blocks containing:
-//!     FILD — field/frame display commands
-//!     SPRI — sprite positioning/animation commands
-//!     BFOR — background/foreground layer ordering
+//!   FORM:MOVI
+//!     CLRC (2 bytes, u16 LE) — clear color palette index (typically 0)
+//!     SPED (2 bytes, u16 LE) — initial speed in 60 Hz timer ticks per movie frame
+//!     FILE (variable)        — [slot_id: u16 LE][null-terminated path] pairs
+//!     FORM:ACTS (1 or more)  — action blocks containing:
+//!       FILD — variable-length resource definitions (object_id → file slot + res)
+//!       SPRI — variable-length sprite/animation/text/voice object definitions
+//!       BFOR — packed 24-byte command opcodes (0..42)
+//!       FORM:SCEN (0 or more) — sub-scenes with their own FILD/SPRI/BFOR/AFTR
+//!       AFTR — optional post-block 24-byte command opcodes
 
 const std = @import("std");
 const iff = @import("../formats/iff.zig");
@@ -36,104 +38,156 @@ pub const FileSlot = struct {
     path: []const u8,
 };
 
-/// A FILD command: packed 10-byte record defining a field object.
-/// Real format: [object_id: u16 LE][file_ref: u16 LE][param1: u16 LE][param2: u16 LE][param3: u16 LE]
-/// Object IDs are referenced by BFOR commands to drive rendering order.
+/// A FILD command: variable-length record defining a loadable resource object.
+///
+/// Exact PRCD.EXE CCHNKPAR format:
+///   [object_id: u16 LE][file_ref: u16 LE][mem_type: u16 LE][src_type: u16 LE]
+///   + if src_type == 1: null-terminated resource name string
+///   + if src_type == 2: [resource_index: u16 LE] (0-based PAK index)
+///   + otherwise (src_type == 3, 7, ...): 0 extra bytes (loads entire file)
 pub const FieldCommand = struct {
-    /// Unique object ID (referenced by BFOR composition commands).
+    /// Unique object ID referenced by SPRI and BFOR commands.
     object_id: u16,
     /// File reference slot (index into FILE slot table).
     file_ref: u16,
-    /// Parameter 1 (sprite/resource index within the referenced file).
-    param1: u16,
-    /// Parameter 2.
-    param2: u16,
-    /// Parameter 3.
-    param3: u16,
+    /// Memory allocation type from DOS engine (2=normal, 3=EMS/XMS, 0=music).
+    mem_type: u16,
+    /// Source specifier: 1=named resource, 2=indexed PAK resource, 3/7=whole file.
+    src_type: u16,
+    /// 0-based PAK resource index when src_type == 2, null otherwise.
+    resource_index: ?u16 = null,
+    /// Resource name when src_type == 1, null otherwise.
+    resource_name: ?[]const u8 = null,
 };
 
-/// A SPRI command: packed variable-length record defining a sprite object.
-/// Real format: [object_id: u16 LE][ref: u16 LE][0x8000: u16 LE sentinel][type: u16 LE][params: N × u16 LE]
-/// The ref field is a FILD object reference, or 0x8000 for "self-defined".
-/// The type determines the number of parameter words (see spriteTypeParamCount).
+/// A SPRI command: variable-length record defining a scene object (sprite,
+/// animation, motion path, talking head, text overlay, or scaled sprite).
+///
+/// Exact PRCD.EXE CCHNKPAR format:
+///   [object_id: u16 LE][ref: u16 LE][p3: u16 LE][sprite_type: u16 LE]
+///   [x: i16 LE][y: i16 LE][z: i16 LE]
+///   [extra: N × i16 LE] (count determined by sprite_type, plus mode check on 4/19)
 pub const SpriteCommand = struct {
-    /// Unique object ID (referenced by BFOR composition commands).
+    /// Unique object ID referenced by BFOR commands.
     object_id: u16,
-    /// Reference to a FILD object, or 0x8000 for self-defined sprite.
+    /// Reference to a FILD object ID, or SELF_REF (0x8000) for none.
     ref: u16,
-    /// Sprite command type — determines behavior and parameter count.
+    /// Secondary reference (0x8000 in all opening scenes).
+    p3: u16 = SELF_REF,
+    /// Sprite object class (0=static, 1=anim, 3=scroll, 4=path, 11=talkhead, 12=text, 20=scaled).
     sprite_type: u16,
-    /// Variable-length parameters (up to 9 u16 values, depending on type).
-    params: [9]u16,
-    /// Number of valid entries in params.
-    param_count: u8,
+    /// Initial X position (signed, relative to parent if attached).
+    x: i16 = 0,
+    /// Initial Y position (signed, relative to parent if attached).
+    y: i16 = 0,
+    /// Z depth (signed).
+    z: i16 = 0,
+    /// Type-specific extra parameters (up to 9 i16 values).
+    extra: [9]i16 = @splat(0),
+    /// Number of valid entries in `extra`.
+    extra_count: u8 = 0,
 
-    /// Sentinel value meaning "self-defined" (no FILD reference).
+    /// Sentinel value meaning no FILD reference.
     pub const SELF_REF: u16 = 0x8000;
 };
 
-/// Return the number of u16 LE parameter words for a SPRI command type.
-/// Returns null for unknown types.
-pub fn spriteTypeParamCount(sprite_type: u16) ?u8 {
-    return switch (sprite_type) {
-        0, 1 => 3,
-        3, 11 => 5,
-        12 => 6,
-        18 => 7,
-        4, 19, 20 => 9,
-        else => null,
-    };
-}
-
-/// A BFOR command: packed 24-byte composition/render-order record.
-/// Real format: [object_id: u16 LE][flags: u16 LE][params: 10 × u16 LE]
-/// BFOR drives the scene-graph rendering — FILD/SPRI define objects, BFOR composites them.
+/// A BFOR/AFTR command: packed 24-byte bytecode instruction executed by CEXECUTE.
+/// Exact format: [opcode: u16 LE][target: u16 LE][params: 10 × i16 LE].
 pub const BforRecord = struct {
-    /// Object ID or command type (LE u16).
-    object_id: u16,
-    /// Flags — 0x7FFF = layer command, otherwise a FILD/SPRI object reference.
-    flags: u16,
-    /// Parameters (coordinates, clip regions, render flags) — 10 u16 LE values.
-    params: [10]u16,
+    /// Command opcode (0..42, e.g., 6=PLAY_SHOT, 9=SET_PAL, 14=ATTACH, 42=QUEUE_SFX).
+    opcode: u16,
+    /// Target object ID, or NO_TARGET (0x7FFF) for commands without a target.
+    target: u16,
+    /// Up to 10 signed 16-bit parameters.
+    params: [10]i16 = @splat(0),
 
-    /// Sentinel value indicating a layer command (no object reference).
-    pub const LAYER_FLAG: u16 = 0x7FFF;
+    /// Sentinel value indicating no object target.
+    pub const NO_TARGET: u16 = 0x7FFF;
 
     /// Record size in bytes (24 bytes per record).
     pub const RECORD_SIZE: usize = 24;
 
-    /// Check if this is a layer command (flags == 0x7FFF).
+    /// Check if this command has no object target (target == 0x7FFF).
     pub fn isLayerCommand(self: BforRecord) bool {
-        return self.flags == LAYER_FLAG;
+        return self.target == NO_TARGET;
+    }
+
+    /// Well-known BFOR/AFTR opcodes verified from PRCD.EXE CEXECUTE.CPP.
+    pub const OP_PLAY_SHOT: u16 = 6;
+    pub const OP_CLR_BACK: u16 = 7;
+    pub const OP_CLR_FRONT: u16 = 8;
+    pub const OP_SET_PAL: u16 = 9;
+    pub const OP_CLIP_FRONT: u16 = 10;
+    pub const OP_CLIP_BACK: u16 = 11;
+    pub const OP_TEXT_BOX: u16 = 12;
+    pub const OP_DELAY: u16 = 13;
+    pub const OP_ATTACH: u16 = 14;
+    pub const OP_DETACH: u16 = 15;
+    pub const OP_SET_CLRC: u16 = 17;
+    pub const OP_SET_SPED: u16 = 18;
+    pub const OP_PLAY_MUSIC: u16 = 22;
+    pub const OP_STOP_MUSIC: u16 = 23;
+    pub const OP_CLR_TEXT: u16 = 28;
+    pub const OP_SET_DUAL_PAL: u16 = 35;
+    pub const OP_COND_ATTACH: u16 = 36;
+    pub const OP_COND_SPED: u16 = 37;
+    pub const OP_QUEUE_SFX: u16 = 42;
+};
+
+/// A FORM:SCEN sub-scene inside a FORM:ACTS block.
+pub const SceneBlock = struct {
+    field_commands: []const FieldCommand = &.{},
+    sprite_commands: []const SpriteCommand = &.{},
+    bfor_cmds: []const BforRecord = &.{},
+    aftr_cmds: []const BforRecord = &.{},
+
+    fn deinit(self: SceneBlock, allocator: std.mem.Allocator) void {
+        if (self.field_commands.len > 0) allocator.free(self.field_commands);
+        if (self.sprite_commands.len > 0) allocator.free(self.sprite_commands);
+        if (self.bfor_cmds.len > 0) allocator.free(self.bfor_cmds);
+        if (self.aftr_cmds.len > 0) allocator.free(self.aftr_cmds);
     }
 };
 
-/// A single FORM:ACTS animation action block.
+/// A single FORM:ACTS action block, optionally containing FORM:SCEN sub-scenes.
 pub const ActsBlock = struct {
-    /// FILD commands in this block.
-    field_commands: []const FieldCommand,
-    /// SPRI commands in this block.
-    sprite_commands: []const SpriteCommand,
-    /// BFOR composition/render-order commands in this block.
-    composition_cmds: []const BforRecord,
+    /// ACTS-level FILD resource definitions (visible to child FORM:SCEN blocks).
+    field_commands: []const FieldCommand = &.{},
+    /// ACTS-level SPRI object definitions (visible to child FORM:SCEN blocks).
+    sprite_commands: []const SpriteCommand = &.{},
+    /// ACTS-level BFOR commands executed before child FORM:SCEN blocks.
+    bfor_cmds: []const BforRecord = &.{},
+    /// Child FORM:SCEN sub-scenes executed in order.
+    scenes: []const SceneBlock = &.{},
+    /// ACTS-level AFTR commands executed after child FORM:SCEN blocks.
+    aftr_cmds: []const BforRecord = &.{},
+
+    fn deinit(self: ActsBlock, allocator: std.mem.Allocator) void {
+        if (self.field_commands.len > 0) allocator.free(self.field_commands);
+        if (self.sprite_commands.len > 0) allocator.free(self.sprite_commands);
+        if (self.bfor_cmds.len > 0) allocator.free(self.bfor_cmds);
+        for (self.scenes) |scen| scen.deinit(allocator);
+        if (self.scenes.len > 0) allocator.free(self.scenes);
+        if (self.aftr_cmds.len > 0) allocator.free(self.aftr_cmds);
+    }
 };
 
 /// A parsed FORM:MOVI movie script.
 pub const MovieScript = struct {
-    /// Whether to clear the screen before this scene.
+    /// Initial clear palette index from CLRC (u16 LE, typically 0).
+    clear_color: u16,
+    /// Convenience flag: true when clear_color != 0.
     clear_screen: bool,
-    /// Frame speed in ticks per frame.
+    /// Initial frame speed in 60 Hz ticks per movie frame from SPED (u16 LE).
     frame_speed_ticks: u16,
     /// Slot-indexed file path references from the FILE chunk.
-    /// Each entry has a slot_id and path. Slot IDs may be sparse.
     file_references: []const FileSlot,
-    /// Animation action blocks.
+    /// Animation action blocks (FORM:ACTS).
     acts_blocks: []const ActsBlock,
 
     allocator: std.mem.Allocator,
 
     /// Return the number of slots needed (max slot_id + 1).
-    /// Used to size arrays indexed by slot_id (e.g., loaded PAKs).
     pub fn fileSlotCount(self: *const MovieScript) usize {
         var max_id: usize = 0;
         for (self.file_references) |slot| {
@@ -153,9 +207,7 @@ pub const MovieScript = struct {
 
     pub fn deinit(self: *MovieScript) void {
         for (self.acts_blocks) |block| {
-            if (block.field_commands.len > 0) self.allocator.free(block.field_commands);
-            if (block.sprite_commands.len > 0) self.allocator.free(block.sprite_commands);
-            if (block.composition_cmds.len > 0) self.allocator.free(block.composition_cmds);
+            block.deinit(self.allocator);
         }
         if (self.acts_blocks.len > 0) self.allocator.free(self.acts_blocks);
         if (self.file_references.len > 0) self.allocator.free(self.file_references);
@@ -172,7 +224,6 @@ pub fn isMovi(data: []const u8) bool {
 pub fn parse(allocator: std.mem.Allocator, data: []const u8) (MovieError || iff.IffError)!MovieScript {
     if (data.len < 12) return MovieError.InvalidFormat;
 
-    // Parse the IFF tree
     const result = iff.parseChunk(allocator, data, 0) catch |err| switch (err) {
         error.OutOfMemory => return MovieError.OutOfMemory,
         else => return MovieError.InvalidFormat,
@@ -185,19 +236,18 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) (MovieError || iff.
     const ft = root.form_type orelse return MovieError.InvalidFormat;
     if (!std.mem.eql(u8, &ft, "MOVI")) return MovieError.InvalidFormat;
 
-    // Extract CLRC (optional, default false)
-    var clear_screen: bool = false;
+    // Extract CLRC (optional, u16 LE, default 0)
+    var clear_color: u16 = 0;
     if (root.findChild("CLRC".*)) |clrc| {
         if (clrc.data.len >= 2) {
-            const val = std.mem.readInt(u16, clrc.data[0..2], .big);
-            clear_screen = val != 0;
+            clear_color = std.mem.readInt(u16, clrc.data[0..2], .little);
         }
     }
 
-    // Extract SPED (required)
+    // Extract SPED (required, u16 LE — 60 Hz ticks per movie frame)
     const sped_chunk = root.findChild("SPED".*) orelse return MovieError.NoSpeedData;
     if (sped_chunk.data.len < 2) return MovieError.NoSpeedData;
-    const frame_speed_ticks = std.mem.readInt(u16, sped_chunk.data[0..2], .big);
+    const frame_speed_ticks = std.mem.readInt(u16, sped_chunk.data[0..2], .little);
 
     // Extract FILE paths (required)
     const file_chunk = root.findChild("FILE".*) orelse return MovieError.NoFileData;
@@ -211,11 +261,7 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) (MovieError || iff.
 
     var acts_blocks: std.ArrayListUnmanaged(ActsBlock) = .empty;
     errdefer {
-        for (acts_blocks.items) |block| {
-            if (block.field_commands.len > 0) allocator.free(block.field_commands);
-            if (block.sprite_commands.len > 0) allocator.free(block.sprite_commands);
-            if (block.composition_cmds.len > 0) allocator.free(block.composition_cmds);
-        }
+        for (acts_blocks.items) |block| block.deinit(allocator);
         acts_blocks.deinit(allocator);
     }
 
@@ -225,7 +271,8 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) (MovieError || iff.
     }
 
     return .{
-        .clear_screen = clear_screen,
+        .clear_color = clear_color,
+        .clear_screen = clear_color != 0,
         .frame_speed_ticks = frame_speed_ticks,
         .file_references = file_references,
         .acts_blocks = acts_blocks.toOwnedSlice(allocator) catch return MovieError.OutOfMemory,
@@ -234,27 +281,23 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) (MovieError || iff.
 }
 
 /// Parse slot-indexed file references from a FILE chunk.
-/// Real format: repeated [slot_id: u16 LE][null-terminated path] pairs.
-/// Slot IDs can be sparse (e.g., 0, 1, 2, 4 — slot 3 skipped).
+/// Format: repeated [slot_id: u16 LE][null-terminated path] pairs.
 fn parseFileReferences(allocator: std.mem.Allocator, data: []const u8) MovieError![]const FileSlot {
     var refs: std.ArrayListUnmanaged(FileSlot) = .empty;
     errdefer refs.deinit(allocator);
 
     var pos: usize = 0;
     while (pos + 2 < data.len) {
-        // Read u16 LE slot ID
         const slot_id = std.mem.readInt(u16, data[pos..][0..2], .little);
         pos += 2;
 
-        // Find null terminator for the path string
         const path_start = pos;
         while (pos < data.len and data[pos] != 0) {
             pos += 1;
         }
-        if (pos <= path_start) break; // empty path = done
+        if (pos <= path_start) break;
         const path = data[path_start..pos];
 
-        // Skip past the null terminator
         if (pos < data.len and data[pos] == 0) {
             pos += 1;
         }
@@ -268,93 +311,211 @@ fn parseFileReferences(allocator: std.mem.Allocator, data: []const u8) MovieErro
     return refs.toOwnedSlice(allocator) catch return MovieError.OutOfMemory;
 }
 
-/// Parse a single FORM:ACTS block into field, sprite, and layer commands.
-fn parseActsBlock(allocator: std.mem.Allocator, acts_form: *const iff.Chunk) MovieError!ActsBlock {
-    // Collect FILD commands
-    const fild_chunks = acts_form.findChildren(allocator, "FILD".*) catch return MovieError.OutOfMemory;
+/// Parse variable-length FILD records from direct child FILD chunks of `container`.
+fn parseFildChunks(allocator: std.mem.Allocator, container: *const iff.Chunk) MovieError![]const FieldCommand {
+    const fild_chunks = container.findChildren(allocator, "FILD".*) catch return MovieError.OutOfMemory;
     defer allocator.free(fild_chunks);
 
-    var field_cmds: std.ArrayListUnmanaged(FieldCommand) = .empty;
-    errdefer field_cmds.deinit(allocator);
+    var cmds: std.ArrayListUnmanaged(FieldCommand) = .empty;
+    errdefer cmds.deinit(allocator);
+
     for (fild_chunks) |fild| {
-        // Each FILD chunk contains packed 10-byte records:
-        // [object_id: u16 LE][file_ref: u16 LE][param1: u16 LE][param2: u16 LE][param3: u16 LE]
         var pos: usize = 0;
-        while (pos + 10 <= fild.data.len) {
-            field_cmds.append(allocator, .{
-                .object_id = std.mem.readInt(u16, fild.data[pos..][0..2], .little),
-                .file_ref = std.mem.readInt(u16, fild.data[pos + 2 ..][0..2], .little),
-                .param1 = std.mem.readInt(u16, fild.data[pos + 4 ..][0..2], .little),
-                .param2 = std.mem.readInt(u16, fild.data[pos + 6 ..][0..2], .little),
-                .param3 = std.mem.readInt(u16, fild.data[pos + 8 ..][0..2], .little),
+        while (pos + 8 <= fild.data.len) {
+            const object_id = std.mem.readInt(u16, fild.data[pos..][0..2], .little);
+            const file_ref = std.mem.readInt(u16, fild.data[pos + 2 ..][0..2], .little);
+            const mem_type = std.mem.readInt(u16, fild.data[pos + 4 ..][0..2], .little);
+            const src_type = std.mem.readInt(u16, fild.data[pos + 6 ..][0..2], .little);
+            pos += 8;
+
+            var resource_index: ?u16 = null;
+            var resource_name: ?[]const u8 = null;
+
+            if (src_type == 1) {
+                const start = pos;
+                while (pos < fild.data.len and fild.data[pos] != 0) : (pos += 1) {}
+                resource_name = fild.data[start..pos];
+                if (pos < fild.data.len and fild.data[pos] == 0) pos += 1;
+            } else if (src_type == 2) {
+                if (pos + 2 > fild.data.len) break;
+                resource_index = std.mem.readInt(u16, fild.data[pos..][0..2], .little);
+                pos += 2;
+            }
+            // Other src_type values (3, 7, ...) load the whole file and have no extra bytes.
+
+            cmds.append(allocator, .{
+                .object_id = object_id,
+                .file_ref = file_ref,
+                .mem_type = mem_type,
+                .src_type = src_type,
+                .resource_index = resource_index,
+                .resource_name = resource_name,
             }) catch return MovieError.OutOfMemory;
-            pos += 10;
         }
     }
 
-    // Collect SPRI commands — packed variable-length records within each SPRI chunk.
-    // Format: [object_id: u16 LE][ref: u16 LE][0x8000: u16 LE][type: u16 LE][params: N × u16 LE]
-    const spri_chunks = acts_form.findChildren(allocator, "SPRI".*) catch return MovieError.OutOfMemory;
+    return cmds.toOwnedSlice(allocator) catch return MovieError.OutOfMemory;
+}
+
+/// Fixed extra i16 count for SPRI types (returns null for types 4/19 which branch on mode, or unknown).
+fn spriFixedExtraCount(sprite_type: u16) ?u8 {
+    return switch (sprite_type) {
+        0, 1, 8, 13, 14 => 0,
+        2, 5 => 1,
+        3, 9, 11, 17 => 2,
+        7, 12, 16 => 3,
+        6, 10, 18 => 4,
+        15, 20 => 6,
+        21 => 9,
+        else => null,
+    };
+}
+
+/// Parse variable-length SPRI records from direct child SPRI chunks of `container`.
+fn parseSpriChunks(allocator: std.mem.Allocator, container: *const iff.Chunk) MovieError![]const SpriteCommand {
+    const spri_chunks = container.findChildren(allocator, "SPRI".*) catch return MovieError.OutOfMemory;
     defer allocator.free(spri_chunks);
 
-    var sprite_cmds: std.ArrayListUnmanaged(SpriteCommand) = .empty;
-    errdefer sprite_cmds.deinit(allocator);
+    var cmds: std.ArrayListUnmanaged(SpriteCommand) = .empty;
+    errdefer cmds.deinit(allocator);
+
     for (spri_chunks) |spri| {
         var pos: usize = 0;
-        while (pos + 8 <= spri.data.len) {
+        while (pos + 14 <= spri.data.len) {
             const object_id = std.mem.readInt(u16, spri.data[pos..][0..2], .little);
             const ref = std.mem.readInt(u16, spri.data[pos + 2 ..][0..2], .little);
-            // Skip sentinel (0x8000) at pos+4
+            const p3 = std.mem.readInt(u16, spri.data[pos + 4 ..][0..2], .little);
             const sprite_type = std.mem.readInt(u16, spri.data[pos + 6 ..][0..2], .little);
-
-            const param_count = spriteTypeParamCount(sprite_type) orelse break;
-            const rec_size = 8 + @as(usize, param_count) * 2;
-            if (pos + rec_size > spri.data.len) break;
+            const x = std.mem.readInt(i16, spri.data[pos + 8 ..][0..2], .little);
+            const y = std.mem.readInt(i16, spri.data[pos + 10 ..][0..2], .little);
+            const z = std.mem.readInt(i16, spri.data[pos + 12 ..][0..2], .little);
+            pos += 14;
 
             var cmd = SpriteCommand{
                 .object_id = object_id,
                 .ref = ref,
+                .p3 = p3,
                 .sprite_type = sprite_type,
-                .params = [_]u16{0} ** 9,
-                .param_count = param_count,
+                .x = x,
+                .y = y,
+                .z = z,
+                .extra = @splat(0),
+                .extra_count = 0,
             };
-            for (0..param_count) |i| {
-                const offset = pos + 8 + i * 2;
-                cmd.params[i] = std.mem.readInt(u16, spri.data[offset..][0..2], .little);
+
+            if (sprite_type == 4 or sprite_type == 19) {
+                if (pos + 2 > spri.data.len) break;
+                const mode = std.mem.readInt(i16, spri.data[pos..][0..2], .little);
+                pos += 2;
+                cmd.extra[0] = mode;
+                const more: usize = if (mode == 0) 5 else 3;
+                if (pos + more * 2 > spri.data.len) break;
+                for (0..more) |i| {
+                    cmd.extra[1 + i] = std.mem.readInt(i16, spri.data[pos + i * 2 ..][0..2], .little);
+                }
+                pos += more * 2;
+                cmd.extra_count = @intCast(1 + more);
+            } else {
+                const count = spriFixedExtraCount(sprite_type) orelse break;
+                if (pos + @as(usize, count) * 2 > spri.data.len) break;
+                for (0..count) |i| {
+                    cmd.extra[i] = std.mem.readInt(i16, spri.data[pos + i * 2 ..][0..2], .little);
+                }
+                pos += @as(usize, count) * 2;
+                cmd.extra_count = count;
             }
 
-            sprite_cmds.append(allocator, cmd) catch return MovieError.OutOfMemory;
-            pos += rec_size;
+            cmds.append(allocator, cmd) catch return MovieError.OutOfMemory;
         }
     }
 
-    // Collect BFOR commands — packed 24-byte composition records
-    const bfor_chunks = acts_form.findChildren(allocator, "BFOR".*) catch return MovieError.OutOfMemory;
-    defer allocator.free(bfor_chunks);
+    return cmds.toOwnedSlice(allocator) catch return MovieError.OutOfMemory;
+}
 
-    var comp_cmds: std.ArrayListUnmanaged(BforRecord) = .empty;
-    errdefer comp_cmds.deinit(allocator);
-    for (bfor_chunks) |bfor| {
+/// Parse packed 24-byte BFOR or AFTR command records from direct children with `tag`.
+fn parseCommandChunks(allocator: std.mem.Allocator, container: *const iff.Chunk, tag: iff.Tag) MovieError![]const BforRecord {
+    const chunks = container.findChildren(allocator, tag) catch return MovieError.OutOfMemory;
+    defer allocator.free(chunks);
+
+    var cmds: std.ArrayListUnmanaged(BforRecord) = .empty;
+    errdefer cmds.deinit(allocator);
+
+    for (chunks) |chunk| {
         var pos: usize = 0;
-        while (pos + BforRecord.RECORD_SIZE <= bfor.data.len) {
+        while (pos + BforRecord.RECORD_SIZE <= chunk.data.len) {
             var rec = BforRecord{
-                .object_id = std.mem.readInt(u16, bfor.data[pos..][0..2], .little),
-                .flags = std.mem.readInt(u16, bfor.data[pos + 2 ..][0..2], .little),
-                .params = [_]u16{0} ** 10,
+                .opcode = std.mem.readInt(u16, chunk.data[pos..][0..2], .little),
+                .target = std.mem.readInt(u16, chunk.data[pos + 2 ..][0..2], .little),
+                .params = @splat(0),
             };
             for (0..10) |i| {
                 const offset = pos + 4 + i * 2;
-                rec.params[i] = std.mem.readInt(u16, bfor.data[offset..][0..2], .little);
+                rec.params[i] = std.mem.readInt(i16, chunk.data[offset..][0..2], .little);
             }
-            comp_cmds.append(allocator, rec) catch return MovieError.OutOfMemory;
+            cmds.append(allocator, rec) catch return MovieError.OutOfMemory;
             pos += BforRecord.RECORD_SIZE;
         }
     }
 
+    return cmds.toOwnedSlice(allocator) catch return MovieError.OutOfMemory;
+}
+
+/// Parse a single FORM:SCEN container inside FORM:ACTS.
+fn parseSceneBlock(allocator: std.mem.Allocator, scen_form: *const iff.Chunk) MovieError!SceneBlock {
+    const field_cmds = try parseFildChunks(allocator, scen_form);
+    errdefer if (field_cmds.len > 0) allocator.free(field_cmds);
+
+    const sprite_cmds = try parseSpriChunks(allocator, scen_form);
+    errdefer if (sprite_cmds.len > 0) allocator.free(sprite_cmds);
+
+    const bfor_cmds = try parseCommandChunks(allocator, scen_form, "BFOR".*);
+    errdefer if (bfor_cmds.len > 0) allocator.free(bfor_cmds);
+
+    const aftr_cmds = try parseCommandChunks(allocator, scen_form, "AFTR".*);
+    errdefer if (aftr_cmds.len > 0) allocator.free(aftr_cmds);
+
     return .{
-        .field_commands = field_cmds.toOwnedSlice(allocator) catch return MovieError.OutOfMemory,
-        .sprite_commands = sprite_cmds.toOwnedSlice(allocator) catch return MovieError.OutOfMemory,
-        .composition_cmds = comp_cmds.toOwnedSlice(allocator) catch return MovieError.OutOfMemory,
+        .field_commands = field_cmds,
+        .sprite_commands = sprite_cmds,
+        .bfor_cmds = bfor_cmds,
+        .aftr_cmds = aftr_cmds,
+    };
+}
+
+/// Parse a single FORM:ACTS block including its direct chunks and child FORM:SCEN blocks.
+fn parseActsBlock(allocator: std.mem.Allocator, acts_form: *const iff.Chunk) MovieError!ActsBlock {
+    const field_cmds = try parseFildChunks(allocator, acts_form);
+    errdefer if (field_cmds.len > 0) allocator.free(field_cmds);
+
+    const sprite_cmds = try parseSpriChunks(allocator, acts_form);
+    errdefer if (sprite_cmds.len > 0) allocator.free(sprite_cmds);
+
+    const bfor_cmds = try parseCommandChunks(allocator, acts_form, "BFOR".*);
+    errdefer if (bfor_cmds.len > 0) allocator.free(bfor_cmds);
+
+    const aftr_cmds = try parseCommandChunks(allocator, acts_form, "AFTR".*);
+    errdefer if (aftr_cmds.len > 0) allocator.free(aftr_cmds);
+
+    const scen_forms = acts_form.findForms(allocator, "SCEN".*) catch return MovieError.OutOfMemory;
+    defer allocator.free(scen_forms);
+
+    var scenes: std.ArrayListUnmanaged(SceneBlock) = .empty;
+    errdefer {
+        for (scenes.items) |s| s.deinit(allocator);
+        scenes.deinit(allocator);
+    }
+
+    for (scen_forms) |scen_form| {
+        const scen = try parseSceneBlock(allocator, scen_form);
+        scenes.append(allocator, scen) catch return MovieError.OutOfMemory;
+    }
+
+    return .{
+        .field_commands = field_cmds,
+        .sprite_commands = sprite_cmds,
+        .bfor_cmds = bfor_cmds,
+        .scenes = scenes.toOwnedSlice(allocator) catch return MovieError.OutOfMemory,
+        .aftr_cmds = aftr_cmds,
     };
 }
 
@@ -362,7 +523,6 @@ fn parseActsBlock(allocator: std.mem.Allocator, acts_form: *const iff.Chunk) Mov
 /// Strips the `..\..\data\` prefix and converts backslashes to forward slashes,
 /// then uppercases the result.
 pub fn normalizeFilePath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    // Strip ..\..\data\ prefix (case-insensitive)
     var start: usize = 0;
     const prefix = "..\\..\\data\\";
     if (path.len >= prefix.len) {
@@ -405,76 +565,69 @@ test "parse FORM:MOVI from fixture" {
     var script = try parse(allocator, data);
     defer script.deinit();
 
-    // CLRC = 1 (clear screen)
+    // CLRC = 1 (LE)
+    try std.testing.expectEqual(@as(u16, 1), script.clear_color);
     try std.testing.expect(script.clear_screen);
 
-    // SPED = 10
+    // SPED = 10 (LE)
     try std.testing.expectEqual(@as(u16, 10), script.frame_speed_ticks);
 
     // FILE: 4 slot-indexed file references (slots 0, 1, 2, 4 — slot 3 skipped)
     try std.testing.expectEqual(@as(usize, 4), script.file_references.len);
-
-    // Verify slot IDs
     try std.testing.expectEqual(@as(u16, 0), script.file_references[0].slot_id);
     try std.testing.expectEqual(@as(u16, 1), script.file_references[1].slot_id);
     try std.testing.expectEqual(@as(u16, 2), script.file_references[2].slot_id);
     try std.testing.expectEqual(@as(u16, 4), script.file_references[3].slot_id);
 
-    // Verify paths
     try std.testing.expectEqualStrings("..\\..\\data\\midgames\\mid1.pak", script.file_references[0].path);
     try std.testing.expectEqualStrings("..\\..\\data\\midgames\\midtext.pak", script.file_references[1].path);
     try std.testing.expectEqualStrings("..\\..\\data\\fonts\\demofont.shp", script.file_references[2].path);
     try std.testing.expectEqualStrings("..\\..\\data\\sound\\opening", script.file_references[3].path);
 
-    // Verify helper methods
-    try std.testing.expectEqual(@as(usize, 5), script.fileSlotCount()); // max slot_id=4, so count=5
+    try std.testing.expectEqual(@as(usize, 5), script.fileSlotCount());
     try std.testing.expectEqualStrings("..\\..\\data\\midgames\\mid1.pak", script.getFilePath(0).?);
     try std.testing.expectEqualStrings("..\\..\\data\\sound\\opening", script.getFilePath(4).?);
-    try std.testing.expect(script.getFilePath(3) == null); // sparse — slot 3 not present
+    try std.testing.expect(script.getFilePath(3) == null);
 
     // 1 ACTS block
     try std.testing.expectEqual(@as(usize, 1), script.acts_blocks.len);
     const acts = script.acts_blocks[0];
 
-    // FILD: 2 packed 10-byte records
+    // FILD: 2 variable-length records (10B src_type=2 + 8B src_type=3)
     try std.testing.expectEqual(@as(usize, 2), acts.field_commands.len);
-    // Record 0: object_id=23, file_ref=0, param1=5, param2=100, param3=50
     try std.testing.expectEqual(@as(u16, 23), acts.field_commands[0].object_id);
     try std.testing.expectEqual(@as(u16, 0), acts.field_commands[0].file_ref);
-    try std.testing.expectEqual(@as(u16, 5), acts.field_commands[0].param1);
-    try std.testing.expectEqual(@as(u16, 100), acts.field_commands[0].param2);
-    try std.testing.expectEqual(@as(u16, 50), acts.field_commands[0].param3);
-    // Record 1: object_id=24, file_ref=1, param1=3, param2=0, param3=0
-    try std.testing.expectEqual(@as(u16, 24), acts.field_commands[1].object_id);
-    try std.testing.expectEqual(@as(u16, 1), acts.field_commands[1].file_ref);
-    try std.testing.expectEqual(@as(u16, 3), acts.field_commands[1].param1);
-    try std.testing.expectEqual(@as(u16, 0), acts.field_commands[1].param2);
-    try std.testing.expectEqual(@as(u16, 0), acts.field_commands[1].param3);
+    try std.testing.expectEqual(@as(u16, 2), acts.field_commands[0].mem_type);
+    try std.testing.expectEqual(@as(u16, 2), acts.field_commands[0].src_type);
+    try std.testing.expectEqual(@as(?u16, 5), acts.field_commands[0].resource_index);
 
-    // SPRI: object_id=35, ref=23, type=1, params=[0, 25, 0]
+    try std.testing.expectEqual(@as(u16, 24), acts.field_commands[1].object_id);
+    try std.testing.expectEqual(@as(u16, 2), acts.field_commands[1].file_ref);
+    try std.testing.expectEqual(@as(u16, 2), acts.field_commands[1].mem_type);
+    try std.testing.expectEqual(@as(u16, 3), acts.field_commands[1].src_type);
+    try std.testing.expectEqual(@as(?u16, null), acts.field_commands[1].resource_index);
+
+    // SPRI: object_id=35, ref=23, type=1, pos=(0, 25, 0)
     try std.testing.expectEqual(@as(usize, 1), acts.sprite_commands.len);
     try std.testing.expectEqual(@as(u16, 35), acts.sprite_commands[0].object_id);
     try std.testing.expectEqual(@as(u16, 23), acts.sprite_commands[0].ref);
     try std.testing.expectEqual(@as(u16, 1), acts.sprite_commands[0].sprite_type);
-    try std.testing.expectEqual(@as(u8, 3), acts.sprite_commands[0].param_count);
-    try std.testing.expectEqual(@as(u16, 0), acts.sprite_commands[0].params[0]);
-    try std.testing.expectEqual(@as(u16, 25), acts.sprite_commands[0].params[1]);
-    try std.testing.expectEqual(@as(u16, 0), acts.sprite_commands[0].params[2]);
+    try std.testing.expectEqual(@as(i16, 0), acts.sprite_commands[0].x);
+    try std.testing.expectEqual(@as(i16, 25), acts.sprite_commands[0].y);
+    try std.testing.expectEqual(@as(i16, 0), acts.sprite_commands[0].z);
+    try std.testing.expectEqual(@as(u8, 0), acts.sprite_commands[0].extra_count);
 
     // BFOR: 2 packed 24-byte records
-    try std.testing.expectEqual(@as(usize, 2), acts.composition_cmds.len);
-    // Record 0: object_id=7, flags=0x7FFF (layer command), params all zero
-    try std.testing.expectEqual(@as(u16, 7), acts.composition_cmds[0].object_id);
-    try std.testing.expectEqual(@as(u16, BforRecord.LAYER_FLAG), acts.composition_cmds[0].flags);
-    try std.testing.expect(acts.composition_cmds[0].isLayerCommand());
-    try std.testing.expectEqual(@as(u16, 0), acts.composition_cmds[0].params[0]);
-    // Record 1: object_id=9, flags=23 (object reference to FILD object 23), params all zero
-    try std.testing.expectEqual(@as(u16, 9), acts.composition_cmds[1].object_id);
-    try std.testing.expectEqual(@as(u16, 23), acts.composition_cmds[1].flags);
-    try std.testing.expect(!acts.composition_cmds[1].isLayerCommand());
+    try std.testing.expectEqual(@as(usize, 2), acts.bfor_cmds.len);
+    try std.testing.expectEqual(@as(u16, BforRecord.OP_CLR_BACK), acts.bfor_cmds[0].opcode);
+    try std.testing.expectEqual(@as(u16, BforRecord.NO_TARGET), acts.bfor_cmds[0].target);
+    try std.testing.expect(acts.bfor_cmds[0].isLayerCommand());
+    try std.testing.expectEqual(@as(u16, BforRecord.OP_SET_PAL), acts.bfor_cmds[1].opcode);
+    try std.testing.expectEqual(@as(u16, 23), acts.bfor_cmds[1].target);
+    try std.testing.expect(!acts.bfor_cmds[1].isLayerCommand());
 }
 
-test "parse FORM:MOVI with multiple ACTS blocks" {
+test "parse FORM:MOVI with multiple ACTS and FORM:SCEN blocks" {
     const allocator = std.testing.allocator;
     const data = try testing_helpers.loadFixture(allocator, "test_movi_multi_acts.bin");
     defer allocator.free(data);
@@ -482,37 +635,29 @@ test "parse FORM:MOVI with multiple ACTS blocks" {
     var script = try parse(allocator, data);
     defer script.deinit();
 
-    // CLRC = 0 (no clear)
+    try std.testing.expectEqual(@as(u16, 0), script.clear_color);
     try std.testing.expect(!script.clear_screen);
-
-    // SPED = 5
     try std.testing.expectEqual(@as(u16, 5), script.frame_speed_ticks);
-
-    // FILE: same 4 slot-indexed references as fixture 1
     try std.testing.expectEqual(@as(usize, 4), script.file_references.len);
-    try std.testing.expectEqual(@as(u16, 0), script.file_references[0].slot_id);
-    try std.testing.expectEqual(@as(u16, 4), script.file_references[3].slot_id);
-
-    // 2 ACTS blocks
     try std.testing.expectEqual(@as(usize, 2), script.acts_blocks.len);
 
-    // First ACTS block (same as fixture 1 — 2 FILD records)
+    // First ACTS block
     try std.testing.expectEqual(@as(usize, 2), script.acts_blocks[0].field_commands.len);
     try std.testing.expectEqual(@as(usize, 1), script.acts_blocks[0].sprite_commands.len);
-    try std.testing.expectEqual(@as(usize, 2), script.acts_blocks[0].composition_cmds.len);
+    try std.testing.expectEqual(@as(usize, 2), script.acts_blocks[0].bfor_cmds.len);
 
-    // Second ACTS block
+    // Second ACTS block with a child FORM:SCEN
     const acts2 = script.acts_blocks[1];
     try std.testing.expectEqual(@as(usize, 1), acts2.field_commands.len);
     try std.testing.expectEqual(@as(u16, 30), acts2.field_commands[0].object_id);
-    try std.testing.expectEqual(@as(u16, 1), acts2.field_commands[0].file_ref);
-    try std.testing.expectEqual(@as(u16, 10), acts2.field_commands[0].param1);
+    try std.testing.expectEqual(@as(?u16, 10), acts2.field_commands[0].resource_index);
     try std.testing.expectEqual(@as(usize, 1), acts2.sprite_commands.len);
     try std.testing.expectEqual(@as(u16, 40), acts2.sprite_commands[0].object_id);
-    try std.testing.expectEqual(@as(u16, 30), acts2.sprite_commands[0].ref);
-    try std.testing.expectEqual(@as(u16, 1), acts2.sprite_commands[0].sprite_type);
-    // No BFOR in second block
-    try std.testing.expectEqual(@as(usize, 0), acts2.composition_cmds.len);
+    try std.testing.expectEqual(@as(i16, 50), acts2.sprite_commands[0].x);
+    try std.testing.expectEqual(@as(usize, 1), acts2.scenes.len);
+    try std.testing.expectEqual(@as(usize, 1), acts2.scenes[0].bfor_cmds.len);
+    try std.testing.expectEqual(@as(u16, BforRecord.OP_PLAY_SHOT), acts2.scenes[0].bfor_cmds[0].opcode);
+    try std.testing.expectEqual(@as(u16, 40), acts2.scenes[0].bfor_cmds[0].target);
 }
 
 test "normalizeFilePath strips prefix and converts separators" {
@@ -526,7 +671,6 @@ test "normalizeFilePath strips prefix and converts separators" {
     defer allocator.free(result2);
     try std.testing.expectEqualStrings("FONTS/DEMOFONT.SHP", result2);
 
-    // Path without the prefix is just uppercased with separator conversion
     const result3 = try normalizeFilePath(allocator, "sound\\opening");
     defer allocator.free(result3);
     try std.testing.expectEqualStrings("SOUND/OPENING", result3);
@@ -535,7 +679,6 @@ test "normalizeFilePath strips prefix and converts separators" {
 test "parse rejects non-MOVI data" {
     const allocator = std.testing.allocator;
 
-    // Load an XMIDI fixture (FORM:XDIR, not FORM:MOVI)
     const xmidi_data = try testing_helpers.loadFixture(allocator, "test_xmidi.bin");
     defer allocator.free(xmidi_data);
 

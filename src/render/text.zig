@@ -16,6 +16,8 @@ pub const Font = struct {
     first_char: u8,
     /// Maximum glyph height across all decoded glyphs (used for line spacing).
     line_height: u16,
+    /// Maximum glyph ascent above baseline (`header.y1`) for baseline alignment.
+    max_ascent: i16,
     /// Pixels of horizontal spacing between characters.
     spacing: u16,
     allocator: std.mem.Allocator,
@@ -23,6 +25,8 @@ pub const Font = struct {
     pub const Glyph = struct {
         width: u16,
         height: u16,
+        /// Pixels above the font baseline (from sprite header y1).
+        y1: i16 = 0,
         /// Row-major palette-indexed pixel data. Index 0 = transparent.
         pixels: []u8,
     };
@@ -51,15 +55,17 @@ pub const Font = struct {
         }
 
         var line_height: u16 = 0;
+        var max_ascent: i16 = 0;
         for (0..count) |i| {
             if (shape_file.decodeSprite(allocator, i)) |spr| {
                 glyphs[i] = Glyph{
                     .width = spr.width,
                     .height = spr.height,
+                    .y1 = spr.header.y1,
                     .pixels = spr.pixels,
                 };
                 if (spr.height > line_height) line_height = spr.height;
-                // Debug: dump glyph 'P' pixel grid
+                if (spr.header.y1 > max_ascent) max_ascent = spr.header.y1;
             } else |_| {
                 glyphs[i] = null;
             }
@@ -69,6 +75,7 @@ pub const Font = struct {
             .glyphs = glyphs,
             .first_char = first_char,
             .line_height = line_height,
+            .max_ascent = max_ascent,
             .spacing = 1,
             .allocator = allocator,
         };
@@ -88,13 +95,16 @@ pub const Font = struct {
     }
 
     /// Get the glyph for a character, or null if unmapped/failed to decode.
-    /// Glyphs that are 1x1 stubs are treated as missing (returns null).
+    /// Empty 1x1 stub glyphs (all transparent) are treated as missing, while
+    /// real 1x1 punctuation glyphs (e.g. '.' in CONVFONT.SHP) are preserved.
     pub fn getGlyph(self: Font, char: u8) ?Glyph {
         if (char < self.first_char) return null;
         const idx = char - self.first_char;
         if (idx >= self.glyphs.len) return null;
         const glyph = self.glyphs[idx] orelse return null;
-        if (glyph.width <= 1 and glyph.height <= 1) return null;
+        if (glyph.width <= 1 and glyph.height <= 1) {
+            if (glyph.pixels.len == 0 or glyph.pixels[0] == 0) return null;
+        }
         return glyph;
     }
 
@@ -139,7 +149,8 @@ pub const Font = struct {
         var cursor_x: u16 = x;
         for (text, 0..) |ch, i| {
             if (self.getGlyph(ch)) |glyph| {
-                blitGlyph(fb, glyph, cursor_x, y, color_override);
+                const baseline_dy: u16 = @intCast(@max(@as(i32, 0), @as(i32, self.max_ascent) - @as(i32, glyph.y1)));
+                blitGlyph(fb, glyph, cursor_x, y +| baseline_dy, color_override);
                 cursor_x += glyph.width;
             } else {
                 // Missing character — advance by space width (no pixels drawn)
@@ -188,6 +199,80 @@ pub const Font = struct {
                 const fy: u16 = y +| @as(u16, @intCast(gy));
                 fb.setPixel(fx, fy, color_override orelse color);
             }
+        }
+    }
+
+    /// Blit a single glyph clipped to an inclusive ClipRect.
+    fn blitGlyphClipped(fb: *framebuffer_mod.Framebuffer, glyph: Glyph, x: i32, y: i32, color_override: ?u8, clip: framebuffer_mod.ClipRect) void {
+        const b = clip.clamped() orelse return;
+        const cx1: i32 = @intCast(b.x1);
+        const cy1: i32 = @intCast(b.y1);
+        const cx2: i32 = @intCast(b.x2);
+        const cy2: i32 = @intCast(b.y2);
+
+        for (0..glyph.height) |gy| {
+            const fy = y + @as(i32, @intCast(gy));
+            if (fy < cy1 or fy > cy2) continue;
+            for (0..glyph.width) |gx| {
+                const fx = x + @as(i32, @intCast(gx));
+                if (fx < cx1 or fx > cx2) continue;
+                const color = glyph.pixels[gy * @as(usize, glyph.width) + gx];
+                if (color == 0) continue;
+                fb.setPixel(@intCast(fx), @intCast(fy), color_override orelse color);
+            }
+        }
+    }
+
+    /// Render a single line of text at signed (x, y), clipped to `clip`.
+    pub fn drawTextColoredClipped(self: Font, fb: *framebuffer_mod.Framebuffer, x: i32, y: i32, text: []const u8, color_override: ?u8, clip: framebuffer_mod.ClipRect) u16 {
+        if (text.len == 0) return 0;
+        var cursor_x: i32 = x;
+        for (text, 0..) |ch, i| {
+            if (self.getGlyph(ch)) |glyph| {
+                const baseline_dy: i32 = @as(i32, self.max_ascent) - @as(i32, glyph.y1);
+                blitGlyphClipped(fb, glyph, cursor_x, y + baseline_dy, color_override, clip);
+                cursor_x += @as(i32, glyph.width);
+            } else {
+                cursor_x += @as(i32, self.spaceWidth());
+            }
+            if (i + 1 < text.len) {
+                cursor_x += @as(i32, self.spacing);
+            }
+        }
+        return @intCast(@max(0, cursor_x - x));
+    }
+
+    /// Render multiline (`\n`-separated) text horizontally centered inside `box`,
+    /// starting at `box.y1 + y_offset`, clipped to `box`.
+    /// When `color_override` is null (e.g., movie color=255), native glyph colors are preserved.
+    pub fn drawTextMultilineCentered(
+        self: Font,
+        fb: *framebuffer_mod.Framebuffer,
+        box: framebuffer_mod.ClipRect,
+        y_offset: i32,
+        text: []const u8,
+        color_override: ?u8,
+    ) void {
+        if (text.len == 0) return;
+        const box_w: i32 = box.x2 - box.x1 + 1;
+        if (box_w <= 0) return;
+
+        const step_y: i32 = @as(i32, @max(self.line_height, 8)) + 2;
+        var cur_y: i32 = box.y1 + y_offset;
+
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |raw_line| {
+            // Trim trailing CR and spaces (MIDTEXT.PAK lines often end with " \n")
+            const line = std.mem.trimEnd(u8, raw_line, " \r\t");
+            if (line.len == 0) {
+                // Blank line (e.g., "\n\n" in MIDTEXT.PAK) adds a modest vertical gap
+                cur_y += @divTrunc(step_y, 2);
+                continue;
+            }
+            const line_w: i32 = @as(i32, self.measureText(line));
+            const start_x: i32 = box.x1 + @divTrunc(box_w - line_w, 2);
+            _ = self.drawTextColoredClipped(fb, start_x, cur_y, line, color_override, box);
+            cur_y += step_y;
         }
     }
 
@@ -465,6 +550,6 @@ test "Font.drawText preserves existing framebuffer content for transparent pixel
 }
 
 test "Font.load rejects empty SHP data" {
-    const data = [_]u8{0} ** 8; // Too small for valid SHP
+    const data: [8]u8 = @splat(0); // Too small for valid SHP
     try std.testing.expectError(Font.Error.InvalidFont, Font.load(std.testing.allocator, &data, 'A'));
 }

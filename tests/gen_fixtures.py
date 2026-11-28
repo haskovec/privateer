@@ -2233,11 +2233,11 @@ def gen_movie_file():
     Fixture 2: test_movi_multi_acts.bin — FORM:MOVI with 2 ACTS blocks
     """
     # --- Fixture 1: Single ACTS block ---
-    # CLRC: clear screen = 1 (big-endian u16)
-    clrc = make_iff_chunk(b"CLRC", struct.pack('>H', 1))
+    # CLRC: clear color index = 1 (little-endian u16, matching PRCD.EXE CCHNKPAR)
+    clrc = make_iff_chunk(b"CLRC", struct.pack('<H', 1))
 
-    # SPED: frame speed = 10 ticks (big-endian u16)
-    sped = make_iff_chunk(b"SPED", struct.pack('>H', 10))
+    # SPED: frame speed = 10 ticks at 60 Hz (little-endian u16)
+    sped = make_iff_chunk(b"SPED", struct.pack('<H', 10))
 
     # FILE: slot-indexed file paths — [slot_id: u16 LE][null-terminated path] pairs
     # Slot IDs are sparse: 0, 1, 2, 4 (slot 3 skipped, matching real MID1A.IFF)
@@ -2250,24 +2250,25 @@ def gen_movie_file():
     file_chunk = make_iff_chunk(b"FILE", file_paths)
 
     # FORM:ACTS with FILD, SPRI, and BFOR sub-chunks
-    # FILD: packed 10-byte records — [object_id:u16 LE][file_ref:u16 LE][p1:u16 LE][p2:u16 LE][p3:u16 LE]
-    # Two records: object_id=23 file_ref=0 p1=5 p2=100 p3=50, object_id=24 file_ref=1 p1=3 p2=0 p3=0
+    # FILD: variable-length records per PRCD.EXE CCHNKPAR:
+    #   src_type=2 (10B): [oid, file_ref, mem_type, src_type=2, res_idx]
+    #   src_type=3 (8B):  [oid, file_ref, mem_type, src_type=3] (whole file)
     fild_data = (
-        struct.pack('<HHHHH', 23, 0, 5, 100, 50)
-        + struct.pack('<HHHHH', 24, 1, 3, 0, 0)
+        struct.pack('<HHHHH', 23, 0, 2, 2, 5)
+        + struct.pack('<HHHH', 24, 2, 2, 3)
     )
     fild = make_iff_chunk(b"FILD", fild_data)
 
     # SPRI: packed variable-length records
-    # Format: [object_id: u16 LE][ref: u16 LE][0x8000: u16 LE][type: u16 LE][params: N × u16 LE]
-    # Record: object_id=35, ref=23 (FILD ref), sentinel=0x8000, type=1, params=[0, 25, 0] (3 params)
+    # Format: [oid: u16][ref: u16][p3: u16][type: u16][x: i16][y: i16][z: i16][extra...]
+    # Record: object_id=35, ref=23 (FILD ref), sentinel=0x8000, type=1, pos=(0, 25, 0)
     spri_data = struct.pack('<HHHHhhh', 35, 23, 0x8000, 1, 0, 25, 0)
     spri = make_iff_chunk(b"SPRI", spri_data)
 
-    # BFOR: packed 24-byte composition records
-    # [object_id: u16 LE][flags: u16 LE][params: 10 × u16 LE]
-    # Record 0: object_id=7, flags=0x7FFF (layer cmd), params all zero
-    # Record 1: object_id=9, flags=23 (object ref to FILD object 23), params all zero
+    # BFOR: packed 24-byte command records
+    # [opcode: u16 LE][target: u16 LE][params: 10 × i16 LE]
+    # Record 0: opcode=7 (CLR_BACK), target=0x7FFF, params all zero
+    # Record 1: opcode=9 (SET_PAL), target=23 (FILD 23), params all zero
     bfor_data = (
         struct.pack('<HH', 7, 0x7FFF) + b'\x00' * 20
         + struct.pack('<HH', 9, 23) + b'\x00' * 20
@@ -2279,19 +2280,18 @@ def gen_movie_file():
     root = make_iff_form(b"MOVI", clrc + sped + file_chunk + acts)
     write("test_movi.bin", root)
 
-    # --- Fixture 2: Multiple ACTS blocks ---
-    # Second ACTS block with different commands
-    # FILD: single 10-byte record — object_id=30 file_ref=1 p1=10 p2=0 p3=0
-    fild2_data = struct.pack('<HHHHH', 30, 1, 10, 0, 0)
+    # --- Fixture 2: Multiple ACTS blocks + child FORM:SCEN ---
+    fild2_data = struct.pack('<HHHHH', 30, 1, 3, 2, 10)
     fild2 = make_iff_chunk(b"FILD", fild2_data)
-    # SPRI: object_id=40, ref=30 (FILD ref), sentinel=0x8000, type=1, params=[50, 25, 0]
     spri2_data = struct.pack('<HHHHhhh', 40, 30, 0x8000, 1, 50, 25, 0)
     spri2 = make_iff_chunk(b"SPRI", spri2_data)
-    acts2 = make_iff_form(b"ACTS", fild2 + spri2)
+    scen_bfor = make_iff_chunk(b"BFOR", struct.pack('<HH', 6, 40) + b'\x00' * 20)
+    scen = make_iff_form(b"SCEN", scen_bfor)
+    acts2 = make_iff_form(b"ACTS", fild2 + spri2 + scen)
 
-    # CLRC = 0 (no clear), SPED = 5
-    clrc2 = make_iff_chunk(b"CLRC", struct.pack('>H', 0))
-    sped2 = make_iff_chunk(b"SPED", struct.pack('>H', 5))
+    # CLRC = 0 (LE), SPED = 5 (LE)
+    clrc2 = make_iff_chunk(b"CLRC", struct.pack('<H', 0))
+    sped2 = make_iff_chunk(b"SPED", struct.pack('<H', 5))
 
     root2 = make_iff_form(b"MOVI", clrc2 + sped2 + file_chunk + acts + acts2)
     write("test_movi_multi_acts.bin", root2)

@@ -22,6 +22,14 @@ pub const Palette = struct {
     header: [4]u8,
     /// 256 RGB colors, converted from VGA 6-bit to 8-bit.
     colors: [COLOR_COUNT]Color,
+
+    /// Return a palette initialized to all black (0, 0, 0).
+    pub fn black() Palette {
+        return .{
+            .header = .{ 0, 0, 0, 0 },
+            .colors = @splat(Color{ .r = 0, .g = 0, .b = 0 }),
+        };
+    }
 };
 
 pub const PalError = error{
@@ -58,6 +66,40 @@ pub fn parse(data: []const u8) PalError!Palette {
     }
 
     return palette;
+}
+
+/// Apply a movie palette resource (full 772-byte or partial 388-byte) into an
+/// existing 256-color palette without disturbing entries outside its range.
+///
+/// Format in MID1.PAK: [start_idx: u16 LE][count: u16 LE][count * 3 bytes VGA6 RGB].
+/// Full palettes have start=0, count=256 (772 bytes).
+/// Dual dialogue palettes have start=0, count=128 and start=128, count=128 (388 bytes each).
+/// Falls back to full 256-color parse if data is >= 772 bytes with a non-standard header.
+pub fn applyMoviePalette(palette: *Palette, data: []const u8) PalError!void {
+    if (data.len < HEADER_SIZE) return PalError.InvalidSize;
+
+    const start = std.mem.readInt(u16, data[0..2], .little);
+    const count = std.mem.readInt(u16, data[2..4], .little);
+
+    if (count > 0 and @as(usize, start) + @as(usize, count) <= COLOR_COUNT and data.len >= HEADER_SIZE + @as(usize, count) * 3) {
+        palette.header = data[0..4].*;
+        for (0..count) |i| {
+            const offset = HEADER_SIZE + i * 3;
+            palette.colors[start + i] = .{
+                .r = try vga6to8(data[offset]),
+                .g = try vga6to8(data[offset + 1]),
+                .b = try vga6to8(data[offset + 2]),
+            };
+        }
+        return;
+    }
+
+    if (data.len >= PAL_FILE_SIZE) {
+        palette.* = try parse(data);
+        return;
+    }
+
+    return PalError.InvalidSize;
 }
 
 // --- Tests ---
@@ -136,13 +178,13 @@ test "parse converts VGA 6-bit values to 8-bit correctly" {
 }
 
 test "parse rejects too-small data" {
-    const data = [_]u8{0} ** 100; // way too small
+    const data: [100]u8 = @splat(0); // way too small
     try std.testing.expectError(PalError.InvalidSize, parse(&data));
 }
 
 test "parse rejects data with invalid VGA values" {
     // Build a 772-byte PAL with an invalid color value (> 63)
-    var data = [_]u8{0} ** PAL_FILE_SIZE;
+    var data: [PAL_FILE_SIZE]u8 = @splat(0);
     data[4] = 99; // invalid: > 63
     try std.testing.expectError(PalError.InvalidColorValue, parse(&data));
 }
