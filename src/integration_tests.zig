@@ -3746,3 +3746,127 @@ test "integration: OPTIONS.IFF loads Achilles landing pad (scene 15) with spotli
     }
     try std.testing.expect(ui_changed > 200);
 }
+
+test "integration: CommodityExchangeUI renders Achilles commodities and executes buy/sell" {
+    const allocator = std.testing.allocator;
+    const loaded = try loadTreData(allocator) orelse return;
+    defer allocator.free(loaded.data);
+
+    var tre_index = try tre.TreIndex.build(allocator, loaded.tre_data);
+    defer tre_index.deinit();
+
+    const comm_ui_mod = @import("ui/commodity_exchange_ui.zig");
+    const tractor_cargo = @import("combat/tractor_cargo.zig");
+    const text_mod = @import("render/text.zig");
+
+    const comod_entry = tre_index.findEntry(comm_ui_mod.COMODTYP_IFF) orelse return error.FileNotFound;
+    const comod_data = try tre.extractFileData(loaded.tre_data, comod_entry.offset, comod_entry.size);
+    const commstuf_entry = tre_index.findEntry(comm_ui_mod.COMMSTUF_IFF) orelse return error.FileNotFound;
+    const commstuf_data = try tre.extractFileData(loaded.tre_data, commstuf_entry.offset, commstuf_entry.size);
+
+    const shps_entry = tre_index.findEntry(room_assets.OPTSHPS_PAK) orelse return error.FileNotFound;
+    const shps_data = try tre.extractFileData(loaded.tre_data, shps_entry.offset, shps_entry.size);
+    var shps_pak = try pak.parse(allocator, shps_data);
+    defer shps_pak.deinit();
+
+    const pals_entry = tre_index.findEntry(room_assets.OPTPALS_PAK) orelse return error.FileNotFound;
+    const pals_data = try tre.extractFileData(loaded.tre_data, pals_entry.offset, pals_entry.size);
+    var pals_pak = try pak.parse(allocator, pals_data);
+    defer pals_pak.deinit();
+
+    // Base 0 = Achilles (base_type 3)
+    var ui = try comm_ui_mod.CommodityExchangeUI.init(allocator, 3, comod_data, commstuf_data, &shps_pak, &pals_pak);
+    defer ui.deinit();
+
+    try std.testing.expect(ui.bg != null);
+    try std.testing.expect(ui.monitor != null);
+    try std.testing.expect(ui.btn_buy_lit != null);
+    try std.testing.expect(ui.palette != null);
+
+    var credits: i32 = 10000;
+    var cargo = tractor_cargo.CargoHold.init(20);
+    var avail_buf: [64]@import("economy/exchange.zig").AvailableCommodity = undefined;
+    const avail = ui.collectItems(&cargo, &avail_buf);
+    try std.testing.expect(avail.len >= 5);
+    try std.testing.expect(ui.icons.get(avail[0].id) != null);
+
+    // Execute buy of first Achilles commodity (Iron, 25 cr)
+    ui.executeTransaction(&credits, &cargo);
+    try std.testing.expect(credits < 10000);
+    try std.testing.expectEqual(@as(u16, 1), cargo.used);
+
+    // Render with MSSGFONT.SHP & OPTFONT.SHP
+    const pcfont_entry = tre_index.findEntry("MSSGFONT.SHP") orelse return error.FileNotFound;
+    const pcfont_data = try tre.extractFileData(loaded.tre_data, pcfont_entry.offset, pcfont_entry.size);
+    var pc_font = try text_mod.Font.load(allocator, pcfont_data, 0);
+    defer pc_font.deinit();
+
+    const optfont_entry = tre_index.findEntry(room_assets.OPTFONT_SHP) orelse return error.FileNotFound;
+    const optfont_data = try tre.extractFileData(loaded.tre_data, optfont_entry.offset, optfont_entry.size);
+    var opt_font = try text_mod.Font.load(allocator, optfont_data, 0);
+    defer opt_font.deinit();
+
+    var fb = framebuffer_mod.Framebuffer.create();
+    ui.render(&fb, &ui.palette.?, &pc_font, &opt_font, null, 230, 102, credits, &cargo);
+    var comm_lit: usize = 0;
+    for (fb.pixels) |p| {
+        if (p != 0) comm_lit += 1;
+    }
+    try std.testing.expect(comm_lit > 30000);
+}
+
+test "integration: Launch sequence (TAKEOFFS.PAK + LTOBASES.PAK) and SpaceFlight cockpit (CLUNKCK.IFF + SPACE.PAL) render cleanly" {
+    const allocator = std.testing.allocator;
+    const loaded = try loadTreData(allocator) orelse return;
+    defer allocator.free(loaded.data);
+
+    var tre_index = try tre.TreIndex.build(allocator, loaded.tre_data);
+    defer tre_index.deinit();
+
+    const space_flight_mod = @import("flight/space_flight.zig");
+    const text_mod = @import("render/text.zig");
+
+    // 1. Verify TakeoffSequence renders Tarsus launching from Achilles
+    const t_entry = tre_index.findEntry(space_flight_mod.TAKEOFFS_PAK) orelse return error.FileNotFound;
+    const t_data = try tre.extractFileData(loaded.tre_data, t_entry.offset, t_entry.size);
+    const l_entry = tre_index.findEntry(space_flight_mod.LTOBASES_PAK) orelse return error.FileNotFound;
+    const l_data = try tre.extractFileData(loaded.tre_data, l_entry.offset, l_entry.size);
+
+    var seq = try space_flight_mod.TakeoffSequence.init(allocator, t_data, l_data, 0, 3);
+    defer seq.deinit();
+    try std.testing.expectEqual(@as(usize, 30), seq.ship_frames.len);
+    for (0..50) |_| seq.update(); // advance ~10 ship frames
+    var launch_fb = framebuffer_mod.Framebuffer.create();
+    seq.render(&launch_fb);
+    var launch_lit: usize = 0;
+    for (launch_fb.pixels) |p| {
+        if (p != 0) launch_lit += 1;
+    }
+    try std.testing.expect(launch_lit > 2000);
+
+    // 2. Verify SpaceFlight loads SPACE.PAL + CLUNKCK.IFF Tarsus cockpit + PRIVFNT.SHP
+    const pal_entry = tre_index.findEntry(space_flight_mod.SPACE_PAL) orelse return error.FileNotFound;
+    const pal_data = try tre.extractFileData(loaded.tre_data, pal_entry.offset, pal_entry.size);
+    const space_pal = try pal.parse(pal_data);
+
+    const ck_entry = tre_index.findEntry("CLUNKCK.IFF") orelse return error.FileNotFound;
+    const ck_data = try tre.extractFileData(loaded.tre_data, ck_entry.offset, ck_entry.size);
+    const ck = try cockpit.parseCockpitIff(allocator, ck_data);
+
+    const fnt_entry = tre_index.findEntry(space_flight_mod.PRIVFNT_SHP) orelse return error.FileNotFound;
+    const fnt_data = try tre.extractFileData(loaded.tre_data, fnt_entry.offset, fnt_entry.size);
+    var hud_font = try text_mod.Font.load(allocator, fnt_data, 0);
+    defer hud_font.deinit();
+
+    var sf = space_flight_mod.SpaceFlight.init(0, ck, space_pal, "TROY SYSTEM", "ACHILLES");
+    defer sf.deinit();
+
+    var fb = framebuffer_mod.Framebuffer.create();
+    sf.render(&fb, &hud_font);
+
+    var lit: usize = 0;
+    for (fb.pixels) |p| {
+        if (p != 0) lit += 1;
+    }
+    try std.testing.expect(lit > 20000);
+}
