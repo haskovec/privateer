@@ -114,6 +114,7 @@ pub const settings = @import("settings.zig");
 pub const options_menu = @import("ui/options_menu.zig");
 pub const quine_terminal = @import("ui/quine_terminal.zig");
 pub const commodity_exchange_ui = @import("ui/commodity_exchange_ui.zig");
+pub const mission_computer_ui = @import("ui/mission_computer_ui.zig");
 
 // Modding support
 pub const mod_loader = @import("modding/mod_loader.zig");

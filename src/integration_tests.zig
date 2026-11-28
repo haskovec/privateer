@@ -3870,3 +3870,80 @@ test "integration: Launch sequence (TAKEOFFS.PAK + LTOBASES.PAK) and SpaceFlight
     }
     try std.testing.expect(lit > 20000);
 }
+
+test "integration: Mission Computer hotspot (EFCT 0x18) opens MissionComputerUI instead of launching" {
+    const allocator = std.testing.allocator;
+    const loaded = try loadTreData(allocator) orelse return;
+    defer allocator.free(loaded.data);
+
+    var tre_index = try tre.TreIndex.build(allocator, loaded.tre_data);
+    defer tre_index.deinit();
+
+    const options_scene = @import("game/options_scene.zig");
+    const mission_ui_mod = @import("ui/mission_computer_ui.zig");
+    const text_mod = @import("render/text.zig");
+
+    // 1. Verify Achilles Main Concourse (Scene 13) "Mission Computer" hotspot resolves to .mission_computer
+    const gf_entry = tre_index.findEntry("GAMEFLOW.IFF") orelse return error.FileNotFound;
+    const gf_data = try tre.extractFileData(loaded.tre_data, gf_entry.offset, gf_entry.size);
+    var gf = try scene.parseGameFlow(allocator, gf_data);
+    defer gf.deinit();
+    const achilles = gf.findRoom(0) orelse return error.RoomNotFound;
+    var scen13: ?scene.Scene = null;
+    for (achilles.scenes) |s| {
+        if (s.info == 13) scen13 = s;
+    }
+
+    const opt_entry = tre_index.findEntry(room_assets.OPTIONS_IFF) orelse return error.FileNotFound;
+    const opt_data = try tre.extractFileData(loaded.tre_data, opt_entry.offset, opt_entry.size);
+    var opt_archive = try options_scene.OptionsArchive.parse(allocator, opt_data);
+    defer opt_archive.deinit();
+
+    const shps_entry = tre_index.findEntry(room_assets.OPTSHPS_PAK) orelse return error.FileNotFound;
+    const shps_data = try tre.extractFileData(loaded.tre_data, shps_entry.offset, shps_entry.size);
+    var shps_pak = try pak.parse(allocator, shps_data);
+    defer shps_pak.deinit();
+
+    const pals_entry = tre_index.findEntry(room_assets.OPTPALS_PAK) orelse return error.FileNotFound;
+    const pals_data = try tre.extractFileData(loaded.tre_data, pals_entry.offset, pals_entry.size);
+    var pals_pak = try pak.parse(allocator, pals_data);
+    defer pals_pak.deinit();
+
+    var concourse = try options_scene.LoadedScene.load(allocator, opt_archive, &shps_pak, &pals_pak, scen13.?, 0);
+    defer concourse.deinit();
+
+    var found_mc = false;
+    for (concourse.click_regions) |reg| {
+        if (std.mem.eql(u8, reg.label, "Mission Computer")) {
+            try std.testing.expectEqual(click_region.Action.mission_computer, reg.action);
+            found_mc = true;
+        }
+    }
+    try std.testing.expect(found_mc);
+
+    // 2. Load MissionComputerUI with real MISNTEXT.IFF, OPTSHPS[2]/[191], OPTPALS[2]
+    const misn_entry = tre_index.findEntry(mission_ui_mod.MISNTEXT_IFF) orelse return error.FileNotFound;
+    const misn_data = try tre.extractFileData(loaded.tre_data, misn_entry.offset, misn_entry.size);
+
+    var ui = try mission_ui_mod.MissionComputerUI.init(allocator, misn_data, &shps_pak, &pals_pak, 0, 123);
+    defer ui.deinit();
+    try std.testing.expect(ui.bg != null);
+    try std.testing.expect(ui.palette != null);
+    try std.testing.expectEqual(@as(usize, 4), ui.offer_count);
+    try std.testing.expect(ui.offers[0].briefingSlice().len > 20);
+    // Ensure template tokens were expanded (no raw $DS / $PY left)
+    try std.testing.expect(std.mem.indexOf(u8, ui.offers[0].briefingSlice(), "$PY") == null);
+
+    const font_entry = tre_index.findEntry("MSSGFONT.SHP") orelse return error.FileNotFound;
+    const font_data = try tre.extractFileData(loaded.tre_data, font_entry.offset, font_entry.size);
+    var small_font = try text_mod.Font.load(allocator, font_data, 0);
+    defer small_font.deinit();
+
+    var fb = framebuffer_mod.Framebuffer.create();
+    ui.render(&fb, &ui.palette.?, &small_font, null, null, 150, 160);
+    var lit_px: usize = 0;
+    for (fb.pixels) |p| {
+        if (p != 0) lit_px += 1;
+    }
+    try std.testing.expect(lit_px > 40000);
+}

@@ -20,6 +20,7 @@ const opening_mod = privateer.opening;
 const movie_music_mod = privateer.movie_music;
 const quine_terminal_mod = privateer.quine_terminal;
 const commodity_exchange_ui_mod = privateer.commodity_exchange_ui;
+const mission_computer_ui_mod = privateer.mission_computer_ui;
 const bases_mod = privateer.bases;
 const tractor_cargo_mod = privateer.tractor_cargo;
 const cockpit_mod = privateer.cockpit;
@@ -55,8 +56,10 @@ const GameState = struct {
 
     // Active OPTIONS.IFF animated base scene (layers, parked ship, palette, click regions)
     loaded_scene: ?options_scene_mod.LoadedScene,
-    // Active Commodity Exchange terminal overlay while landed
+    // Active base terminal overlays while landed
     exchange_ui: ?commodity_exchange_ui_mod.CommodityExchangeUI,
+    mission_ui: ?mission_computer_ui_mod.MissionComputerUI,
+    active_mission_count: usize,
     // Hover label font (OPTFONT.SHP), small terminal font (MSSGFONT.SHP), cockpit font (PRIVFNT.SHP), cursors
     opt_font: ?text_mod.Font,
     comm_font: ?text_mod.Font,
@@ -107,6 +110,7 @@ const GameState = struct {
         if (self.takeoff_seq) |*ts| ts.deinit();
         if (self.space_flight) |*sf| sf.deinit();
         if (self.exchange_ui) |*ex| ex.deinit();
+        if (self.mission_ui) |*mu| mu.deinit();
         if (self.base_registry) |*br| br.deinit();
         if (self.loaded_scene) |*ls| {
             ls.deinit();
@@ -651,6 +655,7 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
     state.current_save = save;
     state.player_credits = save.credits;
     state.player_cargo = tractor_cargo_mod.CargoHold.init(20); // Tarsus base cargo capacity
+    state.active_mission_count = 0;
 
     state.quine_terminal = null;
     state.state_machine.transition(.loading) catch return;
@@ -710,6 +715,43 @@ fn openCommodityExchange(state: *GameState) void {
     if (ui.palette) |p| state.palette = p;
     state.exchange_ui = ui;
     std.debug.print("Commodity Exchange opened (base={d}, type={d})\n", .{ base_idx, base_type_id });
+}
+
+fn openMissionComputer(state: *GameState) void {
+    if (state.mission_ui) |*mu| {
+        mu.deinit();
+        state.mission_ui = null;
+    }
+
+    const optshps_entry = state.tre_index.findEntry(room_assets.OPTSHPS_PAK) orelse return;
+    const optshps_data = tre.extractFileData(state.tre_data, optshps_entry.offset, optshps_entry.size) catch return;
+    var optshps_pak = pak.parse(state.allocator, optshps_data) catch return;
+    defer optshps_pak.deinit();
+
+    const optpals_entry = state.tre_index.findEntry(room_assets.OPTPALS_PAK) orelse return;
+    const optpals_data = tre.extractFileData(state.tre_data, optpals_entry.offset, optpals_entry.size) catch return;
+    var optpals_pak = pak.parse(state.allocator, optpals_data) catch return;
+    defer optpals_pak.deinit();
+
+    const misntext_data: ?[]const u8 = if (state.tre_index.findEntry(mission_computer_ui_mod.MISNTEXT_IFF)) |me|
+        tre.extractFileData(state.tre_data, me.offset, me.size) catch null
+    else
+        null;
+
+    const ui = mission_computer_ui_mod.MissionComputerUI.init(
+        state.allocator,
+        misntext_data,
+        &optshps_pak,
+        &optpals_pak,
+        state.active_mission_count,
+        state.frame_count + 1,
+    ) catch |err| {
+        std.debug.print("Failed to open Mission Computer: {}\n", .{err});
+        return;
+    };
+    if (ui.palette) |p| state.palette = p;
+    state.mission_ui = ui;
+    std.debug.print("Mission Computer opened ({d} missions offered)\n", .{ui.offer_count});
 }
 
 fn startLaunch(state: *GameState) void {
@@ -861,6 +903,50 @@ fn updateSpaceFlight(state: *GameState) void {
 fn updateLanded(state: *GameState) void {
     const fb_pos = windowToFb(state.window, state.window.mouse_x, state.window.mouse_y, state.viewport_mode);
 
+    // If Mission Computer terminal is open, handle & render it on top of the landed state
+    if (state.mission_ui) |*mu| {
+        mu.tick();
+        var should_exit = false;
+        for (state.window.keyEvents()) |ev| {
+            if (mu.handleKey(ev.key) == .exit) {
+                should_exit = true;
+                break;
+            }
+        }
+        if (!should_exit and state.window.mouse_clicked) {
+            const misntext_data: ?[]const u8 = if (state.tre_index.findEntry(mission_computer_ui_mod.MISNTEXT_IFF)) |me|
+                tre.extractFileData(state.tre_data, me.offset, me.size) catch null
+            else
+                null;
+            if (mu.handleClick(fb_pos.x, fb_pos.y, misntext_data, state.frame_count + 1) == .exit) {
+                should_exit = true;
+            }
+        }
+        state.active_mission_count = mu.active_count;
+        if (should_exit) {
+            mu.deinit();
+            state.mission_ui = null;
+            if (state.loaded_scene) |ls| {
+                if (ls.palette) |p| state.palette = p;
+            }
+            return;
+        }
+
+        const small_font: ?*const text_mod.Font = if (state.comm_font) |*f| f else if (state.hud_font) |*f| f else null;
+        const opt_font: ?*const text_mod.Font = if (state.opt_font) |*f| f else null;
+        const is_hover = mu.hoverLabel(fb_pos.x, fb_pos.y).len > 0;
+        const cursor = if (is_hover) state.cursor_hover orelse state.cursor_idle else state.cursor_idle orelse state.cursor_hover;
+        mu.render(&state.fb, &state.palette, small_font, opt_font, cursor, fb_pos.x, fb_pos.y);
+        state.fb.applyPalette(&state.palette);
+        state.fb.presentWithMode(
+            state.renderer,
+            @intCast(state.window.width),
+            @intCast(state.window.height),
+            state.viewport_mode,
+        );
+        return;
+    }
+
     // If Commodity Exchange terminal is open, handle & render it on top of the landed state
     if (state.exchange_ui) |*ex| {
         ex.tick();
@@ -961,6 +1047,9 @@ fn updateLanded(state: *GameState) void {
                 },
                 .commodity_exchange => {
                     openCommodityExchange(state);
+                },
+                .mission_computer => {
+                    openMissionComputer(state);
                 },
                 .launch, .takeoff => {
                     startLaunch(state);
@@ -1271,6 +1360,8 @@ fn initGameState(
         .state_machine = game_state_mod.GameStateMachine.init(),
         .loaded_scene = null,
         .exchange_ui = null,
+        .mission_ui = null,
+        .active_mission_count = 0,
         .opt_font = opt_font,
         .comm_font = comm_font,
         .hud_font = hud_font,
