@@ -76,29 +76,78 @@ pub fn parseAction(efct: []const u8) Action {
     };
 }
 
-/// A rectangular clickable region on a scene.
+/// A clickable region on a scene (axis-aligned rectangle or optional quadrilateral).
 pub const ClickRegion = struct {
-    /// Left edge in screen coordinates (320x200 space).
+    /// Left edge of bounding box in screen coordinates (320x200 space).
     x: i16,
-    /// Top edge in screen coordinates.
+    /// Top edge of bounding box in screen coordinates.
     y: i16,
-    /// Width in pixels.
+    /// Width of bounding box in pixels.
     width: u16,
-    /// Height in pixels.
+    /// Height of bounding box in pixels.
     height: u16,
-    /// Sprite identifier (from GAMEFLOW SPRT INFO byte).
+    /// Sprite/hotspot identifier (from GAMEFLOW SPRT INFO / OPTIONS REGN/RECT INFO byte).
     sprite_id: u8,
     /// Action to perform when clicked.
     action: Action,
+    /// Optional quadrilateral vertices from OPTIONS.IFF FORM:REGN in Z-order [TL, TR, BL, BR].
+    /// When null, hit-testing uses the axis-aligned rectangle [x, x+width) x [y, y+height).
+    quad: ?[4][2]i16 = null,
+    /// Optional hover label (from OPTIONS.IFF LABL chunk, e.g. "Main Concourse").
+    label: []const u8 = "",
 
     /// Test if a point is inside this region.
     pub fn containsPoint(self: ClickRegion, px: i16, py: i16) bool {
-        return px >= self.x and
-            px < self.x + @as(i16, @intCast(self.width)) and
-            py >= self.y and
-            py < self.y + @as(i16, @intCast(self.height));
+        if (px < self.x or
+            px >= self.x + @as(i16, @intCast(self.width)) or
+            py < self.y or
+            py >= self.y + @as(i16, @intCast(self.height)))
+        {
+            return false;
+        }
+        if (self.quad) |q| {
+            // Reorder OPTIONS.IFF Z-order [TL, TR, BL, BR] into perimeter loop [TL, TR, BR, BL]
+            const poly = [4][2]i16{ q[0], q[1], q[3], q[2] };
+            return pointInPolygon(&poly, px, py);
+        }
+        return true;
     }
 };
+
+/// Ray-casting point-in-polygon test for a simple 4-vertex polygon (inclusive of edges).
+fn pointInPolygon(poly: *const [4][2]i16, px: i16, py: i16) bool {
+    var inside = false;
+    var j: usize = 3;
+    for (0..4) |i| {
+        const xi: i32 = poly[i][0];
+        const yi: i32 = poly[i][1];
+        const xj: i32 = poly[j][0];
+        const yj: i32 = poly[j][1];
+        const x: i32 = px;
+        const y: i32 = py;
+
+        // Check if point lies directly on segment (i, j)
+        const cross = (x - xi) * (yj - yi) - (y - yi) * (xj - xi);
+        if (cross == 0 and
+            x >= @min(xi, xj) and x <= @max(xi, xj) and
+            y >= @min(yi, yj) and y <= @max(yi, yj))
+        {
+            return true;
+        }
+
+        const intersects = ((yi > y) != (yj > y));
+        if (intersects) {
+            const dy = yj - yi;
+            const lhs = (x - xi) * dy;
+            const rhs = (xj - xi) * (y - yi);
+            if ((dy > 0 and lhs < rhs) or (dy < 0 and lhs > rhs)) {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    return inside;
+}
 
 /// Result of a hit test.
 pub const HitResult = struct {
@@ -282,6 +331,36 @@ test "hitTest returns topmost (last) region for overlapping regions" {
     const result2 = hitTest(&regions, 5, 5);
     try std.testing.expect(result2 != null);
     try std.testing.expectEqual(@as(u8, 1), result2.?.region.sprite_id);
+}
+
+test "ClickRegion.containsPoint supports OPTIONS.IFF Z-order quadrilateral" {
+    // Achilles Landing Pad (Scene 15) "Main Concourse" doorway quad from OPTIONS.IFF:
+    // TL=(259, 84), TR=(305, 83), BL=(259, 133), BR=(304, 139)
+    const region = ClickRegion{
+        .x = 259,
+        .y = 83,
+        .width = 47,
+        .height = 57,
+        .sprite_id = 0xCA,
+        .action = .{ .scene_transition = 13 },
+        .quad = .{
+            .{ 259, 84 },
+            .{ 305, 83 },
+            .{ 259, 133 },
+            .{ 304, 139 },
+        },
+        .label = "Main Concourse",
+    };
+
+    // Center of doorway is inside
+    try std.testing.expect(region.containsPoint(280, 110));
+    // Corners/edges are inside
+    try std.testing.expect(region.containsPoint(259, 84));
+    try std.testing.expect(region.containsPoint(304, 139));
+    // Bottom-left corner of bounding box (259, 138) is below sloped bottom edge (259,133)-(304,139)
+    try std.testing.expect(!region.containsPoint(259, 138));
+    // Outside bounding box
+    try std.testing.expect(!region.containsPoint(200, 110));
 }
 
 test "hitTest with scene_transition action returns correct target" {
