@@ -143,7 +143,7 @@ pub const MappedTre = if (builtin.os.tag == .windows) struct {
         const data = try std.posix.mmap(
             null,
             stat.size,
-            std.posix.PROT.READ,
+            std.posix.PROT{ .READ = true },
             std.posix.MAP{ .TYPE = .SHARED },
             file.handle,
             0,
