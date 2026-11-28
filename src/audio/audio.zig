@@ -98,10 +98,10 @@ pub const AudioPlayer = struct {
         }
     }
 
-    /// Check if audio data is still queued for playback.
+    /// Check if playable audio output is still available in the stream.
     pub fn isPlaying(self: *const AudioPlayer) bool {
         const s = self.stream orelse return false;
-        return c.SDL_GetAudioStreamQueued(s) > 0;
+        return c.SDL_GetAudioStreamAvailable(s) > 0;
     }
 };
 
@@ -142,7 +142,7 @@ pub const MultiChannelPlayer = struct {
         var chosen: ?usize = null;
         for (&self.streams, 0..) |*slot, i| {
             if (slot.*) |s| {
-                if (c.SDL_GetAudioStreamQueued(s) <= 0) {
+                if (c.SDL_GetAudioStreamAvailable(s) <= 0) {
                     c.SDL_DestroyAudioStream(s);
                     slot.* = null;
                     if (chosen == null) chosen = i;
@@ -307,4 +307,23 @@ test "AudioPlayer play replaces previous playback" {
     player.play(&samples2, 11025) catch return;
     // New stream should be active after replacement
     try std.testing.expect(player.stream != null);
+}
+
+test "MultiChannelPlayer preserves overlapping streams across consecutive play calls" {
+    sdl.init() catch return;
+    defer sdl.shutdown();
+
+    var mixer = MultiChannelPlayer.init() catch return;
+    defer mixer.deinit();
+
+    // ~1 second of silence at 11025 Hz so neither stream finishes immediately
+    const samples: [11025]u8 = @splat(128);
+
+    mixer.play(&samples, 11025) catch return;
+    mixer.play(&samples, 11025) catch return;
+
+    try std.testing.expect(mixer.streams[0] != null);
+    try std.testing.expect(mixer.streams[1] != null);
+    try std.testing.expect(c.SDL_GetAudioStreamAvailable(mixer.streams[0].?) > 0);
+    try std.testing.expect(c.SDL_GetAudioStreamAvailable(mixer.streams[1].?) > 0);
 }
