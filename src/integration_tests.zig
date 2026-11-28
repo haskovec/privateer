@@ -3570,3 +3570,58 @@ test "integration: COMBAT.DAT maps events to valid SOUNDFX indices" {
 
     std.debug.print("COMBAT.DAT: {d} event groups\n", .{map.groupCount()});
 }
+
+test "integration: QuineTerminal renders full registration text with PCFONT.SHP and LOADSAVE.SHP" {
+    const allocator = std.testing.allocator;
+    const loaded = try loadTreData(allocator) orelse return;
+    defer allocator.free(loaded.data);
+
+    var tre_index = try tre.TreIndex.build(allocator, loaded.tre_data);
+    defer tre_index.deinit();
+
+    const quine_mod = @import("ui/quine_terminal.zig");
+    const text_mod = @import("render/text.zig");
+
+    const ls_entry = tre_index.findEntry(quine_mod.LOADSAVE_SHP) orelse return;
+    const ls_data = try tre.extractFileData(loaded.tre_data, ls_entry.offset, ls_entry.size);
+    var ls_shp = try shp.parse(allocator, ls_data);
+    defer ls_shp.deinit();
+    var quine_bg = try ls_shp.decodeSprite(allocator, quine_mod.QUINE_SPRITE_IDX);
+    defer quine_bg.deinit();
+
+    const font_entry = tre_index.findEntry(quine_mod.PCFONT_SHP) orelse return;
+    const font_data = try tre.extractFileData(loaded.tre_data, font_entry.offset, font_entry.size);
+    var quine_font = try text_mod.Font.load(allocator, font_data, 0);
+    defer quine_font.deinit();
+
+    // Verify PCFONT.SHP has mixed-case letters, digits, colon, and underscore
+    try std.testing.expect(quine_font.getGlyph('P') != null);
+    try std.testing.expect(quine_font.getGlyph('l') != null);
+    try std.testing.expect(quine_font.getGlyph('4') != null);
+    try std.testing.expect(quine_font.getGlyph(':') != null);
+    try std.testing.expect(quine_font.getGlyph('_') != null);
+
+    var fb_bg_only = framebuffer_mod.Framebuffer.create();
+    fb_bg_only.blitSpriteOpaque(quine_bg, 0, 0);
+
+    var qt = quine_mod.QuineTerminal.init();
+    var fb = framebuffer_mod.Framebuffer.create();
+    qt.render(&fb, quine_bg, &quine_font);
+
+    // Count pixels modified by text inside the LCD screen (x=25..175, y=30..115)
+    var lcd_text_pixels: usize = 0;
+    var bezel_text_pixels: usize = 0;
+    for (0..200) |y| {
+        for (0..320) |x| {
+            if (fb.pixels[y * 320 + x] != fb_bg_only.pixels[y * 320 + x]) {
+                if (x >= 25 and x <= 175 and y >= 30 and y <= 115) {
+                    lcd_text_pixels += 1;
+                } else {
+                    bezel_text_pixels += 1;
+                }
+            }
+        }
+    }
+    try std.testing.expect(lcd_text_pixels > 500);
+    try std.testing.expectEqual(@as(usize, 0), bezel_text_pixels);
+}

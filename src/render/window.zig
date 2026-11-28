@@ -22,7 +22,15 @@ pub const FRAME_TIME_NS: u64 = std.time.ns_per_s / TARGET_FPS; // ~16.67ms
 /// Callback signature for game update/render.
 pub const FrameCallback = *const fn (state: *anyopaque) void;
 
+/// A single key press event captured during a frame.
+pub const KeyEvent = struct {
+    key: u32,
+    mod: u16,
+};
+
 pub const Window = struct {
+    pub const MAX_KEY_EVENTS: usize = 16;
+
     sdl_window: *c.SDL_Window,
     renderer: *c.SDL_Renderer,
     width: c_int,
@@ -38,6 +46,13 @@ pub const Window = struct {
     key_pressed: u32 = 0,
     /// Key modifier state (SDL_KMOD_* flags) for the most recent key press.
     key_mod: u16 = 0,
+    /// All key presses received this frame (prevents dropped keys during fast typing).
+    key_queue: [MAX_KEY_EVENTS]KeyEvent = undefined,
+    key_count: usize = 0,
+
+    pub fn keyEvents(self: *const Window) []const KeyEvent {
+        return self.key_queue[0..self.key_count];
+    }
 
     pub const CreateError = error{
         WindowCreateFailed,
@@ -100,6 +115,7 @@ pub const Window = struct {
         self.mouse_clicked = false;
         self.key_pressed = 0;
         self.key_mod = 0;
+        self.key_count = 0;
         var event: c.SDL_Event = undefined;
         while (c.SDL_PollEvent(&event)) {
             switch (event.type) {
@@ -115,10 +131,21 @@ pub const Window = struct {
                     {
                         self.toggleFullscreen();
                     }
-                    // Track key press for game state
-                    if (event.type == c.SDL_EVENT_KEY_DOWN and !key.repeat) {
-                        self.key_pressed = key.key;
-                        self.key_mod = key.mod;
+                    // Track key presses for game state (ignore bare modifier keys so Shift
+                    // never clobbers a letter/Enter pressed in the same frame; allow Backspace repeat).
+                    if (event.type == c.SDL_EVENT_KEY_DOWN and (!key.repeat or key.key == c.SDLK_BACKSPACE)) {
+                        const is_mod_only = key.key == c.SDLK_LSHIFT or key.key == c.SDLK_RSHIFT or
+                            key.key == c.SDLK_LCTRL or key.key == c.SDLK_RCTRL or
+                            key.key == c.SDLK_LALT or key.key == c.SDLK_RALT or
+                            key.key == c.SDLK_CAPSLOCK;
+                        if (!is_mod_only) {
+                            self.key_pressed = key.key;
+                            self.key_mod = key.mod;
+                            if (self.key_count < MAX_KEY_EVENTS) {
+                                self.key_queue[self.key_count] = .{ .key = key.key, .mod = key.mod };
+                                self.key_count += 1;
+                            }
+                        }
                     }
                     // Route all key events to keyboard handler
                     self.keyboard.handleEvent(&event);

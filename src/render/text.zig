@@ -184,6 +184,33 @@ pub const Font = struct {
         return cursor_x - x;
     }
 
+    /// Render a text string in a fixed-width monospace grid (`cell_width` pixels per character),
+    /// centering each glyph horizontally within its cell and aligning to the font baseline.
+    /// Used by the Quine 4000 PDA terminal (`PCFONT.SHP` at 7px cell width).
+    pub fn drawTextMonospace(
+        self: Font,
+        fb: *framebuffer_mod.Framebuffer,
+        x: u16,
+        y: u16,
+        text: []const u8,
+        cell_width: u16,
+        color_override: ?u8,
+    ) u16 {
+        if (text.len == 0 or cell_width == 0) return 0;
+        var cursor_x: u16 = x;
+        for (text) |ch| {
+            if (ch != ' ') {
+                if (self.getGlyph(ch)) |glyph| {
+                    const pad_x: u16 = if (cell_width > glyph.width) (cell_width - glyph.width) / 2 else 0;
+                    const baseline_dy: u16 = @intCast(@max(@as(i32, 0), @as(i32, self.max_ascent) - @as(i32, glyph.y1)));
+                    blitGlyph(fb, glyph, cursor_x +| pad_x, y +| baseline_dy, color_override);
+                }
+            }
+            cursor_x +|= cell_width;
+        }
+        return cursor_x - x;
+    }
+
     /// Measure the scaled pixel width of a text string.
     pub fn measureTextScaled(self: Font, text: []const u8, scale: u16) u16 {
         return self.measureText(text) * scale;

@@ -64,6 +64,8 @@ const GameState = struct {
     quine_terminal: ?quine_terminal_mod.QuineTerminal,
     // Quine 4000 PDA background sprite (LOADSAVE.SHP sprite 0)
     quine_bg: ?sprite_mod.Sprite,
+    // Quine 4000 LCD font (PCFONT.SHP)
+    quine_font: ?text_mod.Font,
 
     // Current save data (populated after registration or load)
     current_save: ?save_game_mod.SaveGameData,
@@ -88,6 +90,9 @@ const GameState = struct {
             s.deinit();
         }
         if (self.title_font) |*f| {
+            f.deinit();
+        }
+        if (self.quine_font) |*f| {
             f.deinit();
         }
         freeOverlays(self.allocator, self.current_overlays);
@@ -494,16 +499,15 @@ fn updateTitle(state: *GameState) void {
 }
 
 fn updateRegistration(state: *GameState) void {
-    var qt = &(state.quine_terminal orelse {
+    const qt = if (state.quine_terminal) |*t| t else {
         // No terminal — cancel back to title
         state.state_machine.transition(.title) catch {};
         return;
-    });
+    };
 
-    // Handle keyboard input
-    const key = state.window.key_pressed;
-    if (key != 0) {
-        const result = qt.handleKeyPress(key, state.window.key_mod);
+    // Process all key presses received this frame (supports fast typing without drops)
+    for (state.window.keyEvents()) |ev| {
+        const result = qt.handleKeyPress(ev.key, ev.mod);
         switch (result) {
             .cancelled => {
                 state.quine_terminal = null;
@@ -512,37 +516,27 @@ fn updateRegistration(state: *GameState) void {
                 return;
             },
             .completed => {
-                // Initialize new game save data with registered name/callsign
-                var save = save_game_mod.SaveGameData{};
-                save.setPlayerName(qt.getName());
-                save.setPlayerCallsign(qt.getCallsign());
-                save.credits = 10000; // Starting credits
-                save.current_ship_id = 0; // Tarsus
-                save.current_system = 0; // Troy system
-                save.current_base = 0; // New Detroit
-                save.state = .landed;
-                state.current_save = save;
-
-                state.quine_terminal = null;
-                state.state_machine.transition(.loading) catch return;
-                state.state_machine.transition(.landed) catch return;
-                if (state.gameflow.rooms.len > 0) {
-                    const room = state.gameflow.rooms[0];
-                    if (room.scenes.len > 0) {
-                        loadLandingScene(state, room.info, room.scenes[0].info);
-                    }
-                }
-                std.debug.print("New game started: name=\"{s}\" callsign=\"{s}\"\n", .{
-                    save.getPlayerName(), save.getPlayerCallsign(),
-                });
+                completeRegistration(state, qt);
                 return;
             },
             .continue_input => {},
         }
     }
 
-    // Render Quine terminal with LOADSAVE.SHP background
-    const font_ptr: ?*const text_mod.Font = if (state.title_font) |*f| f else null;
+    // Handle mouse clicks (PWR cancels, LCD fields & D-pad switch between Name and Callsign)
+    if (state.window.mouse_clicked) {
+        const fb_pos = windowToFb(state.window, state.window.mouse_x, state.window.mouse_y, state.viewport_mode);
+        const click_result = qt.handleClick(fb_pos.x, fb_pos.y);
+        if (click_result == .cancelled) {
+            state.quine_terminal = null;
+            state.state_machine.transition(.title) catch {};
+            state.title_fade_frame = GameState.TITLE_FADE_FRAMES;
+            return;
+        }
+    }
+
+    // Render Quine terminal with LOADSAVE.SHP background and PCFONT.SHP LCD font
+    const font_ptr: ?*const text_mod.Font = if (state.quine_font) |*f| f else if (state.title_font) |*f| f else null;
     qt.render(&state.fb, state.quine_bg, font_ptr);
     state.fb.applyPalette(&state.palette);
     state.fb.presentWithMode(
@@ -551,6 +545,32 @@ fn updateRegistration(state: *GameState) void {
         @intCast(state.window.height),
         state.viewport_mode,
     );
+}
+
+fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTerminal) void {
+    // Initialize new game save data with registered name/callsign
+    var save = save_game_mod.SaveGameData{};
+    save.setPlayerName(qt.getName());
+    save.setPlayerCallsign(qt.getCallsign());
+    save.credits = 10000; // Starting credits
+    save.current_ship_id = 0; // Tarsus
+    save.current_system = 0; // Troy system
+    save.current_base = 0; // New Detroit
+    save.state = .landed;
+    state.current_save = save;
+
+    state.quine_terminal = null;
+    state.state_machine.transition(.loading) catch return;
+    state.state_machine.transition(.landed) catch return;
+    if (state.gameflow.rooms.len > 0) {
+        const room = state.gameflow.rooms[0];
+        if (room.scenes.len > 0) {
+            loadLandingScene(state, room.info, room.scenes[0].info);
+        }
+    }
+    std.debug.print("New game started: name=\"{s}\" callsign=\"{s}\"\n", .{
+        save.getPlayerName(), save.getPlayerCallsign(),
+    });
 }
 
 fn updateLanded(state: *GameState) void {
@@ -769,6 +789,21 @@ fn initGameState(
         std.debug.print("Warning: Could not load Quine 4000 background from LOADSAVE.SHP\n", .{});
     }
 
+    // Load PCFONT.SHP for Quine 4000 PDA terminal text
+    var quine_font: ?text_mod.Font = null;
+    if (tre_index.findEntry(quine_terminal_mod.PCFONT_SHP)) |font_entry| {
+        const font_data = tre.extractFileData(tre_data, font_entry.offset, font_entry.size) catch null;
+        if (font_data) |fd| {
+            quine_font = text_mod.Font.load(allocator, fd, 0) catch null;
+            if (quine_font != null) {
+                std.debug.print("PCFONT.SHP loaded ({d} glyphs)\n", .{quine_font.?.glyphCount()});
+            }
+        }
+    }
+    if (quine_font == null) {
+        std.debug.print("Warning: Could not load PCFONT.SHP\n", .{});
+    }
+
     // Try to load DEMOFONT.SHP for title screen text
     var title_font: ?text_mod.Font = null;
     if (tre_index.findEntry("DEMOFONT.SHP")) |font_entry| {
@@ -809,6 +844,7 @@ fn initGameState(
         .movie_player = null,
         .quine_terminal = null,
         .quine_bg = quine_bg,
+        .quine_font = quine_font,
         .current_save = null,
         .frame_count = 0,
     };
