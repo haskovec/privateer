@@ -55,6 +55,23 @@ pub const NavGraph = struct {
 
         return list.toOwnedSlice(allocator);
     }
+
+    /// Return the optimal first adjacent system along a shortest path from `from` to `dest`.
+    /// Returns null if `from == dest`, out of range, or unreachable.
+    pub fn nextHop(self: NavGraph, from: u8, dest: u8) ?u8 {
+        const total = self.getDistance(from, dest) orelse return null;
+        if (total == 0) return null;
+        if (total == 1) return dest;
+
+        const row_start = @as(usize, from) * self.system_count;
+        for (0..self.system_count) |i| {
+            if (self.distances[row_start + i] == 1) {
+                const hop_dist = self.getDistance(@intCast(i), dest) orelse continue;
+                if (hop_dist + 1 == total) return @intCast(i);
+            }
+        }
+        return null;
+    }
 };
 
 pub const NavGraphError = error{

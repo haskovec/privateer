@@ -7,8 +7,14 @@
 
 const std = @import("std");
 const flight_physics = @import("flight_physics.zig");
+const autopilot_mod = @import("autopilot.zig");
+const jump_drive_mod = @import("jump_drive.zig");
 const cockpit_mod = @import("../cockpit/cockpit.zig");
 const damage_mod = @import("../combat/damage.zig");
+const sectors_mod = @import("../game/sectors.zig");
+const universe_mod = @import("../game/universe.zig");
+const bases_mod = @import("../game/bases.zig");
+const nav_graph_mod = @import("../game/nav_graph.zig");
 const pak = @import("../formats/pak.zig");
 const pal = @import("../formats/pal.zig");
 const sprite_mod = @import("../formats/sprite.zig");
@@ -22,6 +28,15 @@ pub const SPACE_PAL = "SPACE.PAL";
 pub const PRIVFNT_SHP = "PRIVFNT.SHP";
 pub const TAKEOFFS_PAK = "TAKEOFFS.PAK";
 pub const LTOBASES_PAK = "LTOBASES.PAK";
+pub const JUMP_PAK = "JUMP.PAK";
+
+pub const MAX_NAV_POINTS: usize = 16;
+/// Proximity radius (flight units) within which `J` can initiate a jump at a Jump Point.
+pub const JUMP_PROXIMITY: f32 = 450.0;
+/// Proximity radius (flight units) within which `L` can dock/land at a Base nav point.
+pub const DOCK_PROXIMITY: f32 = 650.0;
+/// High-speed autopilot cruise velocity (flight units/sec) for responsive system traversal.
+pub const AUTOPILOT_CRUISE_SPEED: f32 = 1600.0;
 
 /// Authentic base takeoff animation played when launching from a landing pad.
 /// Composites `TAKEOFFS.PAK[1]` (starfield), `LTOBASES.PAK[base]` (drifting base),
@@ -166,10 +181,150 @@ pub const TakeoffSequence = struct {
     }
 };
 
+/// Authentic hyperspace jump tunnel animation played when jumping between systems (`MIDGAMES/JUMP.PAK`).
+/// Uses `JUMP.PAK[0]` palette, `JUMP.PAK[1]` backdrop, `JUMP.PAK[2]` upper tunnel (`y=24`),
+/// and `JUMP.PAK[3]` lower tunnel (`y=94`), 42 frames at `SPED=3` (20 fps), matching `MIDGAMES/JUMP.IFF`.
+pub const JumpSequence = struct {
+    pub const FRAMES_PER_STEP: u32 = 3; // 20 fps at 60Hz (SPED=3 in JUMP.IFF)
+    pub const UPPER_Y: i32 = 24;
+    pub const LOWER_Y: i32 = 94;
+
+    palette: pal.Palette,
+    bg: ?sprite_mod.Sprite = null,
+    frames: []sprite_mod.Sprite,
+    lower_frames: []sprite_mod.Sprite,
+    destination_system: u8,
+    origin_system: u8,
+    current_frame: usize = 0,
+    frame_accum: u32 = 0,
+    done: bool = false,
+    allocator: std.mem.Allocator,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        jump_pak_data: []const u8,
+        origin_system: u8,
+        destination_system: u8,
+    ) !JumpSequence {
+        var jp = try pak.parse(allocator, jump_pak_data);
+        defer jp.deinit();
+
+        const pal_res = try jp.getResource(0);
+        const palette = try pal.parse(pal_res);
+
+        var bg: ?sprite_mod.Sprite = null;
+        if (jp.getResource(1)) |bg_res| {
+            if (scene_renderer.parseScenePack(allocator, bg_res)) |sp_val| {
+                var sp = sp_val;
+                defer sp.deinit();
+                if (sp.spriteCount() > 0) bg = sp.decodeSprite(allocator, 0) catch null;
+            } else |_| {}
+        } else |_| {}
+        errdefer if (bg) |*s| s.deinit();
+
+        const upper_res = try jp.getResource(2);
+        var upper_pack = try scene_renderer.parseScenePack(allocator, upper_res);
+        defer upper_pack.deinit();
+
+        const n_frames = upper_pack.spriteCount();
+        if (n_frames == 0) return error.NoFrames;
+
+        const frames = try allocator.alloc(sprite_mod.Sprite, n_frames);
+        var decoded: usize = 0;
+        errdefer {
+            for (frames[0..decoded]) |*f| f.deinit();
+            allocator.free(frames);
+        }
+        for (0..n_frames) |fi| {
+            frames[decoded] = try upper_pack.decodeSprite(allocator, fi);
+            decoded += 1;
+        }
+
+        // Optional lower half (`JUMP.PAK[3]`, 42 frames at y=94)
+        var lower_frames: []sprite_mod.Sprite = &.{};
+        if (jp.getResource(3)) |lower_res| {
+            if (scene_renderer.parseScenePack(allocator, lower_res)) |lp_val| {
+                var lp = lp_val;
+                defer lp.deinit();
+                const ln = lp.spriteCount();
+                if (ln > 0) {
+                    const lf = try allocator.alloc(sprite_mod.Sprite, ln);
+                    var ldec: usize = 0;
+                    errdefer {
+                        for (lf[0..ldec]) |*f| f.deinit();
+                        allocator.free(lf);
+                    }
+                    for (0..ln) |fi| {
+                        lf[ldec] = try lp.decodeSprite(allocator, fi);
+                        ldec += 1;
+                    }
+                    lower_frames = lf;
+                }
+            } else |_| {}
+        } else |_| {}
+
+        return .{
+            .palette = palette,
+            .bg = bg,
+            .frames = frames,
+            .lower_frames = lower_frames,
+            .origin_system = origin_system,
+            .destination_system = destination_system,
+            .allocator = allocator,
+        };
+    }
+
+    pub fn deinit(self: *JumpSequence) void {
+        if (self.bg) |*s| s.deinit();
+        for (self.frames) |*f| f.deinit();
+        self.allocator.free(self.frames);
+        for (self.lower_frames) |*f| f.deinit();
+        if (self.lower_frames.len > 0) self.allocator.free(self.lower_frames);
+    }
+
+    pub fn skip(self: *JumpSequence) void {
+        self.done = true;
+    }
+
+    pub fn update(self: *JumpSequence) void {
+        if (self.done) return;
+        self.frame_accum += 1;
+        if (self.frame_accum >= FRAMES_PER_STEP) {
+            self.frame_accum = 0;
+            self.current_frame += 1;
+            if (self.current_frame >= self.frames.len) {
+                self.current_frame = self.frames.len - 1;
+                self.done = true;
+            }
+        }
+    }
+
+    pub fn render(self: *const JumpSequence, fb: *framebuffer_mod.Framebuffer) void {
+        fb.clear(0);
+        if (self.bg) |bg| fb.blitSpriteOpaque(bg, 0, 0);
+        if (self.current_frame < self.frames.len) {
+            fb.blitSprite(self.frames[self.current_frame], 0, UPPER_Y);
+        }
+        if (self.current_frame < self.lower_frames.len) {
+            fb.blitSprite(self.lower_frames[self.current_frame], 0, LOWER_Y);
+        }
+    }
+};
+
 pub const FlightAction = enum {
     none,
-    /// Player requested landing back at the nearby base (L or ESC).
+    /// Player requested landing at the nearby base (L or ESC).
     land_at_base,
+    /// Player opened the interactive Nav Map (`N`).
+    open_nav_map,
+    /// Player pressed `J` to initiate a hyperspace jump at a Jump Point.
+    initiate_jump,
+};
+
+pub const SpawnAnchor = union(enum) {
+    base: u8,
+    jump_from_system: u8,
+    default,
 };
 
 const Star3D = struct {
@@ -189,12 +344,33 @@ pub const SpaceFlight = struct {
     cockpit: ?cockpit_mod.CockpitData = null,
     palette: pal.Palette,
     stars: [NUM_STARS]Star3D,
-    /// Position of the base/planet the player just launched from (Achilles in Troy).
+    /// Fallback/active primary target position (kept in sync with selected nav point).
     base_pos: flight_physics.Vec3,
     base_name: [32]u8 = @splat(0),
     base_name_len: usize = 0,
     system_name: [32]u8 = @splat(0),
     system_name_len: usize = 0,
+
+    /// Current star system index (`QUADRANT.IFF` / `SECTORS.IFF`), e.g. 58 = Troy.
+    current_system: u8 = 58,
+    /// Active system's nav points loaded from `SECTORS.IFF`.
+    nav_points: [MAX_NAV_POINTS]sectors_mod.NavPoint = undefined,
+    nav_point_count: usize = 0,
+    nav_labels: [MAX_NAV_POINTS][24]u8 = @splat(@splat(0)),
+    nav_label_lens: [MAX_NAV_POINTS]usize = @splat(0),
+    /// Currently selected nav point index (`0..nav_point_count-1`).
+    selected_nav: usize = 0,
+    /// Optional multi-jump destination system plotted on the Quadrant Map.
+    route_dest_system: ?u8 = null,
+
+    autopilot: autopilot_mod.Autopilot = autopilot_mod.Autopilot.init(),
+    jump_drive: jump_drive_mod.JumpDrive = jump_drive_mod.JumpDrive.init(58, false),
+    frame_counter: u32 = 0,
+
+    status_buf: [48]u8 = @splat(0),
+    status_len: usize = 0,
+    status_timer: u32 = 0,
+
     /// Cached palette indices for space rendering (resolved from SPACE.PAL).
     col_white: u8,
     col_gray: u8,
@@ -282,10 +458,210 @@ pub const SpaceFlight = struct {
         };
     }
 
-    /// Process a discrete key press (view switching F1-F4 matching original 1993 bindings, landing).
+    /// Show a transient cockpit HUD status message (~3 seconds at 60Hz).
+    pub fn setStatus(self: *SpaceFlight, msg: []const u8) void {
+        const n = @min(msg.len, self.status_buf.len);
+        @memcpy(self.status_buf[0..n], msg[0..n]);
+        self.status_len = n;
+        self.status_timer = 180;
+    }
+
+    pub fn getStatus(self: *const SpaceFlight) []const u8 {
+        return if (self.status_timer > 0) self.status_buf[0..self.status_len] else "";
+    }
+
+    pub fn activeNavPoints(self: *const SpaceFlight) []const sectors_mod.NavPoint {
+        return self.nav_points[0..self.nav_point_count];
+    }
+
+    pub fn navLabel(self: *const SpaceFlight, idx: usize) []const u8 {
+        if (idx >= self.nav_point_count) return self.base_name[0..self.base_name_len];
+        return self.nav_labels[idx][0..self.nav_label_lens[idx]];
+    }
+
+    /// Populate this `SpaceFlight` with real system nav points from `SECTORS.IFF` and position
+    /// the ship near the departure base or arrival jump point.
+    pub fn loadSystemNavPoints(
+        self: *SpaceFlight,
+        system_id: u8,
+        system_name: []const u8,
+        navs: []const sectors_mod.NavPoint,
+        uni: ?*const universe_mod.Universe,
+        base_registry: ?*const bases_mod.BaseRegistry,
+        nav_graph: ?*const nav_graph_mod.NavGraph,
+        anchor: SpawnAnchor,
+    ) void {
+        self.current_system = system_id;
+        self.jump_drive.current_system = system_id;
+        self.autopilot.disengage();
+
+        const sn = @min(system_name.len, self.system_name.len);
+        @memcpy(self.system_name[0..sn], system_name[0..sn]);
+        self.system_name_len = sn;
+
+        const count = @min(navs.len, MAX_NAV_POINTS);
+        self.nav_point_count = count;
+        for (0..count) |i| {
+            const np = navs[i];
+            self.nav_points[i] = np;
+            var tmp: [32]u8 = undefined;
+            const lbl: []const u8 = switch (np.kind) {
+                .base => if (base_registry) |br|
+                    if (br.findByIndex(np.target_id)) |b| b.name else (std.fmt.bufPrint(&tmp, "BASE {d}", .{np.nav_num}) catch "BASE")
+                else
+                    (std.fmt.bufPrint(&tmp, "BASE {d}", .{np.nav_num}) catch "BASE"),
+                .jump_point => blk: {
+                    const dest_name: []const u8 = if (uni) |u|
+                        if (u.findSystemByIndex(np.target_id)) |s| s.name else "JUMP"
+                    else
+                        "JUMP";
+                    break :blk std.fmt.bufPrint(&tmp, "JMP:{s}", .{dest_name}) catch dest_name;
+                },
+                .nav_beacon => std.fmt.bufPrint(&tmp, "NAV {d}", .{np.nav_num}) catch "NAV",
+            };
+            const ln = @min(lbl.len, self.nav_labels[i].len);
+            @memcpy(self.nav_labels[i][0..ln], lbl[0..ln]);
+            self.nav_label_lens[i] = ln;
+        }
+
+        // Determine spawn position near departure base or arrival jump point
+        var spawn_idx: ?usize = null;
+        switch (anchor) {
+            .base => |bid| {
+                for (0..count) |i| {
+                    if (self.nav_points[i].kind == .base and self.nav_points[i].target_id == bid) {
+                        spawn_idx = i;
+                        break;
+                    }
+                }
+            },
+            .jump_from_system => |origin_sys| {
+                for (0..count) |i| {
+                    if (self.nav_points[i].kind == .jump_point and self.nav_points[i].target_id == origin_sys) {
+                        spawn_idx = i;
+                        break;
+                    }
+                }
+            },
+            .default => {},
+        }
+
+        if (spawn_idx) |si| {
+            const anchor_pos = self.nav_points[si].flightPos();
+            // Spawn 320 units south (-Z) of the anchor facing toward it (+Z) so the player sees it immediately
+            self.flight.position = .{ .x = anchor_pos.x, .y = anchor_pos.y, .z = anchor_pos.z - 320.0 };
+            self.flight.yaw = 0;
+            self.flight.pitch = 0;
+            self.flight.throttle = 0.25;
+            self.flight.velocity = .{ .x = 0, .y = 0, .z = self.flight.stats.max_speed * 0.25 };
+        } else if (count > 0) {
+            const p0 = self.nav_points[0].flightPos();
+            self.flight.position = .{ .x = p0.x, .y = p0.y, .z = p0.z - 400.0 };
+            self.flight.yaw = 0;
+            self.flight.pitch = 0;
+        }
+
+        // Select initial nav target:
+        // If we have a multi-jump route destination, auto-lock the next hop jump point (or base if we arrived!)
+        var target_idx: usize = spawn_idx orelse 0;
+        if (self.route_dest_system) |dest| {
+            if (dest == system_id) {
+                self.route_dest_system = null;
+                // Lock the first base in the destination system if any
+                for (0..count) |i| {
+                    if (self.nav_points[i].kind == .base) {
+                        target_idx = i;
+                        break;
+                    }
+                }
+            } else if (nav_graph) |ng| {
+                if (ng.nextHop(system_id, dest)) |hop| {
+                    for (0..count) |i| {
+                        if (self.nav_points[i].kind == .jump_point and self.nav_points[i].target_id == hop) {
+                            target_idx = i;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.selectNav(target_idx);
+    }
+
+    /// Select a nav point index (`0..nav_point_count-1`) and sync primary HUD target fields.
+    pub fn selectNav(self: *SpaceFlight, idx: usize) void {
+        if (self.nav_point_count == 0) return;
+        self.selected_nav = @min(idx, self.nav_point_count - 1);
+        self.base_pos = self.nav_points[self.selected_nav].flightPos();
+        const lbl = self.navLabel(self.selected_nav);
+        const ln = @min(lbl.len, self.base_name.len);
+        @memcpy(self.base_name[0..ln], lbl[0..ln]);
+        self.base_name_len = ln;
+    }
+
+    /// Engage autopilot toward the currently selected nav point.
+    pub fn engageAutopilotToSelected(self: *SpaceFlight) void {
+        const target = if (self.nav_point_count > 0)
+            self.nav_points[@min(self.selected_nav, self.nav_point_count - 1)].flightPos()
+        else
+            self.base_pos;
+        self.autopilot.arrival_radius = 180.0;
+        self.autopilot.engage(target);
+        var buf: [48]u8 = undefined;
+        const lbl = self.navLabel(self.selected_nav);
+        self.setStatus(std.fmt.bufPrint(&buf, "AUTOPILOT: {s}", .{lbl}) catch "AUTOPILOT ENGAGED");
+    }
+
+    /// Toggle autopilot on (`A`) or off if currently engaged.
+    pub fn toggleAutopilot(self: *SpaceFlight) void {
+        if (self.autopilot.isEngaged()) {
+            self.autopilot.disengage();
+            self.setStatus("AUTOPILOT DISENGAGED");
+        } else {
+            self.engageAutopilotToSelected();
+        }
+    }
+
+    /// Return the destination system index if the ship is within jump range of a Jump Point.
+    pub fn nearbyJumpDestination(self: *const SpaceFlight) ?u8 {
+        var best_dist: f32 = JUMP_PROXIMITY;
+        var best_dest: ?u8 = null;
+        for (self.activeNavPoints()) |np| {
+            if (np.kind != .jump_point) continue;
+            const d = np.flightPos().sub(self.flight.position).length();
+            if (d <= best_dist) {
+                best_dist = d;
+                best_dest = np.target_id;
+            }
+        }
+        return best_dest;
+    }
+
+    /// Return the `BASES.IFF` index if the ship is within docking range of a Base nav point.
+    pub fn nearbyBaseId(self: *const SpaceFlight) ?u8 {
+        var best_dist: f32 = DOCK_PROXIMITY;
+        var best_base: ?u8 = null;
+        for (self.activeNavPoints()) |np| {
+            if (np.kind != .base) continue;
+            const d = np.flightPos().sub(self.flight.position).length();
+            if (d <= best_dist) {
+                best_dist = d;
+                best_base = np.target_id;
+            }
+        }
+        return best_base;
+    }
+
+    /// Process a discrete key press (view switching F1-F4, Nav Map N, Autopilot A, Jump J, Landing L/ESC).
     pub fn handleKey(self: *SpaceFlight, key: u32) FlightAction {
         if (key == sdl_raw.SDLK_L or key == sdl_raw.SDLK_ESCAPE) {
             return .land_at_base;
+        } else if (key == sdl_raw.SDLK_N) {
+            return .open_nav_map;
+        } else if (key == sdl_raw.SDLK_A) {
+            self.toggleAutopilot();
+        } else if (key == sdl_raw.SDLK_J) {
+            return .initiate_jump;
         } else if (key == sdl_raw.SDLK_F1) {
             self.view_dir = .front;
         } else if (key == sdl_raw.SDLK_F2) {
@@ -298,26 +674,60 @@ pub const SpaceFlight = struct {
         return .none;
     }
 
-    /// Advance flight physics and wrap the 3D starfield around the ship.
+    /// Advance flight physics, autopilot cruise, jump cooldown, and wrap the 3D starfield around the ship.
     pub fn update(self: *SpaceFlight, input: joystick_mod.FlightInput, dt: f32) void {
-        self.flight.applyYaw(input.yaw, dt);
-        self.flight.applyPitch(input.pitch, dt);
-        self.flight.setThrottle(input.throttle);
-        self.flight.afterburner_active = input.afterburner;
+        self.frame_counter +%= 1;
+        if (self.status_timer > 0) self.status_timer -= 1;
+        self.jump_drive.update(dt);
 
-        // Smoothly steer velocity toward target speed along forward heading (Privateer arcade-Newtonian feel)
-        const target_speed = if (input.afterburner)
-            self.flight.stats.afterburner_speed
-        else
-            self.flight.stats.max_speed * self.flight.throttle;
-        const desired_vel = self.flight.forward().scale(target_speed);
-        const blend = @min(1.0, dt * 3.0);
-        self.flight.velocity = .{
-            .x = self.flight.velocity.x + (desired_vel.x - self.flight.velocity.x) * blend,
-            .y = self.flight.velocity.y + (desired_vel.y - self.flight.velocity.y) * blend,
-            .z = self.flight.velocity.z + (desired_vel.z - self.flight.velocity.z) * blend,
-        };
-        self.flight.position = self.flight.position.add(self.flight.velocity.scale(dt));
+        if (self.autopilot.isEngaged()) {
+            const ap_state = self.autopilot.update(&self.flight, dt, false);
+            if (ap_state == .arrived) {
+                self.flight.velocity = flight_physics.Vec3.zero;
+                var buf: [48]u8 = undefined;
+                if (self.nav_point_count > 0) {
+                    const sel = self.nav_points[@min(self.selected_nav, self.nav_point_count - 1)];
+                    const lbl = self.navLabel(self.selected_nav);
+                    const suffix: []const u8 = switch (sel.kind) {
+                        .base => " (L:LAND)",
+                        .jump_point => " (J:JUMP)",
+                        .nav_beacon => "",
+                    };
+                    self.setStatus(std.fmt.bufPrint(&buf, "ARRIVED: {s}{s}", .{ lbl, suffix }) catch "ARRIVED");
+                } else {
+                    self.setStatus("AUTOPILOT ARRIVED");
+                }
+            } else {
+                // Fast autopilot cruise along direction toward target so crossing a system takes ~2-3s
+                const to_tgt = self.autopilot.target.sub(self.flight.position);
+                const dist = to_tgt.length();
+                if (dist > 1.0) {
+                    const dir = to_tgt.scale(1.0 / dist);
+                    const cruise = @min(AUTOPILOT_CRUISE_SPEED, @max(self.flight.stats.max_speed, dist * 2.5));
+                    self.flight.velocity = dir.scale(cruise);
+                    self.flight.position = self.flight.position.add(self.flight.velocity.scale(dt));
+                }
+            }
+        } else {
+            self.flight.applyYaw(input.yaw, dt);
+            self.flight.applyPitch(input.pitch, dt);
+            self.flight.setThrottle(input.throttle);
+            self.flight.afterburner_active = input.afterburner;
+
+            // Smoothly steer velocity toward target speed along forward heading (Privateer arcade-Newtonian feel)
+            const target_speed = if (input.afterburner)
+                self.flight.stats.afterburner_speed
+            else
+                self.flight.stats.max_speed * self.flight.throttle;
+            const desired_vel = self.flight.forward().scale(target_speed);
+            const blend = @min(1.0, dt * 3.0);
+            self.flight.velocity = .{
+                .x = self.flight.velocity.x + (desired_vel.x - self.flight.velocity.x) * blend,
+                .y = self.flight.velocity.y + (desired_vel.y - self.flight.velocity.y) * blend,
+                .z = self.flight.velocity.z + (desired_vel.z - self.flight.velocity.z) * blend,
+            };
+            self.flight.position = self.flight.position.add(self.flight.velocity.scale(dt));
+        }
 
         // Wrap stars inside [-STAR_BOX, +STAR_BOX] around the ship
         const span = STAR_BOX * 2.0;
@@ -360,7 +770,7 @@ pub const SpaceFlight = struct {
         };
     }
 
-    /// Render the space scene, cockpit overlay, and live HUD dials onto the 320x200 framebuffer.
+    /// Render the space scene, nav points/bases/jump wormholes, cockpit overlay, and live HUD dials.
     pub fn render(self: *const SpaceFlight, fb: *framebuffer_mod.Framebuffer, hud_font: ?*const text_mod.Font) void {
         fb.clear(0);
 
@@ -396,18 +806,53 @@ pub const SpaceFlight = struct {
             }
         }
 
-        // 2. Render Achilles planet/base beacon in 3D space
-        const base_rel = self.base_pos.sub(self.flight.position);
-        const base_cam = self.worldToCamera(base_rel);
-        if (base_cam.z > 20.0) {
-            const bx_f = cx + (base_cam.x / base_cam.z) * focal;
-            const by_f = cy - (base_cam.y / base_cam.z) * focal;
-            const radius: i32 = @intFromFloat(std.math.clamp(9000.0 / base_cam.z, 3.0, 36.0));
-            const bxi: i32 = @intFromFloat(bx_f);
-            const byi: i32 = @intFromFloat(by_f);
-            drawPlanetDisc(fb, bxi, byi, radius, self.col_orange, self.col_yellow);
-            // Green nav target brackets around the base
-            drawTargetBracket(fb, bxi, byi, radius + 4, self.col_green);
+        // 2. Render system nav points (bases, pulsing jump points, nav beacons) in 3D space
+        if (self.nav_point_count > 0) {
+            const sel_idx = @min(self.selected_nav, self.nav_point_count - 1);
+            for (self.activeNavPoints(), 0..) |np, i| {
+                const cam = self.worldToCamera(np.flightPos().sub(self.flight.position));
+                if (cam.z <= 20.0) continue;
+                const bx_f = cx + (cam.x / cam.z) * focal;
+                const by_f = cy - (cam.y / cam.z) * focal;
+                if (bx_f < -40 or bx_f > 360 or by_f < -40 or by_f > 240) continue;
+                const bxi: i32 = @intFromFloat(bx_f);
+                const byi: i32 = @intFromFloat(by_f);
+                const is_sel = (i == sel_idx);
+
+                switch (np.kind) {
+                    .base => {
+                        const radius: i32 = @intFromFloat(std.math.clamp(9000.0 / cam.z, 3.0, 36.0));
+                        drawPlanetDisc(fb, bxi, byi, radius, self.col_orange, self.col_yellow);
+                        if (is_sel) drawTargetBracket(fb, bxi, byi, radius + 4, self.col_green);
+                    },
+                    .jump_point => {
+                        // Pulsing concentric cyan/white hyperspace wormhole rings
+                        const base_r: i32 = @intFromFloat(std.math.clamp(7000.0 / cam.z, 3.0, 26.0));
+                        const pulse: i32 = @intCast((self.frame_counter / 6) % 4);
+                        drawCircleOutline(fb, bxi, byi, base_r, self.col_cyan);
+                        if (base_r >= 6) drawCircleOutline(fb, bxi, byi, @max(2, base_r - 3 - pulse), self.col_white);
+                        if (is_sel) drawTargetBracket(fb, bxi, byi, base_r + 4, self.col_green);
+                    },
+                    .nav_beacon => {
+                        const r: i32 = @intFromFloat(std.math.clamp(3500.0 / cam.z, 2.0, 8.0));
+                        drawCircleOutline(fb, bxi, byi, r, self.col_gray);
+                        if (is_sel) drawTargetBracket(fb, bxi, byi, r + 4, self.col_green);
+                    },
+                }
+            }
+        } else {
+            // Fallback single-base beacon when no SECTORS.IFF data is loaded
+            const base_rel = self.base_pos.sub(self.flight.position);
+            const base_cam = self.worldToCamera(base_rel);
+            if (base_cam.z > 20.0) {
+                const bx_f = cx + (base_cam.x / base_cam.z) * focal;
+                const by_f = cy - (base_cam.y / base_cam.z) * focal;
+                const radius: i32 = @intFromFloat(std.math.clamp(9000.0 / base_cam.z, 3.0, 36.0));
+                const bxi: i32 = @intFromFloat(bx_f);
+                const byi: i32 = @intFromFloat(by_f);
+                drawPlanetDisc(fb, bxi, byi, radius, self.col_orange, self.col_yellow);
+                drawTargetBracket(fb, bxi, byi, radius + 4, self.col_green);
+            }
         }
 
         // 3. Center gunsight crosshair (front view only)
@@ -436,7 +881,7 @@ pub const SpaceFlight = struct {
     }
 
     fn renderCockpitHud(self: *const SpaceFlight, fb: *framebuffer_mod.Framebuffer, hud_font: ?*const text_mod.Font) void {
-        // Left MFD: 3D Radar scope centered inside the left Tarsus MFD screen
+        // Left MFD: 3D Radar scope centered inside the left MFD screen
         const rad_cx: i32 = 114;
         const rad_cy: i32 = 144;
         const rad_r: i32 = 15;
@@ -444,41 +889,91 @@ pub const SpaceFlight = struct {
         fb.fillRect(@intCast(rad_cx - 1), @intCast(rad_cy), 3, 1, self.col_dim);
         fb.fillRect(@intCast(rad_cx), @intCast(rad_cy - 1), 1, 3, self.col_dim);
 
-        // Plot Achilles base blip on radar relative to ship heading
-        const base_cam = self.worldToCamera(self.base_pos.sub(self.flight.position));
-        const rx = std.math.clamp(base_cam.x / 1000.0, -0.85, 0.85);
-        const ry = std.math.clamp(-base_cam.z / 1000.0, -0.85, 0.85);
-        const blip_x: i32 = rad_cx + @as(i32, @intFromFloat(rx * @as(f32, @floatFromInt(rad_r))));
-        const blip_y: i32 = rad_cy + @as(i32, @intFromFloat(ry * @as(f32, @floatFromInt(rad_r))));
-        if (blip_x >= 1 and blip_x < 319 and blip_y >= 1 and blip_y < 199) {
-            fb.fillRect(@intCast(blip_x - 1), @intCast(blip_y - 1), 3, 3, self.col_yellow);
+        // Plot all nav point blips on radar relative to ship heading
+        if (self.nav_point_count > 0) {
+            const sel_idx = @min(self.selected_nav, self.nav_point_count - 1);
+            for (self.activeNavPoints(), 0..) |np, i| {
+                const cam = self.worldToCamera(np.flightPos().sub(self.flight.position));
+                const rx = std.math.clamp(cam.x / 2500.0, -0.85, 0.85);
+                const ry = std.math.clamp(-cam.z / 2500.0, -0.85, 0.85);
+                const blip_x: i32 = rad_cx + @as(i32, @intFromFloat(rx * @as(f32, @floatFromInt(rad_r))));
+                const blip_y: i32 = rad_cy + @as(i32, @intFromFloat(ry * @as(f32, @floatFromInt(rad_r))));
+                if (blip_x >= 1 and blip_x < 319 and blip_y >= 1 and blip_y < 199) {
+                    const col = if (i == sel_idx)
+                        self.col_green
+                    else if (np.kind == .base)
+                        self.col_yellow
+                    else
+                        self.col_cyan;
+                    const sz: u16 = if (i == sel_idx) 3 else 2;
+                    fb.fillRect(@intCast(blip_x - 1), @intCast(blip_y - 1), sz, sz, col);
+                }
+            }
+        } else {
+            const base_cam = self.worldToCamera(self.base_pos.sub(self.flight.position));
+            const rx = std.math.clamp(base_cam.x / 1000.0, -0.85, 0.85);
+            const ry = std.math.clamp(-base_cam.z / 1000.0, -0.85, 0.85);
+            const blip_x: i32 = rad_cx + @as(i32, @intFromFloat(rx * @as(f32, @floatFromInt(rad_r))));
+            const blip_y: i32 = rad_cy + @as(i32, @intFromFloat(ry * @as(f32, @floatFromInt(rad_r))));
+            if (blip_x >= 1 and blip_x < 319 and blip_y >= 1 and blip_y < 199) {
+                fb.fillRect(@intCast(blip_x - 1), @intCast(blip_y - 1), 3, 3, self.col_yellow);
+            }
         }
 
-        // Right MFD: System/Target/Shield status & speed readout
+        // Right MFD & Upper-left CRT readouts
         if (hud_font) |font| {
-            var line: [40]u8 = undefined;
+            var line: [48]u8 = undefined;
             const set_kps: u32 = @intFromFloat(self.flight.stats.max_speed * self.flight.throttle);
             const cur_kps: u32 = @intFromFloat(self.flight.speed());
-            const dist: u32 = @intFromFloat(self.base_pos.sub(self.flight.position).length());
+            const target_pos = if (self.nav_point_count > 0)
+                self.nav_points[@min(self.selected_nav, self.nav_point_count - 1)].flightPos()
+            else
+                self.base_pos;
+            const dist: u32 = @intFromFloat(target_pos.sub(self.flight.position).length());
 
-            // Upper-left CRT (Tarsus monitor interior x=34..116, y=10..70)
+            // Upper-left CRT (x=34..122, y=10..70)
             const sys_str = self.system_name[0..self.system_name_len];
             _ = font.drawTextColored(fb, 38, 14, sys_str, self.col_cyan);
-            const tgt_str = std.fmt.bufPrint(&line, "TGT: {s}", .{self.base_name[0..self.base_name_len]}) catch "";
+            const tgt_str = std.fmt.bufPrint(&line, "TGT:{s}", .{self.navLabel(self.selected_nav)}) catch "";
             _ = font.drawTextColored(fb, 38, 24, tgt_str, self.col_green);
-            const dst_str = std.fmt.bufPrint(&line, "RNG: {d}", .{dist}) catch "";
+            const dst_str = std.fmt.bufPrint(&line, "RNG:{d}", .{dist}) catch "";
             _ = font.drawTextColored(fb, 38, 34, dst_str, self.col_yellow);
-            if (self.flight.afterburner_active) {
-                _ = font.drawTextColored(fb, 38, 46, "AFTERBURNER", self.col_orange);
+
+            if (self.autopilot.isEngaged()) {
+                _ = font.drawTextColored(fb, 38, 45, "AUTOPILOT", self.col_green);
+            } else if (self.nearbyJumpDestination() != null) {
+                _ = font.drawTextColored(fb, 38, 45, "J: JUMP", self.col_cyan);
+            } else if (self.nearbyBaseId() != null) {
+                _ = font.drawTextColored(fb, 38, 45, "L: LAND", self.col_yellow);
+            } else if (self.flight.afterburner_active) {
+                _ = font.drawTextColored(fb, 38, 45, "AFTERBURNER", self.col_orange);
             }
-            _ = font.drawTextColored(fb, 38, 58, "L: LAND", self.col_gray);
+            _ = font.drawTextColored(fb, 38, 56, "N:NAV A:AUTO", self.col_gray);
+
+            // Live Shield % computed from `self.health`
+            var cur_s: f32 = 0;
+            var max_s: f32 = 0;
+            for (0..4) |i| {
+                cur_s += self.health.shield[i];
+                max_s += self.health.max_shield[i];
+            }
+            const shld_pct: u32 = if (max_s > 0) @intFromFloat(@round(cur_s * 100.0 / max_s)) else 100;
 
             // Right MFD speed & shield readout (x=172..222, y=132..166)
             const set_str = std.fmt.bufPrint(&line, "SET {d}", .{set_kps}) catch "";
             _ = font.drawTextColored(fb, 174, 134, set_str, self.col_cyan);
             const kps_str = std.fmt.bufPrint(&line, "KPS {d}", .{cur_kps}) catch "";
             _ = font.drawTextColored(fb, 174, 144, kps_str, self.col_green);
-            _ = font.drawTextColored(fb, 174, 156, "SHLD 100%", self.col_green);
+            const shld_str = std.fmt.bufPrint(&line, "SHLD {d}%", .{shld_pct}) catch "SHLD 100%";
+            _ = font.drawTextColored(fb, 174, 156, shld_str, if (shld_pct > 50) self.col_green else self.col_orange);
+
+            // Top-center transient status banner (e.g. "AUTOPILOT: JMP:REGALLIS", "NO JUMP DRIVE")
+            const status = self.getStatus();
+            if (status.len > 0) {
+                const tw = font.measureText(status);
+                const sx: u16 = if (tw < 316) (320 - tw) / 2 else 2;
+                _ = font.drawTextColored(fb, sx, 4, status, self.col_yellow);
+            }
         }
     }
 };
@@ -666,4 +1161,39 @@ test "SpaceFlight update applies continuous input.throttle and F1-F4 follow orig
     try std.testing.expectEqual(cockpit_mod.ViewDirection.back, sf.view_dir);
     _ = sf.handleKey(sdl_raw.SDLK_F1);
     try std.testing.expectEqual(cockpit_mod.ViewDirection.front, sf.view_dir);
+    try std.testing.expectEqual(FlightAction.open_nav_map, sf.handleKey(sdl_raw.SDLK_N));
+    try std.testing.expectEqual(FlightAction.initiate_jump, sf.handleKey(sdl_raw.SDLK_J));
+}
+
+test "SpaceFlight autopilot navigates from base nav point to jump point and reaches jump proximity" {
+    const test_pal = pal.Palette{
+        .header = .{ 0, 0, 0, 0 },
+        .colors = @splat(.{ .r = 0, .g = 0, .b = 0 }),
+    };
+    var sf = SpaceFlight.init(0, null, test_pal, "Troy", "Achilles");
+    defer sf.deinit();
+
+    const navs = [_]sectors_mod.NavPoint{
+        .{ .nav_num = 1, .kind = .base, .target_id = 0, .orig_x = 60_000, .orig_y = 0, .orig_z = -40_000, .radius = 2000 },
+        .{ .nav_num = 2, .kind = .jump_point, .target_id = 49, .orig_x = -45_000, .orig_y = -20_000, .orig_z = -30_000, .radius = 2000 },
+    };
+    sf.loadSystemNavPoints(58, "Troy", &navs, null, null, null, .{ .base = 0 });
+
+    // Spawned near Achilles base -> within docking proximity, not jump proximity
+    try std.testing.expectEqual(@as(?u8, 0), sf.nearbyBaseId());
+    try std.testing.expectEqual(@as(?u8, null), sf.nearbyJumpDestination());
+
+    // Select Jump Point (nav index 1) and engage autopilot
+    sf.selectNav(1);
+    sf.engageAutopilotToSelected();
+    try std.testing.expect(sf.autopilot.isEngaged());
+
+    // Simulate ~4 seconds at 60fps -> ship arrives at the Jump Point
+    var tick: usize = 0;
+    while (tick < 300 and sf.autopilot.isEngaged()) : (tick += 1) {
+        sf.update(.{}, 1.0 / 60.0);
+    }
+    try std.testing.expect(!sf.autopilot.isEngaged());
+    try std.testing.expectEqual(@as(?u8, 49), sf.nearbyJumpDestination());
+    try std.testing.expectEqual(@as(?u8, null), sf.nearbyBaseId());
 }

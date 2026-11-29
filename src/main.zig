@@ -24,9 +24,13 @@ const edition_selector_mod = privateer.edition_selector;
 const commodity_exchange_ui_mod = privateer.commodity_exchange_ui;
 const mission_computer_ui_mod = privateer.mission_computer_ui;
 const ship_dealer_ui_mod = privateer.ship_dealer_ui;
+const nav_map_ui_mod = privateer.nav_map_ui;
 const conversation_scene_mod = privateer.conversation_scene;
 const config_mod = privateer.config;
 const bases_mod = privateer.bases;
+const universe_mod = privateer.universe;
+const nav_graph_mod = privateer.nav_graph;
+const sectors_mod = privateer.sectors;
 const tractor_cargo_mod = privateer.tractor_cargo;
 const cockpit_mod = privateer.cockpit;
 const space_flight_mod = privateer.space_flight;
@@ -68,9 +72,12 @@ const GameState = struct {
     window: *privateer.window.Window,
     viewport_mode: viewport_mod.Mode,
 
-    // Scene system
+    // Scene & sector navigation systems
     gameflow: scene_mod.GameFlow,
     base_registry: ?bases_mod.BaseRegistry,
+    universe: ?universe_mod.Universe,
+    nav_graph: ?nav_graph_mod.NavGraph,
+    nav_map_assets: nav_map_ui_mod.NavMapAssets,
     options_archive: ?options_scene_mod.OptionsArchive,
     state_machine: game_state_mod.GameStateMachine,
 
@@ -94,9 +101,11 @@ const GameState = struct {
     cursor_hover: ?sprite_mod.Sprite,
     cursor_idle: ?sprite_mod.Sprite,
 
-    // Active takeoff sequence and space flight controller
+    // Active takeoff sequence, hyperspace jump sequence, space flight, and Nav Map overlay
     takeoff_seq: ?space_flight_mod.TakeoffSequence,
+    jump_seq: ?space_flight_mod.JumpSequence,
     space_flight: ?space_flight_mod.SpaceFlight,
+    nav_map_ui: ?nav_map_ui_mod.NavMapUI,
 
     // Player live economy & cargo state
     player_credits: i32,
@@ -137,12 +146,16 @@ const GameState = struct {
     fn deinit(self: *GameState) void {
         if (self.movie_player) |*mp| mp.deinit();
         if (self.takeoff_seq) |*ts| ts.deinit();
+        if (self.jump_seq) |*js| js.deinit();
         if (self.space_flight) |*sf| sf.deinit();
         if (self.exchange_ui) |*ex| ex.deinit();
         if (self.mission_ui) |*mu| mu.deinit();
         if (self.ship_dealer_ui) |*sd| sd.deinit();
         if (self.active_conversation) |*cv| cv.deinit();
         if (self.base_registry) |*br| br.deinit();
+        if (self.universe) |*u| u.deinit();
+        if (self.nav_graph) |*ng| ng.deinit();
+        self.nav_map_assets.deinit();
         if (self.loaded_scene) |*ls| {
             ls.deinit();
         }
@@ -594,6 +607,30 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
     }
     errdefer if (new_bases) |*br| br.deinit();
 
+    // Load new QUADRANT.IFF, TABLE.DAT, NAVMAP.IFF
+    var new_universe: ?universe_mod.Universe = null;
+    if (new_tre_index.findEntry(sectors_mod.QUADRANT_IFF)) |q_entry| {
+        if (tre.extractFileData(new_tre_data, q_entry.offset, q_entry.size)) |qd| {
+            new_universe = universe_mod.parseUniverse(state.allocator, qd) catch null;
+        } else |_| {}
+    }
+    errdefer if (new_universe) |*u| u.deinit();
+
+    var new_nav_graph: ?nav_graph_mod.NavGraph = null;
+    if (new_tre_index.findEntry(sectors_mod.TABLE_DAT)) |t_entry| {
+        if (tre.extractFileData(new_tre_data, t_entry.offset, t_entry.size)) |td| {
+            new_nav_graph = nav_graph_mod.parseNavGraph(state.allocator, td) catch null;
+        } else |_| {}
+    }
+    errdefer if (new_nav_graph) |*ng| ng.deinit();
+
+    const new_navmap_data: ?[]const u8 = if (new_tre_index.findEntry(sectors_mod.NAVMAP_IFF)) |nm_entry|
+        tre.extractFileData(new_tre_data, nm_entry.offset, nm_entry.size) catch null
+    else
+        null;
+    var new_nav_map_assets = nav_map_ui_mod.NavMapAssets.init(state.allocator, new_navmap_data);
+    errdefer new_nav_map_assets.deinit();
+
     // Free active TRE-dependent state and swap in the chosen edition
     if (state.movie_player) |*mp| {
         mp.deinit();
@@ -619,10 +656,18 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
         cv.deinit();
         state.active_conversation = null;
     }
+    if (state.jump_seq) |*js| {
+        js.deinit();
+        state.jump_seq = null;
+    }
+    state.nav_map_ui = null;
     state.pending_ship_purchase = null;
     state.save_load_ui = null;
     if (state.options_archive) |*oa| oa.deinit();
     if (state.base_registry) |*br| br.deinit();
+    if (state.universe) |*u| u.deinit();
+    if (state.nav_graph) |*ng| ng.deinit();
+    state.nav_map_assets.deinit();
     state.gameflow.deinit();
     state.tre_index.deinit();
 
@@ -632,6 +677,9 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
     state.gameflow = new_gameflow;
     state.options_archive = new_options;
     state.base_registry = new_bases;
+    state.universe = new_universe;
+    state.nav_graph = new_nav_graph;
+    state.nav_map_assets = new_nav_map_assets;
     state.player_credits = chosen.startingCredits();
     state.player_cargo = tractor_cargo_mod.CargoHold.init(chosen.startingCargoCapacity());
     state.active_mission_count = 0;
@@ -897,6 +945,21 @@ fn updateRegistration(state: *GameState) void {
     );
 }
 
+fn resolveSystemForBase(state: *const GameState, base_id: u8) u8 {
+    if (state.universe) |u| {
+        if (u.findSystemForBase(base_id)) |sys_id| return sys_id;
+    }
+    return if (state.edition == .righteous_fire) 67 else 58;
+}
+
+fn hasJumpDriveInstalled(save: *const save_game_mod.SaveGameData) bool {
+    const count = @min(@as(usize, save.equipment_count), save_game_mod.MAX_EQUIPMENT);
+    for (save.equipment_ids[0..count]) |eq| {
+        if (eq == 0x43) return true;
+    }
+    return false;
+}
+
 fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTerminal) void {
     // Initialize new game save data with registered name/callsign and edition defaults
     var save = save_game_mod.SaveGameData{};
@@ -905,8 +968,13 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
     save.credits = state.edition.startingCredits();
     save.current_ship_id = state.edition.startingShipId();
     ship_dealer_ui_mod.initShipHealthOnSave(&save, save.current_ship_id);
-    save.current_system = if (state.edition == .righteous_fire) 1 else 0;
     save.current_base = state.edition.startingBase();
+    save.current_system = resolveSystemForBase(state, save.current_base);
+    if (state.edition == .righteous_fire) {
+        // Righteous Fire starter Centurion comes equipped with a Jump Drive (`0x43`)
+        save.equipment_ids[0] = 0x43;
+        save.equipment_count = 1;
+    }
     save.state = .landed;
     state.current_save = save;
     state.player_credits = save.credits;
@@ -1004,6 +1072,11 @@ fn applyLoadedSave(state: *GameState, loaded: save_game_mod.SaveGameData) void {
         ts.deinit();
         state.takeoff_seq = null;
     }
+    if (state.jump_seq) |*js| {
+        js.deinit();
+        state.jump_seq = null;
+    }
+    state.nav_map_ui = null;
     if (state.space_flight) |*sf| {
         sf.deinit();
         state.space_flight = null;
@@ -1328,6 +1401,7 @@ fn ensureCurrentSave(state: *GameState) *save_game_mod.SaveGameData {
         save.current_ship_id = state.edition.startingShipId();
         ship_dealer_ui_mod.initShipHealthOnSave(&save, save.current_ship_id);
         save.current_base = state.edition.startingBase();
+        save.current_system = resolveSystemForBase(state, save.current_base);
         save.cargo_capacity = state.player_cargo.capacity;
         save.state = .landed;
         state.current_save = save;
@@ -1492,6 +1566,58 @@ fn startLaunch(state: *GameState) void {
     enterSpaceFlight(state);
 }
 
+/// Load `SECTORS.IFF` nav points for `system_id` into `sf`, positioning the ship at `anchor`.
+fn loadSystemIntoSpaceFlight(
+    state: *GameState,
+    sf: *space_flight_mod.SpaceFlight,
+    system_id: u8,
+    anchor: space_flight_mod.SpawnAnchor,
+) void {
+    const save = ensureCurrentSave(state);
+    save.current_system = system_id;
+    sf.jump_drive.installed = hasJumpDriveInstalled(save);
+
+    const uni_ptr: ?*const universe_mod.Universe = if (state.universe) |*u| u else null;
+    const base_ptr: ?*const bases_mod.BaseRegistry = if (state.base_registry) |*br| br else null;
+    const graph_ptr: ?*const nav_graph_mod.NavGraph = if (state.nav_graph) |*ng| ng else null;
+
+    const sys_name: []const u8 = if (uni_ptr) |u|
+        if (u.findSystemByIndex(system_id)) |s| s.name else "UNKNOWN"
+    else
+        "TROY";
+
+    if (state.tre_index.findEntry(sectors_mod.SECTORS_IFF)) |se| {
+        if (tre.extractFileData(state.tre_data, se.offset, se.size)) |sdata| {
+            if (sectors_mod.parseSystemNav(state.allocator, sdata, system_id)) |sys_nav_val| {
+                var sys_nav = sys_nav_val;
+                defer sys_nav.deinit();
+                const display_name = if (sys_nav.name.len > 0) sys_nav.name else sys_name;
+                sf.loadSystemNavPoints(system_id, display_name, sys_nav.nav_points, uni_ptr, base_ptr, graph_ptr, anchor);
+                return;
+            } else |_| {}
+        } else |_| {}
+    }
+
+    // Fallback when SECTORS.IFF is unavailable
+    sf.loadSystemNavPoints(system_id, sys_name, &.{}, uni_ptr, base_ptr, graph_ptr, anchor);
+}
+
+fn completeHyperspaceJump(state: *GameState, sf: *space_flight_mod.SpaceFlight, origin_sys: u8, dest_sys: u8) void {
+    if (sf.jump_drive.state == .jumping) {
+        _ = sf.jump_drive.complete();
+    } else {
+        sf.jump_drive.current_system = dest_sys;
+    }
+    loadSystemIntoSpaceFlight(state, sf, dest_sys, .{ .jump_from_system = origin_sys });
+    state.palette = sf.palette;
+    state.window.keyboard.setThrottle(sf.flight.throttle);
+
+    var msg_buf: [48]u8 = undefined;
+    const arrived_name = sf.system_name[0..sf.system_name_len];
+    sf.setStatus(std.fmt.bufPrint(&msg_buf, "ARRIVED IN {s}", .{arrived_name}) catch "JUMP COMPLETE");
+    std.debug.print("Hyperspace jump complete: {d} -> {d} ({s})\n", .{ origin_sys, dest_sys, arrived_name });
+}
+
 fn enterSpaceFlight(state: *GameState) void {
     state.state_machine.completeAnimation(.space_flight) catch {};
 
@@ -1499,8 +1625,14 @@ fn enterSpaceFlight(state: *GameState) void {
         sf.deinit();
         state.space_flight = null;
     }
+    if (state.jump_seq) |*js| {
+        js.deinit();
+        state.jump_seq = null;
+    }
+    state.nav_map_ui = null;
 
-    const ship_id: u16 = if (state.current_save) |sv| sv.current_ship_id else 0;
+    const save = ensureCurrentSave(state);
+    const ship_id: u16 = save.current_ship_id;
     const ship_type = space_flight_mod.SpaceFlight.shipTypeFromId(ship_id);
 
     // Load SPACE.PAL
@@ -1519,29 +1651,36 @@ fn enterSpaceFlight(state: *GameState) void {
         } else |_| {}
     }
 
-    const base_idx: u8 = if (state.current_save) |sv| sv.current_base else 0;
+    const base_idx: u8 = if (save.current_base != 0xFF) save.current_base else state.edition.startingBase();
+    const sys_id: u8 = resolveSystemForBase(state, base_idx);
     const base_name: []const u8 = if (state.base_registry) |reg|
         if (reg.findByIndex(base_idx)) |b| b.name else "ACHILLES"
     else
         "ACHILLES";
+    const sys_name: []const u8 = if (state.universe) |u|
+        if (u.findSystemByIndex(sys_id)) |s| s.name else "TROY"
+    else
+        "TROY";
 
     state.palette = space_pal;
     var sf = space_flight_mod.SpaceFlight.init(
         ship_id,
         cockpit_data,
         space_pal,
-        "TROY SYSTEM",
+        sys_name,
         base_name,
     );
-    if (state.current_save) |*sv| {
-        ship_dealer_ui_mod.ensureShipHealthInitialized(sv);
-        sf.health = ship_dealer_ui_mod.healthFromSave(sv);
-    }
+    sf.health = ship_dealer_ui_mod.healthFromSave(save);
+    loadSystemIntoSpaceFlight(state, &sf, sys_id, .{ .base = base_idx });
+
     state.space_flight = sf;
     state.window.keyboard.setThrottle(state.space_flight.?.flight.throttle);
-    std.debug.print("Entered space flight ({s}, cockpit={})\n", .{
+    std.debug.print("Entered space flight ({s}, sys={d} {s}, navs={d}, jump_drive={})\n", .{
         ship_type.iffFilename(),
-        state.space_flight.?.cockpit != null,
+        sys_id,
+        sys_name,
+        state.space_flight.?.nav_point_count,
+        state.space_flight.?.jump_drive.installed,
     });
 }
 
@@ -1583,29 +1722,198 @@ fn updateSpaceFlight(state: *GameState) void {
         return;
     };
 
-    // Process discrete keys (F1-F4 views, throttle presets, L/ESC land back at base)
-    for (state.window.keyEvents()) |ev| {
-        if (sf.handleKey(ev.key) == .land_at_base) {
-            const landed_health = sf.health;
-            sf.deinit();
-            state.space_flight = null;
-            const save = ensureCurrentSave(state);
-            ship_dealer_ui_mod.syncHealthToSave(save, landed_health);
-            state.state_machine.transition(.landed) catch return;
-            const base_idx: u8 = if (state.current_save) |sv| sv.current_base else 0;
-            if (state.gameflow.findRoom(base_idx) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
-                if (room.initialSceneId()) |entry_scene| {
-                    loadLandingScene(state, room.info, entry_scene);
-                }
+    // 1. If a hyperspace jump tunnel animation (`JUMP.PAK`) is playing, advance & render it
+    if (state.jump_seq) |*js| {
+        if (state.window.key_pressed == privateer.sdl.raw.SDLK_ESCAPE or
+            state.window.key_pressed == privateer.sdl.raw.SDLK_SPACE or
+            state.window.key_pressed == privateer.sdl.raw.SDLK_RETURN or
+            state.window.mouse_clicked)
+        {
+            js.skip();
+        }
+        js.update();
+        js.render(&state.fb);
+        state.fb.applyPalette(&js.palette);
+        state.fb.presentWithMode(
+            state.renderer,
+            @intCast(state.window.width),
+            @intCast(state.window.height),
+            state.viewport_mode,
+        );
+        if (js.done) {
+            const origin = js.origin_system;
+            const dest = js.destination_system;
+            js.deinit();
+            state.jump_seq = null;
+            completeHyperspaceJump(state, sf, origin, dest);
+        }
+        return;
+    }
+
+    // 2. If interactive Nav Map (`NAVMAP.IFF`) is open, handle input & render over space flight
+    if (state.nav_map_ui) |*nm| {
+        const fb_pos = windowToFb(state.window, state.window.mouse_x, state.window.mouse_y, state.viewport_mode);
+        const uni_ptr: ?*const universe_mod.Universe = if (state.universe) |*u| u else null;
+        const graph_ptr: ?*const nav_graph_mod.NavGraph = if (state.nav_graph) |*ng| ng else null;
+        const base_ptr: ?*const bases_mod.BaseRegistry = if (state.base_registry) |*br| br else null;
+
+        nm.tick();
+        var action: nav_map_ui_mod.Action = .none;
+        for (state.window.keyEvents()) |ev| {
+            action = nm.handleKey(ev.key, sf.nav_point_count, uni_ptr);
+            if (action != .none) break;
+        }
+        if (action == .none and state.window.mouse_clicked) {
+            action = nm.handleClick(
+                fb_pos.x,
+                fb_pos.y,
+                &state.nav_map_assets,
+                sf.current_system,
+                sf.activeNavPoints(),
+                uni_ptr,
+                graph_ptr,
+            );
+        }
+
+        // Sync selected nav target & plotted multi-jump destination back to SpaceFlight
+        sf.selectNav(nm.selected_nav);
+        sf.route_dest_system = nm.route_dest_system;
+
+        if (action == .close or action == .engage_autopilot) {
+            state.nav_map_ui = null;
+            if (action == .engage_autopilot) {
+                sf.engageAutopilotToSelected();
             }
-            performAutoSaveNow(state);
             return;
+        }
+
+        const font_ptr: ?*const text_mod.Font = if (state.hud_font) |*f| f else if (state.comm_font) |*f| f else if (state.conv_font) |*f| f else null;
+        nm.render(
+            &state.fb,
+            &sf.palette,
+            &state.nav_map_assets,
+            font_ptr,
+            fb_pos.x,
+            fb_pos.y,
+            sf.current_system,
+            sf.flight.position,
+            sf.activeNavPoints(),
+            uni_ptr,
+            graph_ptr,
+            base_ptr,
+            sf.jump_drive.installed,
+        );
+        state.fb.applyPalette(&sf.palette);
+        state.fb.presentWithMode(
+            state.renderer,
+            @intCast(state.window.width),
+            @intCast(state.window.height),
+            state.viewport_mode,
+        );
+        return;
+    }
+
+    // 3. Normal space flight key handling (F1-F4 views, N nav map, A autopilot, J jump, L/ESC land)
+    for (state.window.keyEvents()) |ev| {
+        const flight_act = sf.handleKey(ev.key);
+        switch (flight_act) {
+            .none => {},
+            .open_nav_map => {
+                state.nav_map_ui = nav_map_ui_mod.NavMapUI.init(sf.selected_nav, sf.route_dest_system);
+                return;
+            },
+            .initiate_jump => {
+                const dest_sys = sf.nearbyJumpDestination() orelse {
+                    sf.setStatus("APPROACH A JUMP POINT FIRST");
+                    continue;
+                };
+                const save = ensureCurrentSave(state);
+                sf.jump_drive.installed = hasJumpDriveInstalled(save);
+                if (!sf.jump_drive.installed) {
+                    sf.setStatus("NO JUMP DRIVE - BUY AT DEALER");
+                    continue;
+                }
+                if (sf.jump_drive.state == .cooldown) {
+                    sf.setStatus("JUMP DRIVE RECHARGING");
+                    continue;
+                }
+                if (state.nav_graph) |ng| {
+                    sf.jump_drive.initiate(dest_sys, ng) catch |err| {
+                        const msg = switch (err) {
+                            error.NoJumpDrive => "NO JUMP DRIVE - BUY AT DEALER",
+                            error.NotAdjacent => "JUMP POINT NOT CONNECTED",
+                            error.SameSystem => "ALREADY IN SYSTEM",
+                            error.JumpInProgress => "JUMP IN PROGRESS",
+                        };
+                        sf.setStatus(msg);
+                        continue;
+                    };
+                } else {
+                    sf.jump_drive.destination_system = dest_sys;
+                    sf.jump_drive.state = .jumping;
+                }
+
+                const origin_sys = sf.current_system;
+                sf.autopilot.disengage();
+                if (state.tre_index.findEntry(space_flight_mod.JUMP_PAK)) |je| {
+                    if (tre.extractFileData(state.tre_data, je.offset, je.size)) |jdata| {
+                        if (space_flight_mod.JumpSequence.init(state.allocator, jdata, origin_sys, dest_sys)) |seq| {
+                            state.jump_seq = seq;
+                            return;
+                        } else |_| {}
+                    } else |_| {}
+                }
+                completeHyperspaceJump(state, sf, origin_sys, dest_sys);
+                return;
+            },
+            .land_at_base => {
+                // Determine base to land at: nearby Base nav point in current system (or fallback if no SECTORS.IFF)
+                const target_base: ?u8 = if (sf.nav_point_count > 0)
+                    sf.nearbyBaseId()
+                else if (state.current_save) |sv|
+                    sv.current_base
+                else
+                    state.edition.startingBase();
+
+                const base_idx = target_base orelse {
+                    if (ev.key == privateer.sdl.raw.SDLK_ESCAPE and sf.autopilot.isEngaged()) {
+                        sf.autopilot.disengage();
+                        sf.setStatus("AUTOPILOT DISENGAGED");
+                    } else {
+                        sf.setStatus("AUTOPILOT TO A BASE TO LAND");
+                    }
+                    continue;
+                };
+
+                const landed_health = sf.health;
+                const landed_sys = sf.current_system;
+                sf.deinit();
+                state.space_flight = null;
+                state.nav_map_ui = null;
+                const save = ensureCurrentSave(state);
+                save.current_base = base_idx;
+                save.current_system = landed_sys;
+                ship_dealer_ui_mod.syncHealthToSave(save, landed_health);
+                state.state_machine.transition(.landed) catch return;
+                if (state.gameflow.findRoom(base_idx) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
+                    if (room.initialSceneId()) |entry_scene| {
+                        loadLandingScene(state, room.info, entry_scene);
+                    }
+                }
+                performAutoSaveNow(state);
+                return;
+            },
         }
     }
 
     const dt: f32 = 1.0 / @as(f32, @floatFromInt(privateer.window.TARGET_FPS));
+    const was_autopilot = sf.autopilot.isEngaged();
     const input = state.window.getFlightInput();
     sf.update(input, dt);
+    if (was_autopilot and !sf.autopilot.isEngaged()) {
+        // Zero sticky keyboard throttle on autopilot arrival so the ship holds station at the nav point
+        state.window.keyboard.setThrottle(0.0);
+    }
 
     const font_ptr: ?*const text_mod.Font = if (state.hud_font) |*f| f else if (state.quine_font) |*f| f else null;
     sf.render(&state.fb, font_ptr);
@@ -2302,6 +2610,30 @@ fn initGameState(
         } else |_| {}
     }
 
+    // Load QUADRANT.IFF (69 star systems), TABLE.DAT (jump graph), and NAVMAP.IFF (Nav Map art)
+    var universe: ?universe_mod.Universe = null;
+    if (tre_index.findEntry(sectors_mod.QUADRANT_IFF)) |q_entry| {
+        if (tre.extractFileData(tre_data, q_entry.offset, q_entry.size)) |qd| {
+            universe = universe_mod.parseUniverse(allocator, qd) catch null;
+            if (universe) |u| {
+                std.debug.print("QUADRANT.IFF loaded ({d} quadrants, {d} systems)\n", .{ u.quadrants.len, u.totalSystems() });
+            }
+        } else |_| {}
+    }
+
+    var nav_graph: ?nav_graph_mod.NavGraph = null;
+    if (tre_index.findEntry(sectors_mod.TABLE_DAT)) |t_entry| {
+        if (tre.extractFileData(tre_data, t_entry.offset, t_entry.size)) |td| {
+            nav_graph = nav_graph_mod.parseNavGraph(allocator, td) catch null;
+        } else |_| {}
+    }
+
+    const navmap_data: ?[]const u8 = if (tre_index.findEntry(sectors_mod.NAVMAP_IFF)) |nm_entry|
+        tre.extractFileData(tre_data, nm_entry.offset, nm_entry.size) catch null
+    else
+        null;
+    const nav_map_assets = nav_map_ui_mod.NavMapAssets.init(allocator, navmap_data);
+
     // Load CONVFONT.SHP for sharp 1-bit 7x8 Commodity Exchange terminal text
     var conv_font: ?text_mod.Font = null;
     if (tre_index.findEntry("CONVFONT.SHP")) |font_entry| {
@@ -2361,6 +2693,9 @@ fn initGameState(
         .viewport_mode = cfg.settings.viewport_mode,
         .gameflow = gameflow,
         .base_registry = base_registry,
+        .universe = universe,
+        .nav_graph = nav_graph,
+        .nav_map_assets = nav_map_assets,
         .options_archive = options_archive,
         .state_machine = game_state_mod.GameStateMachine.init(),
         .loaded_scene = null,
@@ -2379,7 +2714,9 @@ fn initGameState(
         .cursor_hover = cursor_hover,
         .cursor_idle = cursor_idle,
         .takeoff_seq = null,
+        .jump_seq = null,
         .space_flight = null,
+        .nav_map_ui = null,
         .player_credits = initial_edition.startingCredits(),
         .player_cargo = tractor_cargo_mod.CargoHold.init(initial_edition.startingCargoCapacity()),
         .current_bg = null,

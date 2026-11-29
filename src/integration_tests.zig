@@ -4399,3 +4399,125 @@ test "integration: real Ship Dealer SHIPSTUF/SHIPART hangar UI and BUYFIGHT.PFC 
     }
     try std.testing.expectEqual(conv_scene_mod.Phase.awaiting_choice, conv.phase);
 }
+
+test "integration: real SECTORS.IFF, NAVMAP.IFF, multi-jump routing, and JUMP.PAK hyperspace sequence" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const iso_path = app_config.findGameIso(io, allocator, ".") catch return;
+    defer allocator.free(iso_path);
+    const iso_data = app_config.readFileAuto(io, allocator, iso_path) catch return;
+    defer allocator.free(iso_data);
+
+    const pvd = try iso9660.readPvd(iso_data);
+    const priv_info = iso9660.findFile(allocator, iso_data, pvd, "PRIV.TRE") catch return;
+    const priv_tre = try iso9660.readFileData(iso_data, priv_info.lba, priv_info.size);
+
+    var tre_index = try tre.TreIndex.build(allocator, priv_tre);
+    defer tre_index.deinit();
+
+    const sectors = @import("game/sectors.zig");
+    const nav_map_ui = @import("ui/nav_map_ui.zig");
+    const space_flight = @import("flight/space_flight.zig");
+    const universe_mod = @import("game/universe.zig");
+    const nav_graph_mod = @import("game/nav_graph.zig");
+    const bases_mod = @import("game/bases.zig");
+
+    // 1. Load QUADRANT.IFF, TABLE.DAT, BASES.IFF, SECTORS.IFF
+    const q_entry = tre_index.findEntry(sectors.QUADRANT_IFF) orelse return error.MissingQuadrant;
+    var uni = try universe_mod.parseUniverse(allocator, try tre.extractFileData(priv_tre, q_entry.offset, q_entry.size));
+    defer uni.deinit();
+
+    const t_entry = tre_index.findEntry(sectors.TABLE_DAT) orelse return error.MissingTable;
+    var ng = try nav_graph_mod.parseNavGraph(allocator, try tre.extractFileData(priv_tre, t_entry.offset, t_entry.size));
+    defer ng.deinit();
+
+    const b_entry = tre_index.findEntry("BASES.IFF") orelse return error.MissingBases;
+    var base_reg = try bases_mod.parseBases(allocator, try tre.extractFileData(priv_tre, b_entry.offset, b_entry.size));
+    defer base_reg.deinit();
+
+    const s_entry = tre_index.findEntry(sectors.SECTORS_IFF) orelse return error.MissingSectors;
+    const sectors_data = try tre.extractFileData(priv_tre, s_entry.offset, s_entry.size);
+    try std.testing.expectEqual(@as(usize, 69), try sectors.systemCount(sectors_data));
+
+    // Verify Achilles (base 0) -> Troy (58) and Jolson (base 18) -> XXN-1927 (67)
+    const troy_id = uni.findSystemForBase(0) orelse return error.MissingTroy;
+    try std.testing.expectEqual(@as(u8, 58), troy_id);
+    const jolson_sys = uni.findSystemForBase(18) orelse return error.MissingJolson;
+    try std.testing.expectEqual(@as(u8, 67), jolson_sys);
+
+    // Parse Troy's real nav points from SECTORS.IFF
+    var troy_nav = try sectors.parseSystemNav(allocator, sectors_data, troy_id);
+    defer troy_nav.deinit();
+    try std.testing.expectEqualStrings("Troy", troy_nav.name);
+    try std.testing.expectEqual(@as(usize, 8), troy_nav.nav_points.len);
+    try std.testing.expect(troy_nav.findBaseNav(0) != null); // Achilles
+    try std.testing.expect(troy_nav.findBaseNav(15) != null); // Hector
+    try std.testing.expect(troy_nav.findBaseNav(17) != null); // Helen
+    try std.testing.expect(troy_nav.findJumpNav(49) != null); // Regallis
+
+    // 2. Verify multi-jump shortest path from Troy (58) -> New Detroit (34) has valid jump points at every hop
+    const nd_sys = uni.findSystemByName("New Detroit") orelse return error.MissingNewDetroit;
+    var cur = troy_id;
+    var hops: usize = 0;
+    while (cur != nd_sys.index and hops < 20) : (hops += 1) {
+        const nxt = ng.nextHop(cur, nd_sys.index) orelse return error.UnreachableSystem;
+        var cur_nav = try sectors.parseSystemNav(allocator, sectors_data, cur);
+        defer cur_nav.deinit();
+        try std.testing.expect(cur_nav.findJumpNav(nxt) != null);
+        cur = nxt;
+    }
+    try std.testing.expectEqual(nd_sys.index, cur);
+    try std.testing.expect(hops >= 2);
+
+    // 3. Load real NAVMAP.IFF + SPACE.PAL and render both System and Quadrant views
+    const nm_entry = tre_index.findEntry(sectors.NAVMAP_IFF) orelse return error.MissingNavMap;
+    var assets = nav_map_ui.NavMapAssets.init(allocator, try tre.extractFileData(priv_tre, nm_entry.offset, nm_entry.size));
+    defer assets.deinit();
+    try std.testing.expect(assets.bg != null);
+    try std.testing.expect(assets.grid != null);
+    try std.testing.expect(assets.cursor != null);
+    try std.testing.expect(assets.btn_quad[0] != null);
+    try std.testing.expect(assets.btn_navi[0] != null);
+    try std.testing.expect(assets.btn_next[0] != null);
+
+    const pal_entry = tre_index.findEntry(space_flight.SPACE_PAL) orelse return error.MissingSpacePal;
+    const space_pal = try pal.parse(try tre.extractFileData(priv_tre, pal_entry.offset, pal_entry.size));
+
+    var ui = nav_map_ui.NavMapUI.init(0, nd_sys.index);
+    var fb = framebuffer_mod.Framebuffer.create();
+    ui.render(&fb, &space_pal, &assets, null, 100, 100, troy_id, .{ .x = 0, .y = 0, .z = 0 }, troy_nav.nav_points, &uni, &ng, &base_reg, true);
+    var sys_lit: usize = 0;
+    for (fb.pixels) |px| {
+        if (px != 0) sys_lit += 1;
+    }
+    try std.testing.expect(sys_lit > 20000);
+
+    ui.mode = .quadrant;
+    ui.render(&fb, &space_pal, &assets, null, 100, 100, troy_id, .{ .x = 0, .y = 0, .z = 0 }, troy_nav.nav_points, &uni, &ng, &base_reg, true);
+    var quad_lit: usize = 0;
+    for (fb.pixels) |px| {
+        if (px != 0) quad_lit += 1;
+    }
+    try std.testing.expect(quad_lit > 20000);
+
+    // 4. Load real MIDGAMES/JUMP.PAK and verify 42-frame upper+lower hyperspace tunnel renders
+    const jp_entry = tre_index.findEntry(space_flight.JUMP_PAK) orelse return error.MissingJumpPak;
+    var jseq = try space_flight.JumpSequence.init(allocator, try tre.extractFileData(priv_tre, jp_entry.offset, jp_entry.size), troy_id, 49);
+    defer jseq.deinit();
+    try std.testing.expectEqual(@as(usize, 42), jseq.frames.len);
+    try std.testing.expectEqual(@as(usize, 42), jseq.lower_frames.len);
+
+    // Advance through the jump sequence and verify peak tunnel render
+    var max_jump_lit: usize = 0;
+    while (!jseq.done) {
+        jseq.render(&fb);
+        var lit: usize = 0;
+        for (fb.pixels) |px| {
+            if (px != 0) lit += 1;
+        }
+        max_jump_lit = @max(max_jump_lit, lit);
+        jseq.update();
+    }
+    try std.testing.expect(max_jump_lit > 10000);
+}
