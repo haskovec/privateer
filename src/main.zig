@@ -19,8 +19,10 @@ const movie_player_mod = privateer.movie_player;
 const opening_mod = privateer.opening;
 const movie_music_mod = privateer.movie_music;
 const quine_terminal_mod = privateer.quine_terminal;
+const edition_selector_mod = privateer.edition_selector;
 const commodity_exchange_ui_mod = privateer.commodity_exchange_ui;
 const mission_computer_ui_mod = privateer.mission_computer_ui;
+const config_mod = privateer.config;
 const bases_mod = privateer.bases;
 const tractor_cargo_mod = privateer.tractor_cargo;
 const cockpit_mod = privateer.cockpit;
@@ -32,9 +34,14 @@ const shp_mod = privateer.shp;
 const GameState = struct {
     allocator: std.mem.Allocator,
 
-    // Raw game data (owned)
+    // Raw game data (owned ISO: GAME.bin or GAME.DAT)
     game_dat: []const u8,
-    // Slice into game_dat for the TRE archive
+    pvd: iso9660.PrimaryVolumeDescriptor,
+    available_editions: config_mod.AvailableEditions,
+    edition: config_mod.GameEdition,
+    play_movie: bool,
+    edition_selector: edition_selector_mod.EditionSelector,
+    // Slice into game_dat for the active TRE archive (PRIV.TRE or RF.TRE)
     tre_data: []const u8,
     // Indexed TRE for fast lookups
     tre_index: tre.TreIndex,
@@ -397,12 +404,29 @@ fn loadLandingScene(state: *GameState, room_id: u8, scene_id: u8) void {
         var optpals_pak = pak.parse(state.allocator, optpals_data) catch return;
         defer optpals_pak.deinit();
 
-        const ship_id: u8 = if (state.current_save) |sv| @truncate(sv.current_ship_id) else 0;
-        if (options_scene_mod.LoadedScene.load(
+        // Open optional Righteous Fire secondary packs (OPTSHPS2.PAK / OPTPALS2.PAK, IDs >= 300)
+        var optshps2_pak: ?pak.PakFile = null;
+        if (state.tre_index.findEntry(room_assets.OPTSHPS2_PAK)) |e2| {
+            if (tre.extractFileData(state.tre_data, e2.offset, e2.size)) |d2| {
+                optshps2_pak = pak.parse(state.allocator, d2) catch null;
+            } else |_| {}
+        }
+        defer if (optshps2_pak) |*p2| p2.deinit();
+
+        var optpals2_pak: ?pak.PakFile = null;
+        if (state.tre_index.findEntry(room_assets.OPTPALS2_PAK)) |e2| {
+            if (tre.extractFileData(state.tre_data, e2.offset, e2.size)) |d2| {
+                optpals2_pak = pak.parse(state.allocator, d2) catch null;
+            } else |_| {}
+        }
+        defer if (optpals2_pak) |*p2| p2.deinit();
+
+        const ship_id: u8 = if (state.current_save) |sv| @truncate(sv.current_ship_id) else @truncate(state.edition.startingShipId());
+        if (options_scene_mod.LoadedScene.loadWithSecondary(
             state.allocator,
             opt_archive,
-            &optshps_pak,
-            &optpals_pak,
+            .{ .primary = &optshps_pak, .secondary = if (optshps2_pak) |*p2| p2 else null },
+            .{ .primary = &optpals_pak, .secondary = if (optpals2_pak) |*p2| p2 else null },
             scn,
             ship_id,
         )) |loaded| {
@@ -435,8 +459,8 @@ fn update(state_ptr: *anyopaque) void {
     const state: *GameState = @ptrCast(@alignCast(state_ptr));
     state.frame_count += 1;
 
-    // Hide OS cursor while landed so only the authentic PNT.SHP crosshair is visible
-    if (state.state_machine.state == .landed) {
+    // Hide OS cursor while landed or in the edition launcher so only the PNT.SHP crosshair shows
+    if (state.state_machine.state == .landed or state.state_machine.state == .edition_select) {
         if (privateer.sdl.raw.SDL_CursorVisible()) {
             _ = privateer.sdl.raw.SDL_HideCursor();
         }
@@ -447,6 +471,7 @@ fn update(state_ptr: *anyopaque) void {
     }
 
     switch (state.state_machine.state) {
+        .edition_select => updateEditionSelect(state),
         .intro_movie => updateIntroMovie(state),
         .title => updateTitle(state),
         .registration => updateRegistration(state),
@@ -458,6 +483,192 @@ fn update(state_ptr: *anyopaque) void {
     }
 }
 
+/// Start the active edition's opening movie (from `GFMIDGAM.IFF` -> `OPENING.PAK`)
+/// and transition into `.intro_movie`, or directly to `.title` if disabled/unavailable.
+fn startOpeningMovie(state: *GameState) void {
+    if (state.movie_player) |*mp| {
+        mp.deinit();
+        state.movie_player = null;
+    }
+
+    if (state.play_movie) load_opening: {
+        const gfmidgam_entry = state.tre_index.findEntry("GFMIDGAM.IFF") orelse break :load_opening;
+        const gfmidgam_data = tre.extractFileData(state.tre_data, gfmidgam_entry.offset, gfmidgam_entry.size) catch break :load_opening;
+        var midgame_table = opening_mod.parseMidgameTable(state.allocator, gfmidgam_data) catch break :load_opening;
+        defer midgame_table.deinit();
+
+        const opening_filename = midgame_table.getOpeningFilename() orelse break :load_opening;
+        const opening_entry = state.tre_index.findEntry(opening_filename) orelse break :load_opening;
+        const opening_data = tre.extractFileData(state.tre_data, opening_entry.offset, opening_entry.size) catch break :load_opening;
+
+        const sequence = opening_mod.parsePlaylist(state.allocator, opening_data) catch break :load_opening;
+        std.debug.print("Opening sequence loaded for {s} ({d} scenes)\n", .{
+            state.edition.displayName(),
+            sequence.sceneCount(),
+        });
+
+        state.movie_player = movie_player_mod.MoviePlayer.init(
+            state.allocator,
+            sequence,
+            state.tre_data,
+            &state.tre_index,
+            &state.fb,
+        );
+        state.movie_player.?.initAudio();
+        state.state_machine.transition(.intro_movie) catch {
+            state.state_machine = .{ .state = .intro_movie, .current_room = null, .current_scene = null };
+        };
+        return;
+    }
+
+    state.state_machine.transition(.title) catch {
+        state.state_machine = .{ .state = .title, .current_room = null, .current_scene = null };
+    };
+    state.title_fade_frame = 0;
+}
+
+/// Mount a different TRE archive (`PRIV.TRE` or `RF.TRE`) from the already-loaded ISO
+/// and reload edition-specific databases (`GAMEFLOW.IFF`, `OPTIONS.IFF`, `BASES.IFF`, `PCMAIN.PAL`).
+fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
+    if (chosen == state.edition) return;
+
+    const tre_info = try iso9660.findFile(state.allocator, state.game_dat, state.pvd, chosen.treFilename());
+    const new_tre_data = try iso9660.readFileData(state.game_dat, tre_info.lba, tre_info.size);
+    var new_tre_index = try tre.TreIndex.build(state.allocator, new_tre_data);
+    errdefer new_tre_index.deinit();
+
+    // Load new GAMEFLOW.IFF
+    var new_gameflow: scene_mod.GameFlow = .{ .rooms = &.{}, .allocator = state.allocator };
+    if (new_tre_index.findEntry("GAMEFLOW.IFF")) |gf_entry| {
+        const gf_data = try tre.extractFileData(new_tre_data, gf_entry.offset, gf_entry.size);
+        new_gameflow = try scene_mod.parseGameFlow(state.allocator, gf_data);
+    }
+    errdefer new_gameflow.deinit();
+
+    // Load new OPTIONS.IFF
+    var new_options: ?options_scene_mod.OptionsArchive = null;
+    if (new_tre_index.findEntry(room_assets.OPTIONS_IFF)) |opt_entry| {
+        if (tre.extractFileData(new_tre_data, opt_entry.offset, opt_entry.size)) |od| {
+            new_options = options_scene_mod.OptionsArchive.parse(state.allocator, od) catch null;
+        } else |_| {}
+    }
+    errdefer if (new_options) |*oa| oa.deinit();
+
+    // Load new BASES.IFF
+    var new_bases: ?bases_mod.BaseRegistry = null;
+    if (new_tre_index.findEntry("BASES.IFF")) |b_entry| {
+        if (tre.extractFileData(new_tre_data, b_entry.offset, b_entry.size)) |bd| {
+            new_bases = bases_mod.parseBases(state.allocator, bd) catch null;
+        } else |_| {}
+    }
+    errdefer if (new_bases) |*br| br.deinit();
+
+    // Free active TRE-dependent state and swap in the chosen edition
+    if (state.movie_player) |*mp| {
+        mp.deinit();
+        state.movie_player = null;
+    }
+    if (state.loaded_scene) |*ls| {
+        ls.deinit();
+        state.loaded_scene = null;
+    }
+    if (state.exchange_ui) |*ex| {
+        ex.deinit();
+        state.exchange_ui = null;
+    }
+    if (state.mission_ui) |*mu| {
+        mu.deinit();
+        state.mission_ui = null;
+    }
+    if (state.options_archive) |*oa| oa.deinit();
+    if (state.base_registry) |*br| br.deinit();
+    state.gameflow.deinit();
+    state.tre_index.deinit();
+
+    state.edition = chosen;
+    state.tre_data = new_tre_data;
+    state.tre_index = new_tre_index;
+    state.gameflow = new_gameflow;
+    state.options_archive = new_options;
+    state.base_registry = new_bases;
+    state.player_credits = chosen.startingCredits();
+    state.player_cargo = tractor_cargo_mod.CargoHold.init(chosen.startingCargoCapacity());
+    state.active_mission_count = 0;
+
+    if (state.tre_index.findEntry("PCMAIN.PAL")) |pal_entry| {
+        if (tre.extractFileData(state.tre_data, pal_entry.offset, pal_entry.size)) |pd| {
+            if (pal.parse(pd)) |p| {
+                state.palette = p;
+                state.main_palette = p;
+            } else |_| {}
+        } else |_| {}
+    }
+
+    const title_z: [:0]const u8 = switch (chosen) {
+        .privateer => "Wing Commander: Privateer",
+        .righteous_fire => "Wing Commander: Privateer - Righteous Fire",
+    };
+    _ = privateer.sdl.raw.SDL_SetWindowTitle(state.window.sdl_window, title_z.ptr);
+    std.debug.print("Mounted {s} ({s}, {d} TRE entries)\n", .{
+        chosen.displayName(),
+        chosen.treFilename(),
+        state.tre_index.count(),
+    });
+}
+
+fn updateEditionSelect(state: *GameState) void {
+    const fb_pos = windowToFb(state.window, state.window.mouse_x, state.window.mouse_y, state.viewport_mode);
+    state.edition_selector.updateHover(fb_pos.x, fb_pos.y);
+
+    var result: edition_selector_mod.SelectionResult = .none;
+    for (state.window.keyEvents()) |ev| {
+        result = state.edition_selector.handleKey(ev.key);
+        if (result != .none) break;
+    }
+    if (result == .none and state.window.mouse_clicked) {
+        result = state.edition_selector.handleClick(fb_pos.x, fb_pos.y);
+    }
+
+    if (result == .exit) {
+        state.window.quit_requested = true;
+        return;
+    }
+    if (edition_selector_mod.EditionSelector.toEdition(result)) |chosen| {
+        switchEdition(state, chosen) catch |err| {
+            std.debug.print("Failed to mount {s}: {}\n", .{ chosen.displayName(), err });
+            return;
+        };
+        startOpeningMovie(state);
+        return;
+    }
+
+    const pal_ptr = if (state.title_palette) |*tp| tp else &state.palette;
+    const title_font: ?*const text_mod.Font = if (state.opt_font) |*f| f else null;
+    const body_font: ?*const text_mod.Font = if (state.conv_font) |*f| f else if (state.comm_font) |*f| f else null;
+    const sub_font: ?*const text_mod.Font = if (state.comm_font) |*f| f else body_font;
+    const hovered = edition_selector_mod.EditionSelector.hitTestRow(fb_pos.x, fb_pos.y) != null;
+    const cursor = if (hovered) state.cursor_hover orelse state.cursor_idle else state.cursor_idle orelse state.cursor_hover;
+
+    state.edition_selector.render(
+        &state.fb,
+        pal_ptr,
+        state.title_bg,
+        title_font,
+        body_font,
+        sub_font,
+        cursor,
+        fb_pos.x,
+        fb_pos.y,
+    );
+    state.fb.applyPalette(pal_ptr);
+    state.fb.presentWithMode(
+        state.renderer,
+        @intCast(state.window.width),
+        @intCast(state.window.height),
+        state.viewport_mode,
+    );
+}
+
 fn updateIntroMovie(state: *GameState) void {
     var mp = &(state.movie_player orelse {
         // No movie player — skip to title
@@ -466,8 +677,12 @@ fn updateIntroMovie(state: *GameState) void {
         return;
     });
 
-    // Escape key skips the intro
-    if (state.window.key_pressed == privateer.sdl.raw.SDLK_ESCAPE) {
+    // Escape, Space, Enter, or mouse click skips the intro movie
+    if (state.window.key_pressed == privateer.sdl.raw.SDLK_ESCAPE or
+        state.window.key_pressed == privateer.sdl.raw.SDLK_SPACE or
+        state.window.key_pressed == privateer.sdl.raw.SDLK_RETURN or
+        state.window.mouse_clicked)
+    {
         mp.skip();
     }
 
@@ -582,8 +797,8 @@ fn updateTitle(state: *GameState) void {
         .load_game => {
             state.state_machine.transition(.loading) catch return;
             state.state_machine.transition(.landed) catch return;
-            if (state.gameflow.rooms.len > 0) {
-                const room = state.gameflow.rooms[0];
+            const start_base = state.edition.startingBase();
+            if (state.gameflow.findRoom(start_base) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
                 if (room.initialSceneId()) |entry_scene| {
                     loadLandingScene(state, room.info, entry_scene);
                 }
@@ -649,18 +864,18 @@ fn updateRegistration(state: *GameState) void {
 }
 
 fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTerminal) void {
-    // Initialize new game save data with registered name/callsign
+    // Initialize new game save data with registered name/callsign and edition defaults
     var save = save_game_mod.SaveGameData{};
     save.setPlayerName(qt.getName());
     save.setPlayerCallsign(qt.getCallsign());
-    save.credits = 10000; // Starting credits
-    save.current_ship_id = 0; // Tarsus
-    save.current_system = 0; // Troy system
-    save.current_base = 0; // Achilles
+    save.credits = state.edition.startingCredits();
+    save.current_ship_id = state.edition.startingShipId();
+    save.current_system = if (state.edition == .righteous_fire) 1 else 0;
+    save.current_base = state.edition.startingBase();
     save.state = .landed;
     state.current_save = save;
     state.player_credits = save.credits;
-    state.player_cargo = tractor_cargo_mod.CargoHold.init(20); // Tarsus base cargo capacity
+    state.player_cargo = tractor_cargo_mod.CargoHold.init(state.edition.startingCargoCapacity());
     state.active_mission_count = 0;
 
     state.quine_terminal = null;
@@ -671,8 +886,12 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
             loadLandingScene(state, room.info, entry_scene);
         }
     }
-    std.debug.print("New game started: name=\"{s}\" callsign=\"{s}\"\n", .{
-        save.getPlayerName(), save.getPlayerCallsign(),
+    std.debug.print("New game started ({s}): name=\"{s}\" callsign=\"{s}\" base={d} ship={d}\n", .{
+        state.edition.displayName(),
+        save.getPlayerName(),
+        save.getPlayerCallsign(),
+        save.current_base,
+        save.current_ship_id,
     });
 }
 
@@ -1157,24 +1376,42 @@ fn initGameState(
     win: *privateer.window.Window,
     play_movie: bool,
 ) !*GameState {
-    // Build path to GAME.DAT
-    const dat_path = try std.fmt.allocPrint(allocator, "{s}" ++ std.fs.path.sep_str ++ "GAME.DAT", .{cfg.data_dir});
-    defer allocator.free(dat_path);
+    // Locate GAME.bin (Privateer + Righteous Fire) or GAME.DAT (Privateer only)
+    const iso_path = try config_mod.findGameIso(io, allocator, cfg.data_dir);
+    defer allocator.free(iso_path);
 
-    std.debug.print("Loading {s}...\n", .{dat_path});
+    std.debug.print("Loading {s}...\n", .{iso_path});
 
-    // Load GAME.DAT
-    const game_dat = try std.Io.Dir.cwd().readFileAlloc(io, dat_path, allocator, .unlimited);
+    const game_dat = try config_mod.readFileAuto(io, allocator, iso_path);
     errdefer allocator.free(game_dat);
 
-    std.debug.print("GAME.DAT loaded ({d} bytes)\n", .{game_dat.len});
+    std.debug.print("ISO image loaded ({d} bytes)\n", .{game_dat.len});
 
-    // Extract PRIV.TRE from the ISO image
+    // Probe ISO for PRIV.TRE and RF.TRE
     const pvd = try iso9660.readPvd(game_dat);
-    const tre_info = try iso9660.findFile(allocator, game_dat, pvd, "PRIV.TRE");
+    const available = config_mod.detectEditions(allocator, game_dat, pvd);
+    if (!available.has_privateer and !available.has_righteous_fire) {
+        return error.FileNotFound;
+    }
+
+    // Decide initial edition and whether to show the launch-time edition selector
+    const show_selector = available.hasBoth() and cfg.edition == null;
+    const initial_edition: config_mod.GameEdition = blk: {
+        if (cfg.edition) |requested| {
+            if (available.contains(requested)) break :blk requested;
+            std.debug.print("Warning: requested edition {s} not found in ISO, falling back\n", .{requested.displayName()});
+        }
+        break :blk if (available.has_privateer) .privateer else .righteous_fire;
+    };
+
+    const tre_info = try iso9660.findFile(allocator, game_dat, pvd, initial_edition.treFilename());
     const tre_data = try iso9660.readFileData(game_dat, tre_info.lba, tre_info.size);
 
-    std.debug.print("PRIV.TRE found ({d} bytes)\n", .{tre_data.len});
+    std.debug.print("{s} found ({d} bytes; RF available={})\n", .{
+        initial_edition.treFilename(),
+        tre_data.len,
+        available.has_righteous_fire,
+    });
 
     // Build TRE index for fast lookups
     var tre_index = try tre.TreIndex.build(allocator, tre_data);
@@ -1367,6 +1604,11 @@ fn initGameState(
     state.* = .{
         .allocator = allocator,
         .game_dat = game_dat,
+        .pvd = pvd,
+        .available_editions = available,
+        .edition = initial_edition,
+        .play_movie = play_movie,
+        .edition_selector = edition_selector_mod.EditionSelector.init(),
         .tre_data = tre_data,
         .tre_index = tre_index,
         .fb = fb,
@@ -1392,8 +1634,8 @@ fn initGameState(
         .cursor_idle = cursor_idle,
         .takeoff_seq = null,
         .space_flight = null,
-        .player_credits = 10000,
-        .player_cargo = tractor_cargo_mod.CargoHold.init(20),
+        .player_credits = initial_edition.startingCredits(),
+        .player_cargo = tractor_cargo_mod.CargoHold.init(initial_edition.startingCargoCapacity()),
         .current_bg = null,
         .current_overlays = &.{},
         .click_regions = &.{},
@@ -1409,30 +1651,16 @@ fn initGameState(
         .frame_count = 0,
     };
 
-    // Load opening sequence for intro movie (all 12 sequential scenes from OPENING.PAK)
-    load_opening: {
-        if (!play_movie) break :load_opening;
-        const gfmidgam_entry = state.tre_index.findEntry("GFMIDGAM.IFF") orelse break :load_opening;
-        const gfmidgam_data = tre.extractFileData(state.tre_data, gfmidgam_entry.offset, gfmidgam_entry.size) catch break :load_opening;
-        var midgame_table = opening_mod.parseMidgameTable(allocator, gfmidgam_data) catch break :load_opening;
-        defer midgame_table.deinit();
-
-        const opening_filename = midgame_table.getOpeningFilename() orelse break :load_opening;
-        const opening_entry = state.tre_index.findEntry(opening_filename) orelse break :load_opening;
-        const opening_data = tre.extractFileData(state.tre_data, opening_entry.offset, opening_entry.size) catch break :load_opening;
-
-        const sequence = opening_mod.parsePlaylist(allocator, opening_data) catch break :load_opening;
-        std.debug.print("Opening sequence loaded ({d} scenes)\n", .{sequence.sceneCount()});
-
-        state.movie_player = movie_player_mod.MoviePlayer.init(
-            allocator,
-            sequence,
-            state.tre_data,
-            &state.tre_index,
-            &state.fb,
-        );
-        state.movie_player.?.initAudio();
-        state.state_machine = .{ .state = .intro_movie, .current_room = null, .current_scene = null };
+    if (show_selector) {
+        // Both PRIV.TRE and RF.TRE are present — let the player pick an edition first.
+        state.state_machine = .{ .state = .edition_select, .current_room = null, .current_scene = null };
+    } else {
+        const title_z: [:0]const u8 = switch (initial_edition) {
+            .privateer => "Wing Commander: Privateer",
+            .righteous_fire => "Wing Commander: Privateer - Righteous Fire",
+        };
+        _ = privateer.sdl.raw.SDL_SetWindowTitle(win.sdl_window, title_z.ptr);
+        startOpeningMovie(state);
     }
 
     return state;
@@ -1486,10 +1714,10 @@ pub fn main(init: std.process.Init) !void {
     };
     defer win.destroy();
 
-    // Initialize game state (loads GAME.DAT, PRIV.TRE, palettes, scenes)
+    // Initialize game state (loads GAME.bin / GAME.DAT, PRIV.TRE / RF.TRE, palettes, scenes)
     var state = initGameState(allocator, io, &cfg, &win, play_movie) catch |err| {
         std.debug.print("Failed to load game data: {}\n", .{err});
-        std.debug.print("Make sure GAME.DAT is in your data directory: {s}\n", .{cfg.data_dir});
+        std.debug.print("Make sure GAME.bin or GAME.DAT is in your data directory: {s}\n", .{cfg.data_dir});
         std.debug.print("Set PRIVATEER_DATA environment variable or edit privateer.json\n", .{});
         return err;
     };

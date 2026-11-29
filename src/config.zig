@@ -9,13 +9,182 @@
 //!   4. Built-in defaults
 
 const std = @import("std");
+const builtin = @import("builtin");
 const viewport = @import("render/viewport.zig");
 const upscale_mod = @import("render/upscale.zig");
 const window_mod = @import("render/window.zig");
 const joystick_mod = @import("input/joystick.zig");
+const iso9660 = @import("formats/iso9660.zig");
 
 /// Config file name.
 pub const CONFIG_FILE = "privateer.json";
+
+/// Default EA App / Origin installation DATA folder on Windows.
+pub const EA_DEFAULT_WINDOWS_DATA_DIR = "C:\\Program Files\\EA Games\\Wing Commander Privateer\\DATA";
+
+/// Playable game edition inside the ISO image (`PRIV.TRE` vs `RF.TRE`).
+pub const GameEdition = enum {
+    privateer,
+    righteous_fire,
+
+    pub fn treFilename(self: GameEdition) []const u8 {
+        return switch (self) {
+            .privateer => "PRIV.TRE",
+            .righteous_fire => "RF.TRE",
+        };
+    }
+
+    pub fn displayName(self: GameEdition) []const u8 {
+        return switch (self) {
+            .privateer => "Wing Commander: Privateer",
+            .righteous_fire => "Privateer: Righteous Fire",
+        };
+    }
+
+    /// Initial base room ID for a New Game (`INITCFG.PAK` = 0 Achilles, `INITRF.PAK` = 18 Jolson).
+    pub fn startingBase(self: GameEdition) u8 {
+        return switch (self) {
+            .privateer => 0,
+            .righteous_fire => 18,
+        };
+    }
+
+    /// Initial ship ID for a New Game (`0` = Tarsus, `2` = Centurion).
+    pub fn startingShipId(self: GameEdition) u16 {
+        return switch (self) {
+            .privateer => 0,
+            .righteous_fire => 2,
+        };
+    }
+
+    /// Initial credits for a New Game (`10000` in INITRF.PAK; matching engine default).
+    pub fn startingCredits(self: GameEdition) i32 {
+        return switch (self) {
+            .privateer => 10000,
+            .righteous_fire => 10000,
+        };
+    }
+
+    /// Initial cargo capacity for the starter ship.
+    pub fn startingCargoCapacity(self: GameEdition) u16 {
+        return switch (self) {
+            .privateer => 20, // Tarsus
+            .righteous_fire => 50, // Centurion
+        };
+    }
+
+    /// Parse a CLI edition name (`privateer`, `priv`, `rf`, `righteous-fire`, etc.).
+    pub fn parseCli(name: []const u8) ?GameEdition {
+        if (std.ascii.eqlIgnoreCase(name, "privateer") or
+            std.ascii.eqlIgnoreCase(name, "priv") or
+            std.ascii.eqlIgnoreCase(name, "original") or
+            std.ascii.eqlIgnoreCase(name, "orig"))
+        {
+            return .privateer;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "rf") or
+            std.ascii.eqlIgnoreCase(name, "righteous-fire") or
+            std.ascii.eqlIgnoreCase(name, "righteous_fire") or
+            std.ascii.eqlIgnoreCase(name, "righteousfire"))
+        {
+            return .righteous_fire;
+        }
+        return null;
+    }
+};
+
+/// Which game editions are present inside the loaded ISO image.
+pub const AvailableEditions = struct {
+    has_privateer: bool = false,
+    has_righteous_fire: bool = false,
+
+    pub fn hasBoth(self: AvailableEditions) bool {
+        return self.has_privateer and self.has_righteous_fire;
+    }
+
+    pub fn singleEdition(self: AvailableEditions) ?GameEdition {
+        if (self.has_privateer and !self.has_righteous_fire) return .privateer;
+        if (self.has_righteous_fire and !self.has_privateer) return .righteous_fire;
+        return null;
+    }
+
+    pub fn contains(self: AvailableEditions, ed: GameEdition) bool {
+        return switch (ed) {
+            .privateer => self.has_privateer,
+            .righteous_fire => self.has_righteous_fire,
+        };
+    }
+};
+
+/// Probe an ISO 9660 image for `PRIV.TRE` and `RF.TRE`.
+pub fn detectEditions(allocator: std.mem.Allocator, iso_data: []const u8, pvd: iso9660.PrimaryVolumeDescriptor) AvailableEditions {
+    const has_priv = if (iso9660.findFile(allocator, iso_data, pvd, "PRIV.TRE")) |_| true else |_| false;
+    const has_rf = if (iso9660.findFile(allocator, iso_data, pvd, "RF.TRE")) |_| true else |_| false;
+    return .{
+        .has_privateer = has_priv,
+        .has_righteous_fire = has_rf,
+    };
+}
+
+fn fileExists(io: std.Io, path: []const u8) bool {
+    if (std.fs.path.isAbsolute(path)) {
+        std.Io.Dir.accessAbsolute(io, path, .{}) catch return false;
+        return true;
+    }
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
+/// Locate the game ISO image (`GAME.bin` preferred over `GAME.DAT`).
+/// Search order:
+///   1. `<data_dir>/GAME.bin`, `<data_dir>/GAME.DAT`
+///   2. `./GAME.bin`, `./GAME.DAT` (if `data_dir` is not `.`)
+///   3. On Windows: EA's default install folder (`C:\Program Files\EA Games\Wing Commander Privateer\DATA`)
+/// Caller owns the returned path slice.
+pub fn findGameIso(io: std.Io, allocator: std.mem.Allocator, data_dir: []const u8) ![]u8 {
+    const filenames = [_][]const u8{ "GAME.bin", "GAME.DAT" };
+
+    // 1. Configured data_dir
+    for (filenames) |fname| {
+        const candidate = try std.fs.path.join(allocator, &.{ data_dir, fname });
+        if (fileExists(io, candidate)) return candidate;
+        allocator.free(candidate);
+    }
+
+    // 2. Current working directory (if different from data_dir)
+    if (!std.mem.eql(u8, data_dir, ".")) {
+        for (filenames) |fname| {
+            const candidate = try allocator.dupe(u8, fname);
+            if (fileExists(io, candidate)) return candidate;
+            allocator.free(candidate);
+        }
+    }
+
+    // 3. Windows EA App default installation fallback
+    if (builtin.os.tag == .windows) {
+        for (filenames) |fname| {
+            const candidate = try std.fs.path.join(allocator, &.{ EA_DEFAULT_WINDOWS_DATA_DIR, fname });
+            if (fileExists(io, candidate)) return candidate;
+            allocator.free(candidate);
+        }
+    }
+
+    return error.FileNotFound;
+}
+
+/// Read an entire file from either a relative or absolute path.
+pub fn readFileAuto(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) {
+        const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+        defer file.close(io);
+        const stat = try file.stat(io);
+        const buf = try allocator.alloc(u8, @intCast(stat.size));
+        errdefer allocator.free(buf);
+        const n = try file.readPositionalAll(io, buf, 0);
+        return buf[0..n];
+    }
+    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
+}
 
 /// User-configurable settings (graphics, audio, input).
 /// Kept flat for simplicity — the JSON file uses nested sections but the
@@ -70,7 +239,6 @@ const path_defaults = .{
 /// On macOS, detect if running inside a .app bundle and resolve the
 /// Resources directory path.  Returns null when not in a bundle.
 pub fn detectBundleResourcesDir(io: std.Io, allocator: std.mem.Allocator) ?[]const u8 {
-    const builtin = @import("builtin");
     if (builtin.os.tag != .macos) return null;
 
     // The executable lives at Privateer.app/Contents/MacOS/privateer.
@@ -117,12 +285,14 @@ pub fn applyBundleOverride(io: std.Io, config: *Config) void {
 
 /// Full application configuration: paths + user settings.
 pub const Config = struct {
-    /// Path to the directory containing GAME.DAT.
+    /// Path to the directory containing GAME.bin / GAME.DAT.
     data_dir: []const u8,
     /// Path to the mod directory for file overrides.
     mod_dir: []const u8,
     /// Path to the output directory for saves and extracted assets.
     output_dir: []const u8,
+    /// Optional explicit game edition requested via CLI (`--edition` / `--rf`).
+    edition: ?GameEdition = null,
     /// User-configurable settings.
     settings: Settings,
 
@@ -296,12 +466,16 @@ pub fn argSlices(allocator: std.mem.Allocator, argv: []const [:0]const u8) ![]co
 }
 
 /// Apply command-line overrides to an existing config.
-/// Recognized flags: --data-dir, --mod-dir, --output-dir
+/// Recognized flags: --data-dir, --mod-dir, --output-dir, --edition <privateer|rf>, --rf
 pub fn applyArgs(config: *Config, args: []const []const u8) !void {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (i + 1 >= args.len) break;
         const flag = args[i];
+        if (std.mem.eql(u8, flag, "--rf") or std.mem.eql(u8, flag, "--righteous-fire")) {
+            config.edition = .righteous_fire;
+            continue;
+        }
+        if (i + 1 >= args.len) break;
         const value = args[i + 1];
 
         if (std.mem.eql(u8, flag, "--data-dir")) {
@@ -315,6 +489,11 @@ pub fn applyArgs(config: *Config, args: []const []const u8) !void {
         } else if (std.mem.eql(u8, flag, "--output-dir")) {
             config.allocator.free(config.output_dir);
             config.output_dir = try config.allocator.dupe(u8, value);
+            i += 1;
+        } else if (std.mem.eql(u8, flag, "--edition")) {
+            if (GameEdition.parseCli(value)) |ed| {
+                config.edition = ed;
+            }
             i += 1;
         }
     }
@@ -685,4 +864,34 @@ test "resolveForCli applies multiple CLI overrides" {
     try testing.expectEqualStrings("/my/out", cfg.output_dir);
     // mod_dir unchanged from config file / default
     try testing.expect(cfg.mod_dir.len > 0);
+}
+
+test "GameEdition CLI parsing and defaults" {
+    try testing.expectEqual(@as(?GameEdition, .privateer), GameEdition.parseCli("privateer"));
+    try testing.expectEqual(@as(?GameEdition, .privateer), GameEdition.parseCli("PRIV"));
+    try testing.expectEqual(@as(?GameEdition, .righteous_fire), GameEdition.parseCli("rf"));
+    try testing.expectEqual(@as(?GameEdition, .righteous_fire), GameEdition.parseCli("Righteous-Fire"));
+    try testing.expectEqual(@as(?GameEdition, null), GameEdition.parseCli("unknown"));
+
+    try testing.expectEqualStrings("PRIV.TRE", GameEdition.privateer.treFilename());
+    try testing.expectEqualStrings("RF.TRE", GameEdition.righteous_fire.treFilename());
+    try testing.expectEqual(@as(u8, 0), GameEdition.privateer.startingBase());
+    try testing.expectEqual(@as(u8, 18), GameEdition.righteous_fire.startingBase());
+    try testing.expectEqual(@as(u16, 0), GameEdition.privateer.startingShipId());
+    try testing.expectEqual(@as(u16, 2), GameEdition.righteous_fire.startingShipId());
+}
+
+test "applyArgs supports --edition and --rf flags" {
+    const allocator = testing.allocator;
+    var cfg = try parseJson(allocator, "{}");
+    defer cfg.deinit();
+    try testing.expectEqual(@as(?GameEdition, null), cfg.edition);
+
+    const rf_args = [_][]const u8{"--rf"};
+    try applyArgs(&cfg, &rf_args);
+    try testing.expectEqual(@as(?GameEdition, .righteous_fire), cfg.edition);
+
+    const priv_args = [_][]const u8{ "--edition", "privateer" };
+    try applyArgs(&cfg, &priv_args);
+    try testing.expectEqual(@as(?GameEdition, .privateer), cfg.edition);
 }

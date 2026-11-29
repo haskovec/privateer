@@ -24,12 +24,21 @@
 //! | LTOBASES.PAK | `..\..\DATA\MIDGAMES\LTOBASES.PAK` | 10 landing transition sprites |
 
 /// TRE path for the main scene sprite PAK file.
-/// Contains 226 L1 entries referenced by OPTIONS.IFF FORM:BACK SHAP chunks.
+/// Contains 226 L1 entries referenced by OPTIONS.IFF FORM:BACK SHAP chunks (IDs 0..299).
 pub const OPTSHPS_PAK = "OPTSHPS.PAK";
 
+/// TRE path for Righteous Fire's secondary scene sprite PAK file (IDs >= 300).
+pub const OPTSHPS2_PAK = "OPTSHPS2.PAK";
+
 /// TRE path for the scene palette PAK file.
-/// Contains 42 L1 entries referenced by OPTIONS.IFF FORM:BACK PALT chunks.
+/// Contains 42 L1 entries referenced by OPTIONS.IFF FORM:BACK PALT chunks (IDs 0..299).
 pub const OPTPALS_PAK = "OPTPALS.PAK";
+
+/// TRE path for Righteous Fire's secondary scene palette PAK file (IDs >= 300).
+pub const OPTPALS2_PAK = "OPTPALS2.PAK";
+
+/// Resource ID offset where OPTIONS.IFF switches from OPTSHPS/OPTPALS to OPTSHPS2/OPTPALS2.
+pub const SECONDARY_PAK_OFFSET: u16 = 300;
 
 /// TRE path for the scene layout/animation/hotspot database.
 pub const OPTIONS_IFF = "OPTIONS.IFF";

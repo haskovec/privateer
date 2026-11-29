@@ -44,6 +44,7 @@ pub const MusicState = enum {
 /// or animations, the current track keeps playing).
 pub fn musicForGameState(state: game_state.State) ?MusicState {
     return switch (state) {
+        .edition_select => null,
         .intro_movie => null,
         .title => .opening,
         .loading => null,

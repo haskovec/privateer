@@ -33,6 +33,7 @@
 const std = @import("std");
 const iff = @import("../formats/iff.zig");
 const pak = @import("../formats/pak.zig");
+const room_assets = @import("room_assets.zig");
 const pal = @import("../formats/pal.zig");
 const sprite_mod = @import("../formats/sprite.zig");
 const scene_renderer = @import("../render/scene_renderer.zig");
@@ -378,6 +379,26 @@ pub const AnimatedLayer = struct {
     }
 };
 
+/// Paired primary/secondary PAK lookup matching PRCD.EXE's Righteous Fire extension:
+/// IDs `< 300` index into `OPTSHPS.PAK` / `OPTPALS.PAK`, while IDs `>= 300` index
+/// into `OPTSHPS2.PAK[id - 300]` / `OPTPALS2.PAK[id - 300]`.
+pub const PakPair = struct {
+    primary: *const pak.PakFile,
+    secondary: ?*const pak.PakFile = null,
+
+    pub fn getResource(self: PakPair, id: u16) ?[]const u8 {
+        if (id >= room_assets.SECONDARY_PAK_OFFSET) {
+            const sec = self.secondary orelse return null;
+            const sec_idx: usize = @intCast(id - room_assets.SECONDARY_PAK_OFFSET);
+            if (sec_idx >= sec.resourceCount()) return null;
+            return sec.getResource(sec_idx) catch null;
+        }
+        const pri_idx: usize = @intCast(id);
+        if (pri_idx >= self.primary.resourceCount()) return null;
+        return self.primary.getResource(pri_idx) catch null;
+    }
+};
+
 /// A fully loaded, animated base scene ready for rendering and hit-testing.
 pub const LoadedScene = struct {
     /// 60fps render frames per animation tick (~12 Hz, matching DOS Privateer base pace).
@@ -414,10 +435,29 @@ pub const LoadedScene = struct {
         gf_scene: scene_mod.Scene,
         player_ship_id: u8,
     ) Error!LoadedScene {
+        return loadWithSecondary(
+            allocator,
+            options,
+            .{ .primary = optshps_pak, .secondary = null },
+            .{ .primary = optpals_pak, .secondary = null },
+            gf_scene,
+            player_ship_id,
+        );
+    }
+
+    /// Load a scene supporting optional Righteous Fire secondary packs (`OPTSHPS2.PAK` / `OPTPALS2.PAK`).
+    pub fn loadWithSecondary(
+        allocator: std.mem.Allocator,
+        options: OptionsArchive,
+        optshps: PakPair,
+        optpals: PakPair,
+        gf_scene: scene_mod.Scene,
+        player_ship_id: u8,
+    ) Error!LoadedScene {
         var def = try options.parseScene(allocator, gf_scene.info);
         defer def.deinit();
 
-        // 1. Decode all FORM:BACK layers from OPTSHPS.PAK
+        // 1. Decode all FORM:BACK layers from OPTSHPS.PAK / OPTSHPS2.PAK
         var layers: std.ArrayListUnmanaged(AnimatedLayer) = .empty;
         errdefer {
             for (layers.items) |*l| l.deinit();
@@ -425,8 +465,7 @@ pub const LoadedScene = struct {
         }
 
         for (def.back_shapes) |bshape| {
-            if (bshape.resource_id >= optshps_pak.resourceCount()) continue;
-            const res = optshps_pak.getResource(bshape.resource_id) catch continue;
+            const res = optshps.getResource(bshape.resource_id) orelse continue;
             var pack = scene_renderer.parseScenePack(allocator, res) catch continue;
             defer pack.deinit();
 
@@ -485,15 +524,13 @@ pub const LoadedScene = struct {
             s.deinit();
         };
 
-        // 3. Load palette from OPTPALS.PAK[palette_id]
+        // 3. Load palette from OPTPALS.PAK / OPTPALS2.PAK
         var palette: ?pal.Palette = null;
         if (def.palette_id) |pid| {
-            if (pid < optpals_pak.resourceCount()) {
-                if (optpals_pak.getResource(pid)) |pal_res| {
-                    if (pal_res.len == pal.PAL_FILE_SIZE) {
-                        palette = pal.parse(pal_res) catch null;
-                    }
-                } else |_| {}
+            if (optpals.getResource(pid)) |pal_res| {
+                if (pal_res.len == pal.PAL_FILE_SIZE) {
+                    palette = pal.parse(pal_res) catch null;
+                }
             }
         }
 
@@ -888,4 +925,39 @@ test "ShipOverlay.spriteIndexForShip resolves ship IDs" {
     try std.testing.expectEqual(@as(usize, 2), overlay.spriteIndexForShip(3)); // Galaxy
     try std.testing.expectEqual(@as(usize, 3), overlay.spriteIndexForShip(1)); // Orion
     try std.testing.expectEqual(@as(usize, 0), overlay.spriteIndexForShip(99)); // fallback
+}
+
+test "PakPair resolves < 300 from primary and >= 300 from secondary" {
+    const allocator = std.testing.allocator;
+    // Build two minimal 2-resource PAK buffers
+    // PAK layout: [u32 file_size][u32 off0|0xE0<<24][u32 off1|0xE0<<24][payload0][payload1]
+    const buildPak = struct {
+        fn make(a: []const u8, b: []const u8) [32]u8 {
+            var buf: [32]u8 = @splat(0);
+            const off0: u32 = 12;
+            const off1: u32 = off0 + @as(u32, @intCast(a.len));
+            const total: u32 = off1 + @as(u32, @intCast(b.len));
+            std.mem.writeInt(u32, buf[0..4], total, .little);
+            std.mem.writeInt(u32, buf[4..8], off0 | (@as(u32, 0xE0) << 24), .little);
+            std.mem.writeInt(u32, buf[8..12], off1 | (@as(u32, 0xE0) << 24), .little);
+            @memcpy(buf[off0 .. off0 + a.len], a);
+            @memcpy(buf[off1 .. off1 + b.len], b);
+            return buf;
+        }
+    }.make;
+
+    const pri_buf = buildPak("AAA", "BBB");
+    const sec_buf = buildPak("XXX", "YYY");
+    var pri = try pak.parse(allocator, pri_buf[0..18]);
+    defer pri.deinit();
+    var sec = try pak.parse(allocator, sec_buf[0..18]);
+    defer sec.deinit();
+
+    const pair = PakPair{ .primary = &pri, .secondary = &sec };
+    try std.testing.expectEqualStrings("AAA", pair.getResource(0).?);
+    try std.testing.expectEqualStrings("BBB", pair.getResource(1).?);
+    try std.testing.expect(pair.getResource(2) == null);
+    try std.testing.expectEqualStrings("XXX", pair.getResource(300).?);
+    try std.testing.expectEqualStrings("YYY", pair.getResource(301).?);
+    try std.testing.expect(pair.getResource(302) == null);
 }

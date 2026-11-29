@@ -65,13 +65,17 @@ pub const Room = struct {
 
     /// Return the initial entry scene ID when arriving at this base/room.
     /// In GAMEFLOW.IFF, every FORM:MISS block's EFCT chunk encodes `0x01 <scene_id>`
-    /// (e.g., `01 0F` = scene 15 for Achilles's landing pad). Falls back to the
-    /// first scene in the room if EFCT does not specify a scene transition.
+    /// (e.g., `01 0F` = scene 15 for Achilles's landing pad, `01 2C` = scene 44 for Jolson,
+    /// or `2A 00 01 18` = scene 24 for New Detroit). Falls back to the first scene in the
+    /// room if EFCT does not specify a scene transition.
     pub fn initialSceneId(self: Room) ?u8 {
-        if (self.effect.len >= 2 and self.effect[0] == 0x01) {
-            const target = self.effect[1];
-            for (self.scenes) |scn| {
-                if (scn.info == target) return target;
+        var i: usize = 0;
+        while (i + 1 < self.effect.len) : (i += 2) {
+            if (self.effect[i] == 0x01) {
+                const target = self.effect[i + 1];
+                for (self.scenes) |scn| {
+                    if (scn.info == target) return target;
+                }
             }
         }
         if (self.scenes.len > 0) return self.scenes[0].info;
