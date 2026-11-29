@@ -117,9 +117,10 @@ pub fn resolveRandomCuName(buf: *[16]u8, raw_name: []const u8, base_type: u8) []
         const prefix: []const u8 = switch (base_type) {
             1 => "pbarcu", // Pleasure (e.g. Jolson)
             2 => "drbarcu", // Refinery
-            3 => "dmbarcu", // Mining / HiTech (e.g. Achilles)
+            3 => "dmbarcu", // Mining (e.g. Achilles)
             4 => "dbbarcu", // Agricultural
-            5 => "kbarcu", // Pirate / Military
+            5 => "kbarcu", // Pirate
+            6 => "dzbarcu", // Major hub / Military (New Detroit, New Constantinople, Oxford, Perry)
             else => "dbbarcu",
         };
         return std.fmt.bufPrint(buf, "{s}{c}", .{ prefix, suffix_char }) catch "dbbarcu1";
@@ -228,9 +229,12 @@ pub const FaceCatalog = struct {
     const RAND_POOL = [_][]const u8{ "roman", "salman", "taryn", "sandra", "monte", "tayla", "miggs" };
 
     /// Resolve a PFC speaker name to a `FaceDef` that has actual `STATFACE.PAK` sprites.
+    /// Generic random speakers (`rand_npc` / `random*`) map deterministically into `RAND_POOL`;
+    /// named speakers (including `pc`) require an exact match and never substitute a random NPC.
     pub fn findForSpeaker(self: *const FaceCatalog, speaker: []const u8, variant_seed: usize) ?FaceDef {
-        const lookup: []const u8 = if (std.ascii.eqlIgnoreCase(speaker, "rand_npc") or
-            std.ascii.startsWithIgnoreCase(speaker, "random"))
+        const is_random = std.ascii.eqlIgnoreCase(speaker, "rand_npc") or
+            std.ascii.startsWithIgnoreCase(speaker, "random");
+        const lookup: []const u8 = if (is_random)
             RAND_POOL[variant_seed % RAND_POOL.len]
         else
             speaker;
@@ -240,12 +244,8 @@ pub const FaceCatalog = struct {
                 return f;
             }
         }
-        // Fallback to deterministic pool member with valid sprites
-        for (self.faces) |f| {
-            if (f.head_res != null and std.ascii.eqlIgnoreCase(f.nameSlice(), RAND_POOL[variant_seed % RAND_POOL.len])) {
-                return f;
-            }
-        }
+        if (!is_random) return null;
+
         for (self.faces) |f| {
             if (f.head_res != null) return f;
         }
@@ -336,14 +336,16 @@ pub fn pickBarRumorStem(
     var prng = std.Random.DefaultPrng.init(if (seed == 0) 1 else seed);
     const rand = prng.random();
 
-    // 50% chance base-type-specific rumor (via BASERUMR.IFF), 35% general rumor, 15% plot/series rumor
+    // BASERUMR.IFF maps base types 1..5 (Pleasure, Refinery, Mining, Agricultural, Pirate).
+    // Type 6 hubs (New Detroit, New Constantinople, Oxford, Perry Naval Base) use general/series rumors directly.
+    const has_base_rumors = base_type >= 1 and base_type <= 5;
     const roll = rand.intRangeLessThan(u32, 0, 100);
-    const table_candidates: [3][]const u8 = if (roll < 50)
+    const table_candidates: [3][]const u8 = if (has_base_rumors and roll < 50)
         .{ "BASERUMR.IFF", "GENRUMOR.IFF", "BUZZOFF.IFF" }
     else if (roll < 85)
-        .{ "GENRUMOR.IFF", "BASERUMR.IFF", "BUZZOFF.IFF" }
+        .{ "GENRUMOR.IFF", if (has_base_rumors) "BASERUMR.IFF" else "SERRUM0.IFF", "BUZZOFF.IFF" }
     else
-        .{ "SERRUM0.IFF", "GENRUMOR.IFF", "BASERUMR.IFF" };
+        .{ "SERRUM0.IFF", "GENRUMOR.IFF", "BUZZOFF.IFF" };
 
     for (table_candidates) |table_name| {
         if (resolveStemFromTable(allocator, tre_index, tre_data, table_name, base_type, rand, out_buf)) |stem| {
@@ -367,9 +369,9 @@ fn resolveStemFromTable(
     var table = conversations.parseRumorTable(allocator, raw) catch return null;
     defer table.deinit();
 
-    // BASERUMR.IFF maps base_type (1..5) directly to BASE:<name> redirect
+    // BASERUMR.IFF maps base_type (1..5) directly to BASE:<name> redirect; return null if unmapped
     const chosen: conversations.ConvReference = if (std.ascii.eqlIgnoreCase(table_filename, "BASERUMR.IFF"))
-        table.get(@as(usize, base_type)) orelse (rumors.selectFromTable(&table, rand) orelse return null)
+        table.get(@as(usize, base_type)) orelse return null
     else
         rumors.selectFromTable(&table, rand) orelse return null;
 
@@ -619,6 +621,7 @@ pub const ConversationScene = struct {
             self.allocator.free(self.mouth_frames);
             self.mouth_frames = &.{};
         }
+        self.active_face = null;
         self.loaded_speaker_len = 0;
         self.loaded_costume_len = 0;
     }
@@ -1044,7 +1047,26 @@ test "resolveRandomCuName maps randcu_1..3 to base-type bar close-ups" {
     try std.testing.expectEqualStrings("dmbarcu3", resolveRandomCuName(&buf, "randcu_3", 3));
     try std.testing.expectEqualStrings("dbbarcu1", resolveRandomCuName(&buf, "randcu_1", 4));
     try std.testing.expectEqualStrings("kbarcu2", resolveRandomCuName(&buf, "randcu_2", 5));
+    try std.testing.expectEqualStrings("dzbarcu3", resolveRandomCuName(&buf, "randcu_3", 6));
     try std.testing.expectEqualStrings("mrchcu", resolveRandomCuName(&buf, "mrchcu", 3));
+}
+
+test "FaceCatalog.findForSpeaker does not swap random NPC face onto missing named speaker or pc" {
+    var roman = FaceDef{ .head_res = 9 };
+    @memcpy(roman.name[0..5], "roman");
+    roman.name_len = 5;
+
+    var faces = [_]FaceDef{roman};
+    const cat = FaceCatalog{
+        .palt_data = &.{},
+        .faces = &faces,
+        .allocator = std.testing.allocator,
+    };
+
+    try std.testing.expect(cat.findForSpeaker("roman", 0) != null);
+    try std.testing.expect(cat.findForSpeaker("rand_npc", 0) != null);
+    try std.testing.expect(cat.findForSpeaker("pc", 0) == null);
+    try std.testing.expect(cat.findForSpeaker("unknown_npc", 0) == null);
 }
 
 test "speakerDisplayName formats known Privateer NPCs and PC callsign" {
