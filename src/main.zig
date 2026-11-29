@@ -19,6 +19,7 @@ const movie_player_mod = privateer.movie_player;
 const opening_mod = privateer.opening;
 const movie_music_mod = privateer.movie_music;
 const quine_terminal_mod = privateer.quine_terminal;
+const save_load_ui_mod = privateer.save_load_ui;
 const edition_selector_mod = privateer.edition_selector;
 const commodity_exchange_ui_mod = privateer.commodity_exchange_ui;
 const mission_computer_ui_mod = privateer.mission_computer_ui;
@@ -28,11 +29,15 @@ const tractor_cargo_mod = privateer.tractor_cargo;
 const cockpit_mod = privateer.cockpit;
 const space_flight_mod = privateer.space_flight;
 const save_game_mod = privateer.save_game;
+const save_slots_mod = privateer.save_slots;
+const auto_save_mod = privateer.auto_save;
 const shp_mod = privateer.shp;
 
 /// Holds all live game data and rendering state for the main loop.
 const GameState = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
+    output_dir: []const u8,
 
     // Raw game data (owned ISO: GAME.bin or GAME.DAT)
     game_dat: []const u8,
@@ -102,6 +107,8 @@ const GameState = struct {
 
     // Quine 4000 registration terminal (null when not in registration)
     quine_terminal: ?quine_terminal_mod.QuineTerminal,
+    // Quine 4000 Save/Load & PDA overlay (null when closed)
+    save_load_ui: ?save_load_ui_mod.SaveLoadUI,
     // Quine 4000 PDA background sprite (LOADSAVE.SHP sprite 0)
     quine_bg: ?sprite_mod.Sprite,
     // Quine 4000 LCD font (PCFONT.SHP)
@@ -170,6 +177,7 @@ const GameState = struct {
         self.allocator.free(self.click_regions);
         self.gameflow.deinit();
         self.tre_index.deinit();
+        self.allocator.free(self.output_dir);
         self.allocator.free(self.game_dat);
     }
 };
@@ -459,8 +467,8 @@ fn update(state_ptr: *anyopaque) void {
     const state: *GameState = @ptrCast(@alignCast(state_ptr));
     state.frame_count += 1;
 
-    // Hide OS cursor while landed or in the edition launcher so only the PNT.SHP crosshair shows
-    if (state.state_machine.state == .landed or state.state_machine.state == .edition_select) {
+    // Hide OS cursor while landed, in the edition launcher, or in the Quine 4000 Save/Load PDA
+    if (state.state_machine.state == .landed or state.state_machine.state == .edition_select or state.save_load_ui != null) {
         if (privateer.sdl.raw.SDL_CursorVisible()) {
             _ = privateer.sdl.raw.SDL_HideCursor();
         }
@@ -468,6 +476,11 @@ fn update(state_ptr: *anyopaque) void {
         if (!privateer.sdl.raw.SDL_CursorVisible()) {
             _ = privateer.sdl.raw.SDL_ShowCursor();
         }
+    }
+
+    if (state.save_load_ui != null) {
+        updateSaveLoad(state);
+        return;
     }
 
     switch (state.state_machine.state) {
@@ -580,6 +593,7 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
         mu.deinit();
         state.mission_ui = null;
     }
+    state.save_load_ui = null;
     if (state.options_archive) |*oa| oa.deinit();
     if (state.base_registry) |*br| br.deinit();
     state.gameflow.deinit();
@@ -795,14 +809,7 @@ fn updateTitle(state: *GameState) void {
             state.quine_terminal = quine_terminal_mod.QuineTerminal.init();
         },
         .load_game => {
-            state.state_machine.transition(.loading) catch return;
-            state.state_machine.transition(.landed) catch return;
-            const start_base = state.edition.startingBase();
-            if (state.gameflow.findRoom(start_base) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
-                if (room.initialSceneId()) |entry_scene| {
-                    loadLandingScene(state, room.info, entry_scene);
-                }
-            }
+            openSaveLoad(state, .load, false);
         },
         .options => {
             state.state_machine.transition(.options) catch return;
@@ -886,6 +893,7 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
             loadLandingScene(state, room.info, entry_scene);
         }
     }
+    performAutoSaveNow(state);
     std.debug.print("New game started ({s}): name=\"{s}\" callsign=\"{s}\" base={d} ship={d}\n", .{
         state.edition.displayName(),
         save.getPlayerName(),
@@ -893,6 +901,285 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
         save.current_base,
         save.current_ship_id,
     });
+}
+
+fn editionSaveSubdir(edition: config_mod.GameEdition) []const u8 {
+    return switch (edition) {
+        .privateer => "privateer",
+        .righteous_fire => "righteous_fire",
+    };
+}
+
+fn currentUnixTimestamp(io: std.Io) i64 {
+    return std.Io.Clock.real.now(io).toSeconds();
+}
+
+/// Snapshot all live player/ship/location/cargo state into a SaveGameData struct.
+fn captureSaveData(state: *const GameState) save_game_mod.SaveGameData {
+    var save = state.current_save orelse save_game_mod.SaveGameData{};
+    save.credits = state.player_credits;
+    save.state = state.state_machine.state;
+    save.current_room = state.state_machine.current_room;
+    save.current_scene = state.state_machine.current_scene;
+    if (save.current_base == 0xFF) {
+        save.current_base = state.state_machine.current_room orelse state.edition.startingBase();
+    }
+
+    // Sync cargo hold
+    save.cargo_capacity = state.player_cargo.capacity;
+    save.cargo_entries = @splat(.{});
+    var cargo_count: u8 = 0;
+    for (state.player_cargo.entries) |slot| {
+        if (slot) |entry| {
+            if (cargo_count < save_game_mod.MAX_CARGO_ENTRIES) {
+                save.cargo_entries[cargo_count] = .{
+                    .commodity_id = entry.commodity_id,
+                    .quantity = entry.quantity,
+                };
+                cargo_count += 1;
+            }
+        }
+    }
+    save.cargo_entry_count = cargo_count;
+    return save;
+}
+
+/// Restore live engine state from a loaded SaveGameData and enter the saved base scene.
+fn applyLoadedSave(state: *GameState, loaded: save_game_mod.SaveGameData) void {
+    // Close any open overlays or flight controllers
+    state.save_load_ui = null;
+    if (state.exchange_ui) |*ex| {
+        ex.deinit();
+        state.exchange_ui = null;
+    }
+    if (state.mission_ui) |*mu| {
+        mu.deinit();
+        state.mission_ui = null;
+    }
+    if (state.takeoff_seq) |*ts| {
+        ts.deinit();
+        state.takeoff_seq = null;
+    }
+    if (state.space_flight) |*sf| {
+        sf.deinit();
+        state.space_flight = null;
+    }
+
+    state.current_save = loaded;
+    state.player_credits = loaded.credits;
+    const cap = if (loaded.cargo_capacity > 0) loaded.cargo_capacity else state.edition.startingCargoCapacity();
+    var hold = tractor_cargo_mod.CargoHold.init(cap);
+    const count = @min(@as(usize, loaded.cargo_entry_count), save_game_mod.MAX_CARGO_ENTRIES);
+    for (loaded.cargo_entries[0..count]) |entry| {
+        if (entry.quantity > 0) {
+            _ = hold.addCargo(entry.commodity_id, entry.quantity);
+        }
+    }
+    state.player_cargo = hold;
+    state.active_mission_count = 0;
+
+    // Transition cleanly to landed state
+    if (state.state_machine.state == .title) {
+        state.state_machine.transition(.loading) catch {
+            state.state_machine = .{ .state = .landed, .current_room = null, .current_scene = null };
+        };
+        if (state.state_machine.state == .loading) {
+            state.state_machine.transition(.landed) catch {
+                state.state_machine = .{ .state = .landed, .current_room = null, .current_scene = null };
+            };
+        }
+    } else if (state.state_machine.state != .landed) {
+        state.state_machine = .{ .state = .landed, .current_room = null, .current_scene = null };
+    }
+
+    // Load exact saved room & scene if valid, otherwise fall back to base entry scene
+    if (loaded.current_room) |rid| {
+        if (loaded.current_scene) |sid| {
+            if (state.gameflow.findRoom(rid)) |room| {
+                for (room.scenes) |sc| {
+                    if (sc.info == sid) {
+                        loadLandingScene(state, rid, sid);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    const base_id = if (loaded.current_base != 0xFF) loaded.current_base else state.edition.startingBase();
+    if (state.gameflow.findRoom(base_id) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
+        if (room.initialSceneId()) |entry_scene| {
+            loadLandingScene(state, room.info, entry_scene);
+        }
+    }
+}
+
+/// Write an automatic landing save (`autosave.sav`) to the active edition's save folder.
+fn performAutoSaveNow(state: *GameState) void {
+    var dir = save_slots_mod.openSaveDir(state.io, state.allocator, state.output_dir, editionSaveSubdir(state.edition)) catch return;
+    defer dir.close(state.io);
+
+    const data = captureSaveData(state);
+    state.current_save = data;
+    _ = auto_save_mod.onLanding(state.allocator, state.io, dir, &data, currentUnixTimestamp(state.io));
+}
+
+/// Open the Quine 4000 Save/Load & PDA overlay.
+fn openSaveLoad(state: *GameState, mode: save_load_ui_mod.Mode, can_save: bool) void {
+    var slots: [save_slots_mod.MAX_SLOTS]save_slots_mod.SlotMetadata = undefined;
+    for (0..save_slots_mod.MAX_SLOTS) |i| {
+        slots[i] = .{ .slot = @intCast(i) };
+    }
+    var auto_meta: ?save_slots_mod.SlotMetadata = null;
+
+    if (save_slots_mod.openSaveDir(state.io, state.allocator, state.output_dir, editionSaveSubdir(state.edition))) |dir_val| {
+        var dir = dir_val;
+        defer dir.close(state.io);
+        slots = save_slots_mod.listSlots(state.io, dir);
+        auto_meta = auto_save_mod.getAutoSaveMetadata(state.io, dir);
+    } else |_| {}
+
+    state.palette = state.main_palette;
+    state.save_load_ui = save_load_ui_mod.SaveLoadUI.init(mode, can_save, slots, auto_meta);
+}
+
+fn closeSaveLoad(state: *GameState) void {
+    state.save_load_ui = null;
+    if (state.state_machine.state == .landed) {
+        if (state.loaded_scene) |ls| {
+            if (ls.palette) |p| state.palette = p;
+        }
+    } else if (state.state_machine.state == .title) {
+        state.title_fade_frame = GameState.TITLE_FADE_FRAMES;
+    }
+}
+
+fn refreshSaveLoadSlots(state: *GameState, ui: *save_load_ui_mod.SaveLoadUI) void {
+    if (save_slots_mod.openSaveDir(state.io, state.allocator, state.output_dir, editionSaveSubdir(state.edition))) |dir_val| {
+        var dir = dir_val;
+        defer dir.close(state.io);
+        ui.refreshSlots(
+            save_slots_mod.listSlots(state.io, dir),
+            auto_save_mod.getAutoSaveMetadata(state.io, dir),
+        );
+    } else |_| {}
+}
+
+fn updateSaveLoad(state: *GameState) void {
+    const ui = if (state.save_load_ui) |*u| u else return;
+    ui.tick();
+
+    const fb_pos = windowToFb(state.window, state.window.mouse_x, state.window.mouse_y, state.viewport_mode);
+    var action: save_load_ui_mod.Action = .none;
+
+    for (state.window.keyEvents()) |ev| {
+        action = ui.handleKey(ev.key, state.active_mission_count);
+        if (action != .none) break;
+    }
+    if (action == .none and state.window.mouse_clicked) {
+        action = ui.handleClick(fb_pos.x, fb_pos.y, state.active_mission_count);
+    }
+
+    switch (action) {
+        .none => {},
+        .close => {
+            closeSaveLoad(state);
+            return;
+        },
+        .save_slot => |slot_num| {
+            var dir = save_slots_mod.openSaveDir(state.io, state.allocator, state.output_dir, editionSaveSubdir(state.edition)) catch {
+                ui.setStatus("Save dir error!");
+                return;
+            };
+            defer dir.close(state.io);
+
+            const data = captureSaveData(state);
+            state.current_save = data;
+            if (save_slots_mod.saveToSlot(state.allocator, state.io, dir, slot_num, &data, currentUnixTimestamp(state.io))) {
+                var msg_buf: [32]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "Saved to Slot {d}!", .{slot_num}) catch "Saved!";
+                ui.setStatus(msg);
+                refreshSaveLoadSlots(state, ui);
+            } else |_| {
+                ui.setStatus("Save failed!");
+            }
+        },
+        .load_slot => |slot_num| {
+            var dir = save_slots_mod.openSaveDir(state.io, state.allocator, state.output_dir, editionSaveSubdir(state.edition)) catch {
+                ui.setStatus("Save dir error!");
+                return;
+            };
+            defer dir.close(state.io);
+
+            if (save_slots_mod.loadFromSlot(state.io, dir, slot_num)) |loaded| {
+                applyLoadedSave(state, loaded.data);
+                return;
+            } else |_| {
+                ui.setStatus("Load failed!");
+            }
+        },
+        .load_autosave => {
+            var dir = save_slots_mod.openSaveDir(state.io, state.allocator, state.output_dir, editionSaveSubdir(state.edition)) catch {
+                ui.setStatus("Save dir error!");
+                return;
+            };
+            defer dir.close(state.io);
+
+            if (auto_save_mod.loadAutoSave(state.io, dir)) |loaded| {
+                applyLoadedSave(state, loaded.data);
+                return;
+            } else |_| {
+                ui.setStatus("Auto-save missing!");
+            }
+        },
+        .delete_slot => |slot_num| {
+            var dir = save_slots_mod.openSaveDir(state.io, state.allocator, state.output_dir, editionSaveSubdir(state.edition)) catch {
+                ui.setStatus("Save dir error!");
+                return;
+            };
+            defer dir.close(state.io);
+
+            if (save_slots_mod.deleteSlot(state.io, dir, slot_num)) {
+                var msg_buf: [32]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "Deleted Slot {d}", .{slot_num}) catch "Deleted!";
+                ui.setStatus(msg);
+                refreshSaveLoadSlots(state, ui);
+            } else |_| {
+                ui.setStatus("Delete failed!");
+            }
+        },
+    }
+
+    const base_idx: u8 = if (state.current_save) |sv| sv.current_base else state.edition.startingBase();
+    const base_name: []const u8 = if (state.base_registry) |reg|
+        if (reg.findByIndex(base_idx)) |b| b.name else "Unknown"
+    else
+        "Unknown";
+    const ship_id: u16 = if (state.current_save) |sv| sv.current_ship_id else state.edition.startingShipId();
+
+    const ctx = save_load_ui_mod.RenderContext{
+        .pilot_name = if (state.current_save) |*sv| sv.getPlayerName() else "",
+        .pilot_callsign = if (state.current_save) |*sv| sv.getPlayerCallsign() else "",
+        .edition_name = state.edition.displayName(),
+        .base_name = base_name,
+        .ship_name = save_load_ui_mod.shipDisplayName(ship_id),
+        .credits = state.player_credits,
+        .cargo = &state.player_cargo,
+        .active_missions = state.active_missions[0..state.active_mission_count],
+        .base_registry = if (state.base_registry) |*reg| reg else null,
+    };
+
+    const font_ptr: ?*const text_mod.Font = if (state.quine_font) |*f| f else if (state.title_font) |*f| f else null;
+    const is_hover = ui.isHoveringInteractive(fb_pos.x, fb_pos.y);
+    const cursor = if (is_hover) state.cursor_hover orelse state.cursor_idle else state.cursor_idle orelse state.cursor_hover;
+    ui.render(&state.fb, &state.main_palette, state.quine_bg, font_ptr, cursor, fb_pos.x, fb_pos.y, ctx);
+    state.fb.applyPalette(&state.main_palette);
+    state.fb.presentWithMode(
+        state.renderer,
+        @intCast(state.window.width),
+        @intCast(state.window.height),
+        state.viewport_mode,
+    );
 }
 
 fn openCommodityExchange(state: *GameState) void {
@@ -947,6 +1234,7 @@ fn openMissionComputer(state: *GameState) void {
         mu.deinit();
         state.mission_ui = null;
     }
+    state.save_load_ui = null;
 
     const optshps_entry = state.tre_index.findEntry(room_assets.OPTSHPS_PAK) orelse return;
     const optshps_data = tre.extractFileData(state.tre_data, optshps_entry.offset, optshps_entry.size) catch return;
@@ -1107,6 +1395,7 @@ fn updateSpaceFlight(state: *GameState) void {
                     loadLandingScene(state, room.info, entry_scene);
                 }
             }
+            performAutoSaveNow(state);
             return;
         }
     }
@@ -1284,6 +1573,25 @@ fn updateLanded(state: *GameState) void {
                 },
                 else => {},
             }
+        }
+    }
+
+    // Keyboard shortcuts while landed at a base:
+    //   Alt+S / F5 / Q  → Open Quine 4000 PDA (Save / Missions / Financial / Manifest)
+    //   Alt+L / F9      → Open Quine 4000 PDA directly in Load mode
+    //   Escape          → Return to title screen
+    for (state.window.keyEvents()) |ev| {
+        const alt = (ev.mod & privateer.sdl.raw.SDL_KMOD_ALT) != 0;
+        if ((alt and ev.key == privateer.sdl.raw.SDLK_S) or
+            ev.key == privateer.sdl.raw.SDLK_F5 or
+            (!alt and ev.key == privateer.sdl.raw.SDLK_Q))
+        {
+            openSaveLoad(state, .save, true);
+            return;
+        }
+        if ((alt and ev.key == privateer.sdl.raw.SDLK_L) or ev.key == privateer.sdl.raw.SDLK_F9) {
+            openSaveLoad(state, .load, true);
+            return;
         }
     }
 
@@ -1598,11 +1906,16 @@ fn initGameState(
         }
     }
 
+    const output_dir_copy = try allocator.dupe(u8, cfg.output_dir);
+    errdefer allocator.free(output_dir_copy);
+
     // Allocate GameState on the heap first so borrowed pointers (&state.fb,
     // &state.tre_index) given to MoviePlayer remain valid for its entire lifetime.
     const state = try allocator.create(GameState);
     state.* = .{
         .allocator = allocator,
+        .io = io,
+        .output_dir = output_dir_copy,
         .game_dat = game_dat,
         .pvd = pvd,
         .available_editions = available,
@@ -1645,6 +1958,7 @@ fn initGameState(
         .title_fade_frame = 0,
         .movie_player = null,
         .quine_terminal = null,
+        .save_load_ui = null,
         .quine_bg = quine_bg,
         .quine_font = quine_font,
         .current_save = null,

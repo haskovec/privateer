@@ -36,7 +36,9 @@ star systems. This project faithfully recreates that experience with enhanced gr
 | Key / Input | Action |
 |---|---|
 | `Mouse Move` + `Left Click` | Highlight and click base hotspots, terminals, and menus |
-| `N` / `L` / `O` / `Q` | Title screen shortcuts: **N**ew Game, **L**oad Game, **O**ptions, **Q**uit |
+| `N` / `L` / `O` / `Q` | Title screen shortcuts: **N**ew Game, **L**oad Game (Quine 4000), **O**ptions, **Q**uit |
+| `Q` / `Alt + S` / `F5` | Open **Quine 4000** PDA while landed (**Save**, **Load**, **Missions**, **Fin**, **Man**) |
+| `Alt + L` / `F9` | Open **Quine 4000** directly in **Load Game** mode while landed |
 | `Esc` | Skip intro/takeoff animation, close current terminal/menu, or cancel |
 | `Alt + Enter` | Toggle fullscreen *(this engine)* |
 | `Alt + O` | Open in-game Options screen |

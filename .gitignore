@@ -3,6 +3,8 @@
 zig-out/
 zig-pkg/
 privateer.json
+output/
+*.sav
 tools/__pycache__/
 
 # Original EA game assets (copyrighted; must never be committed)
