@@ -595,17 +595,18 @@ pub const ShipDealerUI = struct {
     /// Validate per-ship compatibility, slot limits, and uniqueness before installing `item`.
     /// Returns `null` if the purchase is allowed, or a user-facing rejection message.
     pub fn validateInstall(ship: PlayableShip, item: *const UpgradeItem, save: *const save_game.SaveGameData) ?[]const u8 {
-        if (save.equipment_count >= save_game.MAX_EQUIPMENT) {
+        const id = item.id;
+        const superseded_slots: usize = if (id == 0x3B) countInstalledInRange(save, 0x37, 0x3A) else 0;
+        if (@as(usize, save.equipment_count) -| superseded_slots >= save_game.MAX_EQUIPMENT) {
             return "Equipment bays full!";
         }
 
-        const id = item.id;
-
-        // Forward/turret energy guns (`0x00`..`0x07`)
-        if (id <= 0x07) {
-            const installed_guns = countInstalledInRange(save, 0x00, 0x07);
+        // Forward/turret energy guns (`0x00`..`0x08`, including RF Fusion Cannon `0x08`)
+        // Each installed turret (`0x2A`/`0x2B`/`0x2C`) adds twin (2) gun mounts.
+        if (id <= 0x08) {
+            const installed_guns = countInstalledInRange(save, 0x00, 0x08);
             const installed_turrets = countInstalledAny(save, &.{ 0x2A, 0x2B, 0x2C });
-            const max_guns: usize = @as(usize, ship.gun_mounts) + installed_turrets;
+            const max_guns: usize = @as(usize, ship.gun_mounts) + installed_turrets * 2;
             if (installed_guns >= max_guns) return "All gun mounts full!";
             return null;
         }
@@ -697,9 +698,50 @@ pub const ShipDealerUI = struct {
             if (countInstalled(save, id) > 0 or countInstalled(save, 0x3B) > 0) return "Already installed!";
             return null;
         }
+        if (id == 0x3B) {
+            if (countInstalled(save, 0x3B) > 0) return "Already installed!";
+            if (countInstalled(save, 0x37) > 0 and
+                countInstalled(save, 0x38) > 0 and
+                countInstalled(save, 0x39) > 0 and
+                countInstalled(save, 0x3A) > 0)
+            {
+                return "All quadrants already owned!";
+            }
+            return null;
+        }
 
         // All remaining hardware & software (Jump Drive, Afterburner, Repair Droid, Jets, etc.) are unique
         if (countInstalled(save, id) > 0) return "Already installed!";
+        return null;
+    }
+
+    /// Validate that selling `eq_id` will not leave orphaned guns or ordnance without hardpoints.
+    pub fn validateSell(ship: PlayableShip, eq_id: u16, save: *const save_game.SaveGameData) ?[]const u8 {
+        // Turrets (`0x2A`, `0x2B`, `0x2C`): reject if remaining gun mounts cannot hold installed guns
+        if (eq_id == 0x2A or eq_id == 0x2B or eq_id == 0x2C) {
+            const installed_guns = countInstalledInRange(save, 0x00, 0x08);
+            const installed_turrets = countInstalledAny(save, &.{ 0x2A, 0x2B, 0x2C });
+            const remaining_max_guns: usize = @as(usize, ship.gun_mounts) + (installed_turrets -| 1) * 2;
+            if (installed_guns > remaining_max_guns) return "Sell turret guns first!";
+            return null;
+        }
+
+        // Missile Launcher (`0x16`): reject selling the last launcher while missiles are loaded
+        if (eq_id == 0x16) {
+            if (countInstalled(save, 0x16) <= 1 and countInstalledInRange(save, 0x0B, 0x0E) > 0) {
+                return "Sell missiles first!";
+            }
+            return null;
+        }
+
+        // Torpedo Launcher (`0x18`): reject selling the last launcher while torpedoes are loaded
+        if (eq_id == 0x18) {
+            if (countInstalled(save, 0x18) <= 1 and countInstalled(save, 0x10) > 0) {
+                return "Sell torpedoes first!";
+            }
+            return null;
+        }
+
         return null;
     }
 
@@ -788,6 +830,19 @@ pub const ShipDealerUI = struct {
                 }
                 credits.* -= item.buy_price;
                 save.credits = credits.*;
+                if (item.id == 0x3B) {
+                    // Remove superseded individual quadrant maps (`0x37`..`0x3A`) to avoid redundant slots
+                    const old_count = @min(@as(usize, save.equipment_count), save_game.MAX_EQUIPMENT);
+                    var write_idx: usize = 0;
+                    for (0..old_count) |ri| {
+                        const eq = save.equipment_ids[ri];
+                        if (eq >= 0x37 and eq <= 0x3A) continue;
+                        save.equipment_ids[write_idx] = eq;
+                        write_idx += 1;
+                    }
+                    for (write_idx..old_count) |zi| save.equipment_ids[zi] = 0;
+                    save.equipment_count = @intCast(write_idx);
+                }
                 save.equipment_ids[save.equipment_count] = item.id;
                 save.equipment_count += 1;
 
@@ -807,6 +862,11 @@ pub const ShipDealerUI = struct {
                 if (self.selected_idx >= count) return;
                 const eq_id = save.equipment_ids[self.selected_idx];
                 const item = self.findItemById(eq_id);
+
+                if (validateSell(ship, eq_id, save)) |reason| {
+                    self.setStatus(reason);
+                    return;
+                }
 
                 if (eq_id == CARGO_EXPANSION_ID) {
                     const bonus = ship.cargo_expansion_bonus;
@@ -1402,4 +1462,72 @@ test "ShipDealerUI Software Booth toggle and Showroom exit click" {
 
     // Click Showroom exit archway -> exits
     try std.testing.expectEqual(ActionResult.exit, ui.handleClick(30, 60, &credits, &cargo, &save));
+}
+
+test "ShipDealerUI Fusion Cannon, twin-gun turrets, All Quadrants map replacement, and sell guards" {
+    const allocator = std.testing.allocator;
+    const orion = playableShipById(1);
+    const centurion = playableShipById(2);
+    const fusion = UpgradeItem{ .id = 0x08, .category = .hardware, .buy_price = 120000, .sell_price = 80000 };
+    const all_quads = UpgradeItem{ .id = 0x3B, .category = .software, .buy_price = 5000, .sell_price = 4000 };
+
+    // 1. Orion (2 forward guns) + Tail Turret (0x2C, +2 twin guns) = 4 total gun mounts, including Fusion Cannon 0x08
+    var save = save_game.SaveGameData{ .current_ship_id = 1 };
+    save.equipment_ids[0] = 0x2C; // Tail Turret
+    save.equipment_ids[1] = 0x08; // Fusion Cannon #1
+    save.equipment_ids[2] = 0x08; // Fusion Cannon #2
+    save.equipment_ids[3] = 0x08; // Fusion Cannon #3
+    save.equipment_count = 4;
+    try std.testing.expect(ShipDealerUI.validateInstall(orion, &fusion, &save) == null); // 4th gun fits twin turret
+    save.equipment_ids[4] = 0x08; // Fusion Cannon #4
+    save.equipment_count = 5;
+    try std.testing.expect(ShipDealerUI.validateInstall(orion, &fusion, &save) != null); // 5th gun rejected
+
+    // 2. Selling the Tail Turret while 4 guns are mounted (exceeding 2 forward mounts) is blocked
+    try std.testing.expect(ShipDealerUI.validateSell(orion, 0x2C, &save) != null);
+    // Remove 2 guns (down to 2 guns) -> selling the Tail Turret is now allowed
+    save.equipment_count = 3;
+    try std.testing.expect(ShipDealerUI.validateSell(orion, 0x2C, &save) == null);
+
+    // 3. Selling the last Missile / Torpedo Launcher while ordnance is loaded is blocked
+    var ord_save = save_game.SaveGameData{ .current_ship_id = 2 };
+    ord_save.equipment_ids[0] = 0x16; // Missile Launcher
+    ord_save.equipment_ids[1] = 0x0B; // DF Missile
+    ord_save.equipment_ids[2] = 0x18; // Torpedo Launcher
+    ord_save.equipment_ids[3] = 0x10; // Proton Torpedo
+    ord_save.equipment_count = 4;
+    try std.testing.expect(ShipDealerUI.validateSell(centurion, 0x16, &ord_save) != null);
+    try std.testing.expect(ShipDealerUI.validateSell(centurion, 0x18, &ord_save) != null);
+    // If a second Missile Launcher is installed, selling one launcher is allowed
+    ord_save.equipment_ids[4] = 0x16;
+    ord_save.equipment_count = 5;
+    try std.testing.expect(ShipDealerUI.validateSell(centurion, 0x16, &ord_save) == null);
+
+    // 4. All Quadrants (0x3B) rejects if all 4 quadrants already owned, and replaces partial quadrant maps on buy
+    var map_save = save_game.SaveGameData{ .current_ship_id = 0 };
+    map_save.equipment_ids[0] = 0x37;
+    map_save.equipment_ids[1] = 0x38;
+    map_save.equipment_ids[2] = 0x39;
+    map_save.equipment_ids[3] = 0x3A;
+    map_save.equipment_count = 4;
+    try std.testing.expect(ShipDealerUI.validateInstall(playableShipById(0), &all_quads, &map_save) != null);
+
+    // Partial quadrant maps (2 owned) -> buying All Quadrants supersedes them cleanly
+    const items = try allocator.alloc(UpgradeItem, 1);
+    items[0] = all_quads;
+    @memcpy(items[0].name[0..13], "All Quadrants");
+    items[0].name_len = 13;
+    var ui = ShipDealerUI{ .allocator = allocator, .items = items, .ship_id = 0, .category = .software };
+    defer ui.deinit();
+
+    var credits: i32 = 10_000;
+    var cargo = tractor_cargo.CargoHold.init(20);
+    map_save.equipment_ids[2] = 0x00; // keep Laser alongside 2 quadrant maps
+    map_save.equipment_ids[3] = 0;
+    map_save.equipment_count = 3;
+    ui.executeAction(&credits, &cargo, &map_save);
+    try std.testing.expectEqual(@as(i32, 5_000), credits);
+    try std.testing.expectEqual(@as(u8, 2), map_save.equipment_count); // Laser + All Quadrants (2 partial maps removed)
+    try std.testing.expectEqual(@as(u16, 0x00), map_save.equipment_ids[0]);
+    try std.testing.expectEqual(@as(u16, 0x3B), map_save.equipment_ids[1]);
 }
