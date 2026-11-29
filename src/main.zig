@@ -23,6 +23,7 @@ const save_load_ui_mod = privateer.save_load_ui;
 const edition_selector_mod = privateer.edition_selector;
 const commodity_exchange_ui_mod = privateer.commodity_exchange_ui;
 const mission_computer_ui_mod = privateer.mission_computer_ui;
+const ship_dealer_ui_mod = privateer.ship_dealer_ui;
 const conversation_scene_mod = privateer.conversation_scene;
 const config_mod = privateer.config;
 const bases_mod = privateer.bases;
@@ -33,6 +34,12 @@ const save_game_mod = privateer.save_game;
 const save_slots_mod = privateer.save_slots;
 const auto_save_mod = privateer.auto_save;
 const shp_mod = privateer.shp;
+
+/// Deferred ship purchase awaiting the player's YES/NO decision in `BUY*.PFC`.
+const PendingShipPurchase = struct {
+    target_ship_id: u16,
+    remaining_credits: i32,
+};
 
 /// Holds all live game data and rendering state for the main loop.
 const GameState = struct {
@@ -72,7 +79,9 @@ const GameState = struct {
     // Active base terminal overlays while landed
     exchange_ui: ?commodity_exchange_ui_mod.CommodityExchangeUI,
     mission_ui: ?mission_computer_ui_mod.MissionComputerUI,
+    ship_dealer_ui: ?ship_dealer_ui_mod.ShipDealerUI,
     active_conversation: ?conversation_scene_mod.ConversationScene,
+    pending_ship_purchase: ?PendingShipPurchase,
     conversation_count: u64,
     active_missions: [mission_computer_ui_mod.MAX_ACTIVE_MISSIONS]mission_computer_ui_mod.MissionOffer,
     active_mission_count: usize,
@@ -131,6 +140,7 @@ const GameState = struct {
         if (self.space_flight) |*sf| sf.deinit();
         if (self.exchange_ui) |*ex| ex.deinit();
         if (self.mission_ui) |*mu| mu.deinit();
+        if (self.ship_dealer_ui) |*sd| sd.deinit();
         if (self.active_conversation) |*cv| cv.deinit();
         if (self.base_registry) |*br| br.deinit();
         if (self.loaded_scene) |*ls| {
@@ -601,10 +611,15 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
         mu.deinit();
         state.mission_ui = null;
     }
+    if (state.ship_dealer_ui) |*sd| {
+        sd.deinit();
+        state.ship_dealer_ui = null;
+    }
     if (state.active_conversation) |*cv| {
         cv.deinit();
         state.active_conversation = null;
     }
+    state.pending_ship_purchase = null;
     state.save_load_ui = null;
     if (state.options_archive) |*oa| oa.deinit();
     if (state.base_registry) |*br| br.deinit();
@@ -889,6 +904,7 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
     save.setPlayerCallsign(qt.getCallsign());
     save.credits = state.edition.startingCredits();
     save.current_ship_id = state.edition.startingShipId();
+    ship_dealer_ui_mod.initShipHealthOnSave(&save, save.current_ship_id);
     save.current_system = if (state.edition == .righteous_fire) 1 else 0;
     save.current_base = state.edition.startingBase();
     save.state = .landed;
@@ -937,6 +953,13 @@ fn captureSaveData(state: *const GameState) save_game_mod.SaveGameData {
         save.current_base = state.state_machine.current_room orelse state.edition.startingBase();
     }
 
+    // Sync ship hull & shield health
+    if (state.space_flight) |sf| {
+        ship_dealer_ui_mod.syncHealthToSave(&save, sf.health);
+    } else {
+        ship_dealer_ui_mod.ensureShipHealthInitialized(&save);
+    }
+
     // Sync cargo hold
     save.cargo_capacity = state.player_cargo.capacity;
     save.cargo_entries = @splat(.{});
@@ -968,10 +991,15 @@ fn applyLoadedSave(state: *GameState, loaded: save_game_mod.SaveGameData) void {
         mu.deinit();
         state.mission_ui = null;
     }
+    if (state.ship_dealer_ui) |*sd| {
+        sd.deinit();
+        state.ship_dealer_ui = null;
+    }
     if (state.active_conversation) |*cv| {
         cv.deinit();
         state.active_conversation = null;
     }
+    state.pending_ship_purchase = null;
     if (state.takeoff_seq) |*ts| {
         ts.deinit();
         state.takeoff_seq = null;
@@ -982,6 +1010,7 @@ fn applyLoadedSave(state: *GameState, loaded: save_game_mod.SaveGameData) void {
     }
 
     state.current_save = loaded;
+    ship_dealer_ui_mod.ensureShipHealthInitialized(&state.current_save.?);
     state.player_credits = loaded.credits;
     const cap = if (loaded.cargo_capacity > 0) loaded.cargo_capacity else state.edition.startingCargoCapacity();
     var hold = tractor_cargo_mod.CargoHold.init(cap);
@@ -1250,10 +1279,15 @@ fn openMissionComputer(state: *GameState) void {
         mu.deinit();
         state.mission_ui = null;
     }
+    if (state.ship_dealer_ui) |*sd| {
+        sd.deinit();
+        state.ship_dealer_ui = null;
+    }
     if (state.active_conversation) |*cv| {
         cv.deinit();
         state.active_conversation = null;
     }
+    state.pending_ship_purchase = null;
     state.save_load_ui = null;
 
     const optshps_entry = state.tre_index.findEntry(room_assets.OPTSHPS_PAK) orelse return;
@@ -1285,6 +1319,147 @@ fn openMissionComputer(state: *GameState) void {
     if (ui.palette) |p| state.palette = p;
     state.mission_ui = ui;
     std.debug.print("Mission Computer opened ({d} missions offered)\n", .{ui.offer_count});
+}
+
+fn ensureCurrentSave(state: *GameState) *save_game_mod.SaveGameData {
+    if (state.current_save == null) {
+        var save = save_game_mod.SaveGameData{};
+        save.credits = state.player_credits;
+        save.current_ship_id = state.edition.startingShipId();
+        ship_dealer_ui_mod.initShipHealthOnSave(&save, save.current_ship_id);
+        save.current_base = state.edition.startingBase();
+        save.cargo_capacity = state.player_cargo.capacity;
+        save.state = .landed;
+        state.current_save = save;
+    } else {
+        ship_dealer_ui_mod.ensureShipHealthInitialized(&state.current_save.?);
+    }
+    return &state.current_save.?;
+}
+
+fn openShipDealer(state: *GameState) void {
+    if (state.ship_dealer_ui) |*sd| {
+        sd.deinit();
+        state.ship_dealer_ui = null;
+    }
+    state.save_load_ui = null;
+
+    const save = ensureCurrentSave(state);
+
+    const shipstuf_data: ?[]const u8 = if (state.tre_index.findEntry(ship_dealer_ui_mod.SHIPSTUF_IFF)) |se|
+        tre.extractFileData(state.tre_data, se.offset, se.size) catch null
+    else
+        null;
+    const shipart_data: ?[]const u8 = if (state.tre_index.findEntry(ship_dealer_ui_mod.SHIPART_IFF)) |ae|
+        tre.extractFileData(state.tre_data, ae.offset, ae.size) catch null
+    else
+        null;
+
+    var optshps_pak: ?pak.PakFile = null;
+    if (state.tre_index.findEntry(room_assets.OPTSHPS_PAK)) |oe| {
+        if (tre.extractFileData(state.tre_data, oe.offset, oe.size)) |od| {
+            optshps_pak = pak.parse(state.allocator, od) catch null;
+        } else |_| {}
+    }
+    defer if (optshps_pak) |*p| p.deinit();
+
+    var optpals_pak: ?pak.PakFile = null;
+    if (state.tre_index.findEntry(room_assets.OPTPALS_PAK)) |pe| {
+        if (tre.extractFileData(state.tre_data, pe.offset, pe.size)) |pd| {
+            optpals_pak = pak.parse(state.allocator, pd) catch null;
+        } else |_| {}
+    }
+    defer if (optpals_pak) |*p| p.deinit();
+
+    const ui = ship_dealer_ui_mod.ShipDealerUI.init(
+        state.allocator,
+        shipstuf_data,
+        shipart_data,
+        if (optshps_pak) |*p| p else null,
+        if (optpals_pak) |*p| p else null,
+        save.current_ship_id,
+    ) catch |err| {
+        std.debug.print("Failed to open Ship Dealer: {}\n", .{err});
+        return;
+    };
+    if (ui.palette) |p| state.palette = p;
+    state.ship_dealer_ui = ui;
+}
+
+fn startShipPurchaseConversation(state: *GameState, target_ship_id: u16) void {
+    const save = ensureCurrentSave(state);
+    const current_ship_id = save.current_ship_id;
+    const target_ship = ship_dealer_ui_mod.playableShipById(target_ship_id);
+
+    const shipstuf_data: ?[]const u8 = if (state.tre_index.findEntry(ship_dealer_ui_mod.SHIPSTUF_IFF)) |se|
+        tre.extractFileData(state.tre_data, se.offset, se.size) catch null
+    else
+        null;
+    const eq_count = @min(@as(usize, save.equipment_count), save_game_mod.MAX_EQUIPMENT);
+    const eq_value = ship_dealer_ui_mod.computeEquipmentResaleValue(
+        state.allocator,
+        shipstuf_data,
+        save.equipment_ids[0..eq_count],
+    );
+    const quote = ship_dealer_ui_mod.computeShipTradeQuote(
+        current_ship_id,
+        target_ship_id,
+        state.player_credits,
+        eq_value,
+    );
+
+    const script_stem: []const u8 = if (current_ship_id == target_ship_id)
+        target_ship.same_pfc
+    else if (!quote.canAfford())
+        "TOOPOOR"
+    else
+        target_ship.buy_pfc;
+
+    const base_idx: u8 = save.current_base;
+    const base_type: u8 = if (state.base_registry) |reg|
+        if (reg.findByIndex(base_idx)) |b| b.base_type else 3
+    else
+        3;
+    const base_name: []const u8 = if (state.base_registry) |reg|
+        if (reg.findByIndex(base_idx)) |b| b.name else "Achilles"
+    else
+        "Achilles";
+
+    state.conversation_count +%= 1;
+    var conv = conversation_scene_mod.ConversationScene.init(
+        state.allocator,
+        &state.tre_index,
+        state.tre_data,
+        script_stem,
+        base_type,
+        @intCast(state.conversation_count),
+        "Ship Dealer",
+        save.getPlayerName(),
+        save.getPlayerCallsign(),
+        base_name,
+        true,
+    ) catch |err| {
+        std.debug.print("Warning: failed to start ship purchase conversation '{s}': {}\n", .{ script_stem, err });
+        return;
+    };
+
+    conv.trade_tokens = .{
+        .u1_trade_in = quote.trade_in_value,
+        .u2_extras = quote.equipment_value,
+        .u3_price = quote.new_ship_price,
+        .u4_remaining = quote.remaining_credits,
+    };
+
+    state.state_machine.transition(.conversation) catch {
+        conv.deinit();
+        return;
+    };
+    if (state.active_conversation) |*old| old.deinit();
+    state.active_conversation = conv;
+    state.pending_ship_purchase = if (current_ship_id != target_ship_id and quote.canAfford())
+        .{ .target_ship_id = target_ship_id, .remaining_credits = quote.remaining_credits }
+    else
+        null;
 }
 
 fn startLaunch(state: *GameState) void {
@@ -1351,13 +1526,18 @@ fn enterSpaceFlight(state: *GameState) void {
         "ACHILLES";
 
     state.palette = space_pal;
-    state.space_flight = space_flight_mod.SpaceFlight.init(
+    var sf = space_flight_mod.SpaceFlight.init(
         ship_id,
         cockpit_data,
         space_pal,
         "TROY SYSTEM",
         base_name,
     );
+    if (state.current_save) |*sv| {
+        ship_dealer_ui_mod.ensureShipHealthInitialized(sv);
+        sf.health = ship_dealer_ui_mod.healthFromSave(sv);
+    }
+    state.space_flight = sf;
     state.window.keyboard.setThrottle(state.space_flight.?.flight.throttle);
     std.debug.print("Entered space flight ({s}, cockpit={})\n", .{
         ship_type.iffFilename(),
@@ -1406,8 +1586,11 @@ fn updateSpaceFlight(state: *GameState) void {
     // Process discrete keys (F1-F4 views, throttle presets, L/ESC land back at base)
     for (state.window.keyEvents()) |ev| {
         if (sf.handleKey(ev.key) == .land_at_base) {
+            const landed_health = sf.health;
             sf.deinit();
             state.space_flight = null;
+            const save = ensureCurrentSave(state);
+            ship_dealer_ui_mod.syncHealthToSave(save, landed_health);
             state.state_machine.transition(.landed) catch return;
             const base_idx: u8 = if (state.current_save) |sv| sv.current_base else 0;
             if (state.gameflow.findRoom(base_idx) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
@@ -1437,6 +1620,46 @@ fn updateSpaceFlight(state: *GameState) void {
 
 fn updateLanded(state: *GameState) void {
     const fb_pos = windowToFb(state.window, state.window.mouse_x, state.window.mouse_y, state.viewport_mode);
+
+    // If Ship Dealer Repair & Upgrade Hangar is open, handle & render it on top of the landed state
+    if (state.ship_dealer_ui) |*sd| {
+        const save = ensureCurrentSave(state);
+        sd.tick();
+        var should_exit = false;
+        for (state.window.keyEvents()) |ev| {
+            if (sd.handleKey(ev.key, &state.player_credits, &state.player_cargo, save) == .exit) {
+                should_exit = true;
+                break;
+            }
+        }
+        if (!should_exit and state.window.mouse_clicked) {
+            if (sd.handleClick(fb_pos.x, fb_pos.y, &state.player_credits, &state.player_cargo, save) == .exit) {
+                should_exit = true;
+            }
+        }
+        if (should_exit) {
+            sd.deinit();
+            state.ship_dealer_ui = null;
+            performAutoSaveNow(state);
+            if (state.loaded_scene) |ls| {
+                if (ls.palette) |p| state.palette = p;
+            }
+            return;
+        }
+
+        const small_font: ?*const text_mod.Font = if (state.conv_font) |*f| f else if (state.comm_font) |*f| f else if (state.hud_font) |*f| f else null;
+        const is_hover = sd.hoverLabel(fb_pos.x, fb_pos.y).len > 0;
+        const cursor = if (is_hover) state.cursor_hover orelse state.cursor_idle else state.cursor_idle orelse state.cursor_hover;
+        sd.render(&state.fb, &state.palette, small_font, cursor, fb_pos.x, fb_pos.y, state.player_credits, &state.player_cargo, save);
+        state.fb.applyPalette(&state.palette);
+        state.fb.presentWithMode(
+            state.renderer,
+            @intCast(state.window.width),
+            @intCast(state.window.height),
+            state.viewport_mode,
+        );
+        return;
+    }
 
     // If Mission Computer terminal is open, handle & render it on top of the landed state
     if (state.mission_ui) |*mu| {
@@ -1594,6 +1817,12 @@ fn updateLanded(state: *GameState) void {
                 .mission_computer => {
                     openMissionComputer(state);
                 },
+                .ship_dealer => {
+                    openShipDealer(state);
+                },
+                .equipment_dealer => |ship_id| {
+                    startShipPurchaseConversation(state, ship_id);
+                },
                 .bar_conversation, .bartender_conversation => {
                     openConversation(state, result.region.*);
                 },
@@ -1742,11 +1971,59 @@ fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
 }
 
 fn finishConversation(state: *GameState) void {
+    const accepted_ship = if (state.active_conversation) |*cv|
+        cv.accepted_choice
+    else
+        false;
+
     if (state.active_conversation) |*cv| {
         cv.deinit();
         state.active_conversation = null;
     }
+
+    const pending = state.pending_ship_purchase;
+    state.pending_ship_purchase = null;
+
     state.state_machine.transition(.landed) catch return;
+
+    var completed_ship_purchase = false;
+    if (accepted_ship) {
+        if (pending) |deal| {
+            const new_ship = ship_dealer_ui_mod.playableShipById(deal.target_ship_id);
+            const save = ensureCurrentSave(state);
+            state.player_credits = deal.remaining_credits;
+            save.credits = deal.remaining_credits;
+            save.current_ship_id = deal.target_ship_id;
+            save.equipment_count = 0;
+            save.equipment_ids = @splat(0);
+            ship_dealer_ui_mod.initShipHealthOnSave(save, deal.target_ship_id);
+
+            // Transfer existing cargo into the new ship's cargo hold (clamped to new capacity)
+            var new_hold = tractor_cargo_mod.CargoHold.init(new_ship.base_cargo);
+            for (state.player_cargo.entries) |slot| {
+                if (slot) |entry| {
+                    const free_space = new_hold.capacity -| new_hold.used;
+                    const qty = @min(entry.quantity, free_space);
+                    if (qty > 0) _ = new_hold.addCargo(entry.commodity_id, qty);
+                }
+            }
+            state.player_cargo = new_hold;
+            save.cargo_capacity = new_hold.capacity;
+            performAutoSaveNow(state);
+            completed_ship_purchase = true;
+        }
+    }
+
+    if (completed_ship_purchase) {
+        // Reload the showroom scene so the newly purchased ship replaces the traded-in ship sprite
+        if (state.state_machine.current_room) |room_id| {
+            if (state.state_machine.current_scene) |scene_id| {
+                loadLandingScene(state, room_id, scene_id);
+                return;
+            }
+        }
+    }
+
     if (state.loaded_scene) |ls| {
         if (ls.palette) |p| state.palette = p;
     } else if (state.state_machine.current_room) |room_id| {
@@ -2089,7 +2366,9 @@ fn initGameState(
         .loaded_scene = null,
         .exchange_ui = null,
         .mission_ui = null,
+        .ship_dealer_ui = null,
         .active_conversation = null,
+        .pending_ship_purchase = null,
         .conversation_count = 0,
         .active_missions = undefined,
         .active_mission_count = 0,
