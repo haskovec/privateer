@@ -1814,6 +1814,7 @@ fn updateSpaceFlight(state: *GameState) void {
     }
 
     // 3. Normal space flight key handling (F1-F4 views, N nav map, A autopilot, J jump, L/ESC land)
+    const was_autopilot = sf.autopilot.isEngaged();
     for (state.window.keyEvents()) |ev| {
         const flight_act = sf.handleKey(ev.key);
         switch (flight_act) {
@@ -1854,7 +1855,7 @@ fn updateSpaceFlight(state: *GameState) void {
                 }
 
                 const origin_sys = sf.current_system;
-                sf.autopilot.disengage();
+                sf.disengageAutopilot();
                 if (state.tre_index.findEntry(space_flight_mod.JUMP_PAK)) |je| {
                     if (tre.extractFileData(state.tre_data, je.offset, je.size)) |jdata| {
                         if (space_flight_mod.JumpSequence.init(state.allocator, jdata, origin_sys, dest_sys)) |seq| {
@@ -1877,7 +1878,7 @@ fn updateSpaceFlight(state: *GameState) void {
 
                 const base_idx = target_base orelse {
                     if (ev.key == privateer.sdl.raw.SDLK_ESCAPE and sf.autopilot.isEngaged()) {
-                        sf.autopilot.disengage();
+                        sf.disengageAutopilot();
                         sf.setStatus("AUTOPILOT DISENGAGED");
                     } else {
                         sf.setStatus("AUTOPILOT TO A BASE TO LAND");
@@ -1907,10 +1908,14 @@ fn updateSpaceFlight(state: *GameState) void {
     }
 
     const dt: f32 = 1.0 / @as(f32, @floatFromInt(privateer.window.TARGET_FPS));
-    const was_autopilot = sf.autopilot.isEngaged();
+    if (was_autopilot and !sf.autopilot.isEngaged()) {
+        // Zero sticky keyboard throttle immediately if autopilot was cancelled via A/ESC
+        state.window.keyboard.setThrottle(0.0);
+    }
+    const ap_before_update = sf.autopilot.isEngaged();
     const input = state.window.getFlightInput();
     sf.update(input, dt);
-    if (was_autopilot and !sf.autopilot.isEngaged()) {
+    if (ap_before_update and !sf.autopilot.isEngaged()) {
         // Zero sticky keyboard throttle on autopilot arrival so the ship holds station at the nav point
         state.window.keyboard.setThrottle(0.0);
     }

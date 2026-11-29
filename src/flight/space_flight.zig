@@ -612,10 +612,17 @@ pub const SpaceFlight = struct {
         self.setStatus(std.fmt.bufPrint(&buf, "AUTOPILOT: {s}", .{lbl}) catch "AUTOPILOT ENGAGED");
     }
 
+    /// Disengage autopilot cleanly and drop out of high-speed autopilot cruise velocity.
+    pub fn disengageAutopilot(self: *SpaceFlight) void {
+        self.autopilot.disengage();
+        self.flight.setThrottle(0.0);
+        self.flight.velocity = flight_physics.Vec3.zero;
+    }
+
     /// Toggle autopilot on (`A`) or off if currently engaged.
     pub fn toggleAutopilot(self: *SpaceFlight) void {
         if (self.autopilot.isEngaged()) {
-            self.autopilot.disengage();
+            self.disengageAutopilot();
             self.setStatus("AUTOPILOT DISENGAGED");
         } else {
             self.engageAutopilotToSelected();
@@ -1188,7 +1195,16 @@ test "SpaceFlight autopilot navigates from base nav point to jump point and reac
     sf.engageAutopilotToSelected();
     try std.testing.expect(sf.autopilot.isEngaged());
 
-    // Simulate ~4 seconds at 60fps -> ship arrives at the Jump Point
+    // Step mid-course so ship accelerates to autopilot cruise speed, then cancel with A -> velocity clears immediately
+    sf.update(.{}, 1.0 / 60.0);
+    try std.testing.expect(sf.flight.speed() > sf.flight.stats.max_speed);
+    _ = sf.handleKey(sdl_raw.SDLK_A);
+    try std.testing.expect(!sf.autopilot.isEngaged());
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), sf.flight.speed(), 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), sf.flight.throttle, 1e-4);
+
+    // Re-engage autopilot and simulate ~4 seconds at 60fps -> ship arrives at the Jump Point
+    sf.engageAutopilotToSelected();
     var tick: usize = 0;
     while (tick < 300 and sf.autopilot.isEngaged()) : (tick += 1) {
         sf.update(.{}, 1.0 / 60.0);
