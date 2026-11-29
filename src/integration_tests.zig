@@ -4317,7 +4317,7 @@ test "integration: real Ship Dealer SHIPSTUF/SHIPART hangar UI and BUYFIGHT.PFC 
     }
     try std.testing.expect(lit_pixels > 20000);
 
-    // Find Cargo Expansion in Hardware list and purchase it (+25 tons)
+    // Find Cargo Expansion in Hardware list and purchase it (+10 tons on Tarsus)
     var cargo_list_idx: ?usize = null;
     var hw_idx: usize = 0;
     for (ui.items) |it| {
@@ -4334,7 +4334,12 @@ test "integration: real Ship Dealer SHIPSTUF/SHIPART hangar UI and BUYFIGHT.PFC 
     ui.category = .hardware;
     ui.selected_idx = cargo_list_idx.?;
     ui.executeAction(&credits, &cargo, &save);
-    try std.testing.expectEqual(@as(u16, 45), cargo.capacity);
+    try std.testing.expectEqual(@as(u16, 30), cargo.capacity);
+    try std.testing.expectEqual(@as(u8, 1), save.equipment_count);
+
+    // Duplicate Cargo Expansion purchase must be rejected
+    ui.executeAction(&credits, &cargo, &save);
+    try std.testing.expectEqual(@as(u16, 30), cargo.capacity);
     try std.testing.expectEqual(@as(u8, 1), save.equipment_count);
 
     // Sell it back

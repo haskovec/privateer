@@ -20,6 +20,7 @@ const text_mod = @import("../render/text.zig");
 const options_scene = @import("../game/options_scene.zig");
 const save_game = @import("../persistence/save_game.zig");
 const tractor_cargo = @import("../combat/tractor_cargo.zig");
+const damage_mod = @import("../combat/damage.zig");
 const sdl_raw = @import("../sdl.zig").raw;
 
 pub const SHIPSTUF_IFF = "SHIPSTUF.IFF";
@@ -27,7 +28,6 @@ pub const SHIPART_IFF = "SHIPART.IFF";
 pub const BG_RESOURCE_ID: usize = 23;
 pub const PALETTE_ID: usize = 18;
 pub const CARGO_EXPANSION_ID: u8 = 0x1B;
-pub const CARGO_EXPANSION_BONUS: u16 = 25;
 
 /// Playable ship specifications matching 1993 Privateer & `BUY*.PFC` dialogue.
 pub const PlayableShip = struct {
@@ -36,9 +36,27 @@ pub const PlayableShip = struct {
     price: i32,
     trade_in_value: i32,
     base_cargo: u16,
+    /// Extra cargo capacity added by Cargo Expansion (`0x1B`); 0 means incompatible (Centurion).
+    cargo_expansion_bonus: u16,
+    gun_mounts: u8,
+    launcher_mounts: u8,
+    max_shield_level: u8,
+    max_engine_level: u8,
+    allows_tail_turret: bool,
+    allows_top_bottom_turrets: bool,
     shipart_tag: [4]u8,
     buy_pfc: []const u8,
     same_pfc: []const u8,
+
+    /// Base hull armor & shield maxima matching `combat/damage.zig`.
+    pub fn healthSpec(self: PlayableShip) damage_mod.ShipHealthSpec {
+        return switch (self.id) {
+            1 => damage_mod.ship_health_specs.orion,
+            2 => damage_mod.ship_health_specs.centurion,
+            3 => damage_mod.ship_health_specs.galaxy,
+            else => damage_mod.ship_health_specs.tarsus,
+        };
+    }
 };
 
 pub const PLAYABLE_SHIPS = [_]PlayableShip{
@@ -46,8 +64,15 @@ pub const PLAYABLE_SHIPS = [_]PlayableShip{
         .id = 0,
         .name = "Tarsus",
         .price = 50_000,
-        .trade_in_value = 25_000,
+        .trade_in_value = 5_000,
         .base_cargo = 20,
+        .cargo_expansion_bonus = 10,
+        .gun_mounts = 2,
+        .launcher_mounts = 2,
+        .max_shield_level = 2,
+        .max_engine_level = 2,
+        .allows_tail_turret = false,
+        .allows_top_bottom_turrets = false,
         .shipart_tag = "CLNK".*,
         .buy_pfc = "BUYTUG",
         .same_pfc = "SAMETUG",
@@ -55,9 +80,16 @@ pub const PLAYABLE_SHIPS = [_]PlayableShip{
     .{
         .id = 1,
         .name = "Orion",
-        .price = 150_000,
-        .trade_in_value = 112_500,
-        .base_cargo = 35,
+        .price = 75_000,
+        .trade_in_value = 56_250,
+        .base_cargo = 50,
+        .cargo_expansion_bonus = 25,
+        .gun_mounts = 2,
+        .launcher_mounts = 1,
+        .max_shield_level = 5,
+        .max_engine_level = 5,
+        .allows_tail_turret = true,
+        .allows_top_bottom_turrets = false,
         .shipart_tag = "TUGS".*,
         .buy_pfc = "BUYTUG",
         .same_pfc = "SAMETUG",
@@ -68,6 +100,13 @@ pub const PLAYABLE_SHIPS = [_]PlayableShip{
         .price = 200_000,
         .trade_in_value = 150_000,
         .base_cargo = 50,
+        .cargo_expansion_bonus = 0,
+        .gun_mounts = 4,
+        .launcher_mounts = 2,
+        .max_shield_level = 4,
+        .max_engine_level = 4,
+        .allows_tail_turret = true,
+        .allows_top_bottom_turrets = false,
         .shipart_tag = "FIGH".*,
         .buy_pfc = "BUYFIGHT",
         .same_pfc = "SAMEFGHT",
@@ -75,9 +114,16 @@ pub const PLAYABLE_SHIPS = [_]PlayableShip{
     .{
         .id = 3,
         .name = "Galaxy",
-        .price = 250_000,
-        .trade_in_value = 187_500,
+        .price = 150_000,
+        .trade_in_value = 112_500,
         .base_cargo = 150,
+        .cargo_expansion_bonus = 75,
+        .gun_mounts = 2,
+        .launcher_mounts = 2,
+        .max_shield_level = 3,
+        .max_engine_level = 3,
+        .allows_tail_turret = false,
+        .allows_top_bottom_turrets = true,
         .shipart_tag = "MRCH".*,
         .buy_pfc = "BUYMERCH",
         .same_pfc = "SAMEMRCH",
@@ -89,6 +135,54 @@ pub fn playableShipById(ship_id: u16) PlayableShip {
         if (s.id == ship_id) return s;
     }
     return PLAYABLE_SHIPS[0];
+}
+
+/// Reset a save's armor/shield values and maxima to full health for `ship_id`.
+pub fn initShipHealthOnSave(save: *save_game.SaveGameData, ship_id: u16) void {
+    const h = damage_mod.ShipHealth.init(playableShipById(ship_id).healthSpec());
+    syncHealthToSave(save, h);
+}
+
+/// Ensure a save has non-zero per-ship armor/shield maxima (e.g. fresh default or legacy save).
+pub fn ensureShipHealthInitialized(save: *save_game.SaveGameData) void {
+    var has_max = false;
+    for (0..4) |i| {
+        if (save.max_armor[i] > 0 or save.max_shield[i] > 0) {
+            has_max = true;
+            break;
+        }
+    }
+    if (!has_max) {
+        initShipHealthOnSave(save, save.current_ship_id);
+    }
+}
+
+/// Build a `damage.ShipHealth` snapshot from a save (falling back to the ship's base spec if unset).
+pub fn healthFromSave(save: *const save_game.SaveGameData) damage_mod.ShipHealth {
+    var has_max = false;
+    for (0..4) |i| {
+        if (save.max_armor[i] > 0 or save.max_shield[i] > 0) {
+            has_max = true;
+            break;
+        }
+    }
+    if (!has_max) {
+        return damage_mod.ShipHealth.init(playableShipById(save.current_ship_id).healthSpec());
+    }
+    return .{
+        .shield = save.shield,
+        .armor = save.armor,
+        .max_shield = save.max_shield,
+        .max_armor = save.max_armor,
+    };
+}
+
+/// Copy a live `damage.ShipHealth` back into `SaveGameData`.
+pub fn syncHealthToSave(save: *save_game.SaveGameData, health: damage_mod.ShipHealth) void {
+    save.shield = health.shield;
+    save.armor = health.armor;
+    save.max_shield = health.max_shield;
+    save.max_armor = health.max_armor;
 }
 
 /// Trade-in quote for upgrading from `current_ship_id` to `target_ship_id`.
@@ -475,6 +569,175 @@ pub const ShipDealerUI = struct {
         return n;
     }
 
+    fn countInstalledInRange(save: *const save_game.SaveGameData, min_id: u8, max_id: u8) usize {
+        const count = @min(@as(usize, save.equipment_count), save_game.MAX_EQUIPMENT);
+        var n: usize = 0;
+        for (save.equipment_ids[0..count]) |eq| {
+            if (eq >= min_id and eq <= max_id) n += 1;
+        }
+        return n;
+    }
+
+    fn countInstalledAny(save: *const save_game.SaveGameData, ids: []const u8) usize {
+        const count = @min(@as(usize, save.equipment_count), save_game.MAX_EQUIPMENT);
+        var n: usize = 0;
+        for (save.equipment_ids[0..count]) |eq| {
+            for (ids) |id| {
+                if (eq == id) {
+                    n += 1;
+                    break;
+                }
+            }
+        }
+        return n;
+    }
+
+    /// Validate per-ship compatibility, slot limits, and uniqueness before installing `item`.
+    /// Returns `null` if the purchase is allowed, or a user-facing rejection message.
+    pub fn validateInstall(ship: PlayableShip, item: *const UpgradeItem, save: *const save_game.SaveGameData) ?[]const u8 {
+        if (save.equipment_count >= save_game.MAX_EQUIPMENT) {
+            return "Equipment bays full!";
+        }
+
+        const id = item.id;
+
+        // Forward/turret energy guns (`0x00`..`0x07`)
+        if (id <= 0x07) {
+            const installed_guns = countInstalledInRange(save, 0x00, 0x07);
+            const installed_turrets = countInstalledAny(save, &.{ 0x2A, 0x2B, 0x2C });
+            const max_guns: usize = @as(usize, ship.gun_mounts) + installed_turrets;
+            if (installed_guns >= max_guns) return "All gun mounts full!";
+            return null;
+        }
+
+        // Missile / Torpedo Launchers & Tractor Beam (`0x16`, `0x18`, `0x15`)
+        if (id == 0x16 or id == 0x18 or id == 0x15) {
+            if (id == 0x15 and countInstalled(save, 0x15) > 0) return "Already installed!";
+            const installed_racks = countInstalledAny(save, &.{ 0x16, 0x18, 0x15 });
+            if (installed_racks >= ship.launcher_mounts) return "All launcher racks full!";
+            return null;
+        }
+
+        // Missiles (`0x0B`..`0x0E`) require a Missile Launcher (`0x16`)
+        if (id >= 0x0B and id <= 0x0E) {
+            if (countInstalled(save, 0x16) == 0) return "Requires Missile Launcher!";
+            if (countInstalledInRange(save, 0x0B, 0x0E) >= 10) return "Missile bay full!";
+            return null;
+        }
+
+        // Proton Torpedo (`0x10`) requires a Torpedo Launcher (`0x18`)
+        if (id == 0x10) {
+            if (countInstalled(save, 0x18) == 0) return "Requires Torpedo Launcher!";
+            if (countInstalled(save, 0x10) >= 5) return "Torpedo bay full!";
+            return null;
+        }
+
+        // Shield Generators 1..5 (`0x2D`..`0x31`)
+        if (id >= 0x2D and id <= 0x31) {
+            const level: u8 = id - 0x2D + 1;
+            if (level > ship.max_shield_level) return "Incompatible with ship!";
+            if (countInstalled(save, id) > 0) return "Already installed!";
+            if (countInstalledInRange(save, 0x2D, 0x31) > 0) return "Sell current shield first!";
+            return null;
+        }
+
+        // Engine Upgrades 1..5 (`0x3C`..`0x40`)
+        if (id >= 0x3C and id <= 0x40) {
+            const level: u8 = id - 0x3C + 1;
+            if (level > ship.max_engine_level) return "Incompatible with ship!";
+            if (countInstalled(save, id) > 0) return "Already installed!";
+            if (countInstalledInRange(save, 0x3C, 0x40) > 0) return "Sell current engine first!";
+            return null;
+        }
+
+        // Armor (`0x19` Plasteel, `0x1A` Tungsten)
+        if (id == 0x19 or id == 0x1A) {
+            if (countInstalled(save, id) > 0) return "Already installed!";
+            if (countInstalledAny(save, &.{ 0x19, 0x1A }) > 0) return "Sell current armor first!";
+            return null;
+        }
+
+        // ECM Packages 1..3 (`0x34`..`0x36`)
+        if (id >= 0x34 and id <= 0x36) {
+            if (countInstalled(save, id) > 0) return "Already installed!";
+            if (countInstalledInRange(save, 0x34, 0x36) > 0) return "Sell current ECM first!";
+            return null;
+        }
+
+        // Turrets (`0x2C` Tail, `0x2A` Top, `0x2B` Bottom)
+        if (id == 0x2C) {
+            if (!ship.allows_tail_turret) return "Incompatible with ship!";
+            if (countInstalled(save, id) > 0) return "Already installed!";
+            return null;
+        }
+        if (id == 0x2A or id == 0x2B) {
+            if (!ship.allows_top_bottom_turrets) return "Incompatible with ship!";
+            if (countInstalled(save, id) > 0) return "Already installed!";
+            return null;
+        }
+
+        // Cargo Expansion (`0x1B`): once per ship, disallowed on Centurion
+        if (id == CARGO_EXPANSION_ID) {
+            if (ship.cargo_expansion_bonus == 0) return "Incompatible with ship!";
+            if (countInstalled(save, CARGO_EXPANSION_ID) > 0) return "Already installed!";
+            return null;
+        }
+
+        // Radar / Targeting Software (`0x20`..`0x26`, `0x28`, `0x29`)
+        if ((id >= 0x20 and id <= 0x26) or id == 0x28 or id == 0x29) {
+            if (countInstalled(save, id) > 0) return "Already installed!";
+            if (countInstalledAny(save, &.{ 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x28, 0x29 }) > 0) {
+                return "Sell current radar first!";
+            }
+            return null;
+        }
+
+        // Navigation Quadrant Maps (`0x37`..`0x3A`, `0x3B` All Quadrants)
+        if (id >= 0x37 and id <= 0x3A) {
+            if (countInstalled(save, id) > 0 or countInstalled(save, 0x3B) > 0) return "Already installed!";
+            return null;
+        }
+
+        // All remaining hardware & software (Jump Drive, Afterburner, Repair Droid, Jets, etc.) are unique
+        if (countInstalled(save, id) > 0) return "Already installed!";
+        return null;
+    }
+
+    /// Recompute `save.max_armor` / `save.max_shield` from ship base specs + installed armor/shields,
+    /// preserving any existing hull/shield damage delta without granting free repairs.
+    fn syncHealthMaximaFromEquipment(save: *save_game.SaveGameData) void {
+        ensureShipHealthInitialized(save);
+        const spec = playableShipById(save.current_ship_id).healthSpec();
+        const base_armor = [4]f32{ spec.armor_front, spec.armor_rear, spec.armor_left, spec.armor_right };
+        const base_shield = [4]f32{ spec.shield_front, spec.shield_rear, spec.shield_left, spec.shield_right };
+
+        var armor_mult: f32 = 1.0;
+        var shield_mult: f32 = 1.0;
+        const count = @min(@as(usize, save.equipment_count), save_game.MAX_EQUIPMENT);
+        for (save.equipment_ids[0..count]) |eq| {
+            if (eq == 0x19) {
+                armor_mult = @max(armor_mult, 1.5);
+            } else if (eq == 0x1A) {
+                armor_mult = @max(armor_mult, 2.0);
+            } else if (eq >= 0x2D and eq <= 0x31) {
+                const lvl: f32 = @floatFromInt(eq - 0x2D + 1);
+                shield_mult = @max(shield_mult, 1.0 + 0.25 * lvl);
+            }
+        }
+
+        for (0..4) |i| {
+            const new_max_a = base_armor[i] * armor_mult;
+            const dmg_a = @max(0.0, save.max_armor[i] - save.armor[i]);
+            save.max_armor[i] = new_max_a;
+            save.armor[i] = std.math.clamp(new_max_a - dmg_a, 0.0, new_max_a);
+
+            const new_max_s = base_shield[i] * shield_mult;
+            const dmg_s = @max(0.0, save.max_shield[i] - save.shield[i]);
+            save.max_shield[i] = new_max_s;
+            save.shield[i] = std.math.clamp(new_max_s - dmg_s, 0.0, new_max_s);
+        }
+    }
+
     fn clampSelection(self: *ShipDealerUI, save: *const save_game.SaveGameData) void {
         const count = self.visibleListCount(save);
         if (count == 0) {
@@ -509,15 +772,18 @@ pub const ShipDealerUI = struct {
         cargo: *tractor_cargo.CargoHold,
         save: *save_game.SaveGameData,
     ) void {
+        ensureShipHealthInitialized(save);
+        const ship = playableShipById(self.ship_id);
+
         switch (self.mode) {
             .buy => {
                 const item = self.itemAtListIndex(self.selected_idx, save) orelse return;
-                if (credits.* < item.buy_price) {
-                    self.setStatus("Insufficient credits!");
+                if (validateInstall(ship, item, save)) |reason| {
+                    self.setStatus(reason);
                     return;
                 }
-                if (save.equipment_count >= save_game.MAX_EQUIPMENT) {
-                    self.setStatus("Equipment bays full!");
+                if (credits.* < item.buy_price) {
+                    self.setStatus("Insufficient credits!");
                     return;
                 }
                 credits.* -= item.buy_price;
@@ -526,8 +792,10 @@ pub const ShipDealerUI = struct {
                 save.equipment_count += 1;
 
                 if (item.id == CARGO_EXPANSION_ID) {
-                    cargo.capacity +|= CARGO_EXPANSION_BONUS;
+                    cargo.capacity +|= ship.cargo_expansion_bonus;
                     save.cargo_capacity = cargo.capacity;
+                } else if (item.id == 0x19 or item.id == 0x1A or (item.id >= 0x2D and item.id <= 0x31)) {
+                    syncHealthMaximaFromEquipment(save);
                 }
 
                 var buf: [48]u8 = undefined;
@@ -541,11 +809,12 @@ pub const ShipDealerUI = struct {
                 const item = self.findItemById(eq_id);
 
                 if (eq_id == CARGO_EXPANSION_ID) {
-                    if (cargo.capacity < CARGO_EXPANSION_BONUS or cargo.used > cargo.capacity - CARGO_EXPANSION_BONUS) {
+                    const bonus = ship.cargo_expansion_bonus;
+                    if (cargo.capacity < bonus or cargo.used > cargo.capacity - bonus) {
                         self.setStatus("Empty cargo before selling!");
                         return;
                     }
-                    cargo.capacity -= CARGO_EXPANSION_BONUS;
+                    cargo.capacity -= bonus;
                     save.cargo_capacity = cargo.capacity;
                 }
 
@@ -560,6 +829,9 @@ pub const ShipDealerUI = struct {
                 }
                 save.equipment_ids[count - 1] = 0;
                 save.equipment_count -= 1;
+                if (eq_id == 0x19 or eq_id == 0x1A or (eq_id >= 0x2D and eq_id <= 0x31)) {
+                    syncHealthMaximaFromEquipment(save);
+                }
                 self.clampSelection(save);
 
                 var buf: [48]u8 = undefined;
@@ -824,12 +1096,25 @@ pub const ShipDealerUI = struct {
                 },
                 .repair => {
                     const ship = playableShipById(self.ship_id);
+                    const health = healthFromSave(save);
+                    var cur_armor: f32 = 0;
+                    var max_armor: f32 = 0;
+                    var cur_shield: f32 = 0;
+                    var max_shield: f32 = 0;
+                    for (0..4) |i| {
+                        cur_armor += health.armor[i];
+                        max_armor += health.max_armor[i];
+                        cur_shield += health.shield[i];
+                        max_shield += health.max_shield[i];
+                    }
+                    const armor_pct: u32 = if (max_armor > 0) @intFromFloat(@round(cur_armor * 100.0 / max_armor)) else 100;
+                    const shield_pct: u32 = if (max_shield > 0) @intFromFloat(@round(cur_shield * 100.0 / max_shield)) else 100;
                     const cost = computeRepairCost(save);
                     var buf: [48]u8 = undefined;
-                    _ = f.drawTextColored(fb, 10, 124, std.fmt.bufPrint(&buf, "Ship: {s}", .{ship.name}) catch "", bright_idx);
-                    _ = f.drawTextColored(fb, 10, 136, std.fmt.bufPrint(&buf, "Cargo Hold: {d}/{d} t", .{ cargo.used, cargo.capacity }) catch "", bright_idx);
+                    _ = f.drawTextColored(fb, 10, 124, std.fmt.bufPrint(&buf, "Ship: {s}  Cargo: {d}/{d}t", .{ ship.name, cargo.used, cargo.capacity }) catch "", bright_idx);
+                    _ = f.drawTextColored(fb, 10, 136, std.fmt.bufPrint(&buf, "Hull: {d}%  Shields: {d}%", .{ armor_pct, shield_pct }) catch "", bright_idx);
                     _ = f.drawTextColored(fb, 10, 148, std.fmt.bufPrint(&buf, "Upgrades: {d}/{d}", .{ save.equipment_count, save_game.MAX_EQUIPMENT }) catch "", bright_idx);
-                    const cond = if (cost == 0) "Hull/Shields: 100%" else (std.fmt.bufPrint(&buf, "Repair Cost: {d} cr", .{cost}) catch "");
+                    const cond = if (cost == 0) "Integrity: 100%" else (std.fmt.bufPrint(&buf, "Repair Cost: {d} cr", .{cost}) catch "");
                     _ = f.drawTextColored(fb, 10, 162, cond, accent_idx);
 
                     drawTab(fb, f, UI_RECTS.btn_action, "REPAIR ALL", UI_RECTS.btn_action.contains(mx, my), accent_idx, bright_idx, highlight_bg);
@@ -938,16 +1223,27 @@ fn makeMockDealer(allocator: std.mem.Allocator) !ShipDealerUI {
     };
 }
 
-test "computeShipTradeQuote calculates trade-in, extras, and remaining credits" {
-    const q1 = computeShipTradeQuote(0, 2, 180_000, 10_000);
-    // 180,000 + 25,000 (Tarsus) + 10,000 (extras) - 200,000 (Centurion) = 15,000
-    try std.testing.expect(q1.canAfford());
-    try std.testing.expectEqual(@as(i32, 25_000), q1.trade_in_value);
-    try std.testing.expectEqual(@as(i32, 200_000), q1.new_ship_price);
-    try std.testing.expectEqual(@as(i32, 15_000), q1.remaining_credits);
+test "computeShipTradeQuote calculates authentic 1993 trade-in, extras, and remaining credits" {
+    // Tarsus (5,000 trade-in) -> Orion (75,000 price, 50t cargo)
+    const q_orion = computeShipTradeQuote(0, 1, 70_000, 10_000);
+    // 70,000 + 5,000 + 10,000 - 75,000 = 10,000
+    try std.testing.expect(q_orion.canAfford());
+    try std.testing.expectEqual(@as(i32, 5_000), q_orion.trade_in_value);
+    try std.testing.expectEqual(@as(i32, 75_000), q_orion.new_ship_price);
+    try std.testing.expectEqual(@as(u16, 50), q_orion.target_ship.base_cargo);
+    try std.testing.expectEqual(@as(i32, 10_000), q_orion.remaining_credits);
 
+    // Tarsus (5,000) -> Centurion (200,000) with 190,000 cr + 10,000 extras = 5,000 remaining
+    const q1 = computeShipTradeQuote(0, 2, 190_000, 10_000);
+    try std.testing.expect(q1.canAfford());
+    try std.testing.expectEqual(@as(i32, 5_000), q1.trade_in_value);
+    try std.testing.expectEqual(@as(i32, 200_000), q1.new_ship_price);
+    try std.testing.expectEqual(@as(i32, 5_000), q1.remaining_credits);
+
+    // Tarsus (5,000) -> Galaxy (150,000) unaffordable with 10,000 cr
     const q2 = computeShipTradeQuote(0, 3, 10_000, 0);
     try std.testing.expect(!q2.canAfford());
+    try std.testing.expectEqual(@as(i32, 150_000), q2.new_ship_price);
     try std.testing.expect(q2.remaining_credits < 0);
 }
 
@@ -966,16 +1262,20 @@ test "ShipDealerUI buy, Cargo Expansion boost, sell, and insufficient credits" {
     try std.testing.expectEqual(@as(u8, 1), save.equipment_count);
     try std.testing.expectEqual(@as(u16, 0x00), save.equipment_ids[0]);
 
-    // Select Cargo Expansion (index 1) and buy (5,000 cr -> 0 cr left, cargo 20 -> 45)
+    // Select Cargo Expansion (index 1) and buy (5,000 cr -> 0 cr left, Tarsus cargo 20 -> 30)
     _ = ui.handleKey(sdl_raw.SDLK_DOWN, &credits, &cargo, &save);
     ui.executeAction(&credits, &cargo, &save);
     try std.testing.expectEqual(@as(i32, 0), credits);
-    try std.testing.expectEqual(@as(u16, 45), cargo.capacity);
+    try std.testing.expectEqual(@as(u16, 30), cargo.capacity);
     try std.testing.expectEqual(@as(u8, 2), save.equipment_count);
 
-    // Try buying again with 0 credits -> rejected
+    // Try buying Cargo Expansion again even with credits -> rejected as duplicate
+    credits = 50_000;
     ui.executeAction(&credits, &cargo, &save);
     try std.testing.expectEqual(@as(u8, 2), save.equipment_count);
+    try std.testing.expectEqual(@as(u16, 30), cargo.capacity);
+    try std.testing.expectEqual(@as(i32, 50_000), credits);
+    credits = 0;
 
     // Switch to SELL mode and sell Laser (+750 cr)
     _ = ui.handleKey(sdl_raw.SDLK_S, &credits, &cargo, &save);
@@ -984,11 +1284,82 @@ test "ShipDealerUI buy, Cargo Expansion boost, sell, and insufficient credits" {
     try std.testing.expectEqual(@as(u8, 1), save.equipment_count);
     try std.testing.expectEqual(@as(u16, CARGO_EXPANSION_ID), save.equipment_ids[0]);
 
-    // Sell Cargo Expansion (+3500 cr, cargo 45 -> 20)
+    // Sell Cargo Expansion (+3500 cr, Tarsus cargo 30 -> 20)
     ui.executeAction(&credits, &cargo, &save);
     try std.testing.expectEqual(@as(i32, 4250), credits);
     try std.testing.expectEqual(@as(u16, 20), cargo.capacity);
     try std.testing.expectEqual(@as(u8, 0), save.equipment_count);
+}
+
+test "ShipDealerUI enforces per-ship hardpoints, uniqueness, and compatibility" {
+    const tarsus = playableShipById(0);
+    const orion = playableShipById(1);
+    const centurion = playableShipById(2);
+    const galaxy = playableShipById(3);
+
+    var save = save_game.SaveGameData{ .current_ship_id = 0 };
+    const laser = UpgradeItem{ .id = 0x00, .category = .hardware, .buy_price = 1000, .sell_price = 750 };
+    const cargo_exp = UpgradeItem{ .id = CARGO_EXPANSION_ID, .category = .hardware, .buy_price = 5000, .sell_price = 3500 };
+    const shield2 = UpgradeItem{ .id = 0x2E, .category = .hardware, .buy_price = 30000, .sell_price = 20000 };
+    const shield3 = UpgradeItem{ .id = 0x2F, .category = .hardware, .buy_price = 50000, .sell_price = 35000 };
+    const tail_turret = UpgradeItem{ .id = 0x2C, .category = .hardware, .buy_price = 10000, .sell_price = 7500 };
+    const top_turret = UpgradeItem{ .id = 0x2A, .category = .hardware, .buy_price = 10000, .sell_price = 7500 };
+    const iris1 = UpgradeItem{ .id = 0x20, .category = .software, .buy_price = 10000, .sell_price = 7500 };
+    const iris2 = UpgradeItem{ .id = 0x21, .category = .software, .buy_price = 30000, .sell_price = 20000 };
+
+    // Tarsus: 2 gun mounts -> 3rd laser rejected
+    save.equipment_ids[0] = 0x00;
+    save.equipment_ids[1] = 0x00;
+    save.equipment_count = 2;
+    try std.testing.expect(ShipDealerUI.validateInstall(tarsus, &laser, &save) != null);
+    try std.testing.expect(ShipDealerUI.validateInstall(centurion, &laser, &save) == null);
+
+    // Centurion cannot install Cargo Expansion; Orion & Galaxy can
+    save.equipment_count = 0;
+    try std.testing.expect(ShipDealerUI.validateInstall(centurion, &cargo_exp, &save) != null);
+    try std.testing.expect(ShipDealerUI.validateInstall(orion, &cargo_exp, &save) == null);
+    try std.testing.expect(ShipDealerUI.validateInstall(galaxy, &cargo_exp, &save) == null);
+
+    // Shield level limits & single shield enforcement
+    try std.testing.expect(ShipDealerUI.validateInstall(tarsus, &shield2, &save) == null);
+    try std.testing.expect(ShipDealerUI.validateInstall(tarsus, &shield3, &save) != null);
+    save.equipment_ids[0] = shield2.id;
+    save.equipment_count = 1;
+    try std.testing.expect(ShipDealerUI.validateInstall(orion, &shield3, &save) != null);
+
+    // Turret compatibility
+    save.equipment_count = 0;
+    try std.testing.expect(ShipDealerUI.validateInstall(tarsus, &tail_turret, &save) != null);
+    try std.testing.expect(ShipDealerUI.validateInstall(orion, &tail_turret, &save) == null);
+    try std.testing.expect(ShipDealerUI.validateInstall(galaxy, &tail_turret, &save) != null);
+    try std.testing.expect(ShipDealerUI.validateInstall(galaxy, &top_turret, &save) == null);
+    try std.testing.expect(ShipDealerUI.validateInstall(orion, &top_turret, &save) != null);
+
+    // Radar software family exclusivity
+    save.equipment_ids[0] = iris1.id;
+    save.equipment_count = 1;
+    try std.testing.expect(ShipDealerUI.validateInstall(tarsus, &iris1, &save) != null);
+    try std.testing.expect(ShipDealerUI.validateInstall(tarsus, &iris2, &save) != null);
+}
+
+test "initShipHealthOnSave and ensureShipHealthInitialized populate real per-ship maxima" {
+    var save = save_game.SaveGameData{ .current_ship_id = 0 };
+    ensureShipHealthInitialized(&save);
+    try std.testing.expectEqual(@as(f32, 60), save.max_armor[0]);
+    try std.testing.expectEqual(@as(f32, 80), save.max_shield[0]);
+    try std.testing.expectEqual(@as(i32, 0), ShipDealerUI.computeRepairCost(&save));
+
+    // Simulate combat damage -> Repair tab immediately prices it
+    var h = healthFromSave(&save);
+    _ = h.applyDamage(.front, 100); // strips 80 shield + 20 armor
+    syncHealthToSave(&save, h);
+    try std.testing.expect(ShipDealerUI.computeRepairCost(&save) > 0);
+
+    // Trade-in to Orion sets Orion's full health maxima
+    initShipHealthOnSave(&save, 1);
+    try std.testing.expectEqual(@as(f32, 100), save.max_armor[0]);
+    try std.testing.expectEqual(@as(f32, 120), save.max_shield[0]);
+    try std.testing.expectEqual(@as(i32, 0), ShipDealerUI.computeRepairCost(&save));
 }
 
 test "ShipDealerUI repair restores damaged armor and shields" {

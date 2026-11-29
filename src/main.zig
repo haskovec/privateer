@@ -904,6 +904,7 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
     save.setPlayerCallsign(qt.getCallsign());
     save.credits = state.edition.startingCredits();
     save.current_ship_id = state.edition.startingShipId();
+    ship_dealer_ui_mod.initShipHealthOnSave(&save, save.current_ship_id);
     save.current_system = if (state.edition == .righteous_fire) 1 else 0;
     save.current_base = state.edition.startingBase();
     save.state = .landed;
@@ -950,6 +951,13 @@ fn captureSaveData(state: *const GameState) save_game_mod.SaveGameData {
     save.current_scene = state.state_machine.current_scene;
     if (save.current_base == 0xFF) {
         save.current_base = state.state_machine.current_room orelse state.edition.startingBase();
+    }
+
+    // Sync ship hull & shield health
+    if (state.space_flight) |sf| {
+        ship_dealer_ui_mod.syncHealthToSave(&save, sf.health);
+    } else {
+        ship_dealer_ui_mod.ensureShipHealthInitialized(&save);
     }
 
     // Sync cargo hold
@@ -1002,6 +1010,7 @@ fn applyLoadedSave(state: *GameState, loaded: save_game_mod.SaveGameData) void {
     }
 
     state.current_save = loaded;
+    ship_dealer_ui_mod.ensureShipHealthInitialized(&state.current_save.?);
     state.player_credits = loaded.credits;
     const cap = if (loaded.cargo_capacity > 0) loaded.cargo_capacity else state.edition.startingCargoCapacity();
     var hold = tractor_cargo_mod.CargoHold.init(cap);
@@ -1317,10 +1326,13 @@ fn ensureCurrentSave(state: *GameState) *save_game_mod.SaveGameData {
         var save = save_game_mod.SaveGameData{};
         save.credits = state.player_credits;
         save.current_ship_id = state.edition.startingShipId();
+        ship_dealer_ui_mod.initShipHealthOnSave(&save, save.current_ship_id);
         save.current_base = state.edition.startingBase();
         save.cargo_capacity = state.player_cargo.capacity;
         save.state = .landed;
         state.current_save = save;
+    } else {
+        ship_dealer_ui_mod.ensureShipHealthInitialized(&state.current_save.?);
     }
     return &state.current_save.?;
 }
@@ -1514,13 +1526,18 @@ fn enterSpaceFlight(state: *GameState) void {
         "ACHILLES";
 
     state.palette = space_pal;
-    state.space_flight = space_flight_mod.SpaceFlight.init(
+    var sf = space_flight_mod.SpaceFlight.init(
         ship_id,
         cockpit_data,
         space_pal,
         "TROY SYSTEM",
         base_name,
     );
+    if (state.current_save) |*sv| {
+        ship_dealer_ui_mod.ensureShipHealthInitialized(sv);
+        sf.health = ship_dealer_ui_mod.healthFromSave(sv);
+    }
+    state.space_flight = sf;
     state.window.keyboard.setThrottle(state.space_flight.?.flight.throttle);
     std.debug.print("Entered space flight ({s}, cockpit={})\n", .{
         ship_type.iffFilename(),
@@ -1569,8 +1586,11 @@ fn updateSpaceFlight(state: *GameState) void {
     // Process discrete keys (F1-F4 views, throttle presets, L/ESC land back at base)
     for (state.window.keyEvents()) |ev| {
         if (sf.handleKey(ev.key) == .land_at_base) {
+            const landed_health = sf.health;
             sf.deinit();
             state.space_flight = null;
+            const save = ensureCurrentSave(state);
+            ship_dealer_ui_mod.syncHealthToSave(save, landed_health);
             state.state_machine.transition(.landed) catch return;
             const base_idx: u8 = if (state.current_save) |sv| sv.current_base else 0;
             if (state.gameflow.findRoom(base_idx) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
@@ -1620,6 +1640,7 @@ fn updateLanded(state: *GameState) void {
         if (should_exit) {
             sd.deinit();
             state.ship_dealer_ui = null;
+            performAutoSaveNow(state);
             if (state.loaded_scene) |ls| {
                 if (ls.palette) |p| state.palette = p;
             }
@@ -1965,6 +1986,7 @@ fn finishConversation(state: *GameState) void {
 
     state.state_machine.transition(.landed) catch return;
 
+    var completed_ship_purchase = false;
     if (accepted_ship) {
         if (pending) |deal| {
             const new_ship = ship_dealer_ui_mod.playableShipById(deal.target_ship_id);
@@ -1974,8 +1996,7 @@ fn finishConversation(state: *GameState) void {
             save.current_ship_id = deal.target_ship_id;
             save.equipment_count = 0;
             save.equipment_ids = @splat(0);
-            save.armor = save.max_armor;
-            save.shield = save.max_shield;
+            ship_dealer_ui_mod.initShipHealthOnSave(save, deal.target_ship_id);
 
             // Transfer existing cargo into the new ship's cargo hold (clamped to new capacity)
             var new_hold = tractor_cargo_mod.CargoHold.init(new_ship.base_cargo);
@@ -1989,6 +2010,17 @@ fn finishConversation(state: *GameState) void {
             state.player_cargo = new_hold;
             save.cargo_capacity = new_hold.capacity;
             performAutoSaveNow(state);
+            completed_ship_purchase = true;
+        }
+    }
+
+    if (completed_ship_purchase) {
+        // Reload the showroom scene so the newly purchased ship replaces the traded-in ship sprite
+        if (state.state_machine.current_room) |room_id| {
+            if (state.state_machine.current_scene) |scene_id| {
+                loadLandingScene(state, room_id, scene_id);
+                return;
+            }
         }
     }
 

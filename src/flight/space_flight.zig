@@ -8,6 +8,7 @@
 const std = @import("std");
 const flight_physics = @import("flight_physics.zig");
 const cockpit_mod = @import("../cockpit/cockpit.zig");
+const damage_mod = @import("../combat/damage.zig");
 const pak = @import("../formats/pak.zig");
 const pal = @import("../formats/pal.zig");
 const sprite_mod = @import("../formats/sprite.zig");
@@ -183,6 +184,7 @@ const STAR_BOX: f32 = 1000.0;
 
 pub const SpaceFlight = struct {
     flight: flight_physics.FlightState,
+    health: damage_mod.ShipHealth,
     view_dir: cockpit_mod.ViewDirection = .front,
     cockpit: ?cockpit_mod.CockpitData = null,
     palette: pal.Palette,
@@ -233,8 +235,16 @@ pub const SpaceFlight = struct {
             };
         }
 
+        const health_spec = switch (ship_id) {
+            1 => damage_mod.ship_health_specs.orion,
+            2 => damage_mod.ship_health_specs.centurion,
+            3 => damage_mod.ship_health_specs.galaxy,
+            else => damage_mod.ship_health_specs.tarsus,
+        };
+
         var sf = SpaceFlight{
             .flight = fs,
+            .health = damage_mod.ShipHealth.init(health_spec),
             .cockpit = cockpit_data,
             .palette = space_palette,
             .stars = stars,
