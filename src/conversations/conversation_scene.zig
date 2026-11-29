@@ -277,6 +277,18 @@ pub fn speakerDisplayName(speaker: []const u8, pilot_callsign: []const u8, fallb
     return if (speaker.len > 0) speaker else "NPC";
 }
 
+/// Optional ship trade-in numeric tokens expanded in `BUYFIGHT`/`BUYTUG`/`BUYMERCH.PFC`:
+///   - `$U1`: trade-in value of player's current ship
+///   - `$U2`: resale value of installed equipment/add-on modules
+///   - `$U3`: purchase price of the new ship
+///   - `$U4`: remaining credits after the trade
+pub const TradeTokens = struct {
+    u1_trade_in: i32 = 0,
+    u2_extras: i32 = 0,
+    u3_price: i32 = 0,
+    u4_remaining: i32 = 0,
+};
+
 /// Expand `$NM` (player name), `$CS` (callsign), and `$BN` (base name) tokens inside a dialogue line.
 pub fn expandDialogueTokens(
     buf: []u8,
@@ -284,6 +296,18 @@ pub fn expandDialogueTokens(
     pilot_name: []const u8,
     pilot_callsign: []const u8,
     base_name: []const u8,
+) []const u8 {
+    return expandDialogueTokensWithTrade(buf, raw, pilot_name, pilot_callsign, base_name, .{});
+}
+
+/// Expand `$NM`, `$CS`, `$BN`, and ship-dealer `$U1`..`$U4` tokens inside a dialogue line.
+pub fn expandDialogueTokensWithTrade(
+    buf: []u8,
+    raw: []const u8,
+    pilot_name: []const u8,
+    pilot_callsign: []const u8,
+    base_name: []const u8,
+    trade: TradeTokens,
 ) []const u8 {
     const name = if (pilot_name.len > 0) pilot_name else "Burrows";
     const callsign = if (pilot_callsign.len > 0) pilot_callsign else "Grayson";
@@ -294,23 +318,27 @@ pub fn expandDialogueTokens(
     while (i < raw.len and out_len < buf.len) {
         if (raw[i] == '$' and i + 2 < raw.len) {
             const code = raw[i + 1 .. i + 3];
-            if (std.ascii.eqlIgnoreCase(code, "NM")) {
-                const n = @min(name.len, buf.len - out_len);
-                @memcpy(buf[out_len .. out_len + n], name[0..n]);
-                out_len += n;
-                i += 3;
-                continue;
-            }
-            if (std.ascii.eqlIgnoreCase(code, "CS")) {
-                const n = @min(callsign.len, buf.len - out_len);
-                @memcpy(buf[out_len .. out_len + n], callsign[0..n]);
-                out_len += n;
-                i += 3;
-                continue;
-            }
-            if (std.ascii.eqlIgnoreCase(code, "BN")) {
-                const n = @min(base.len, buf.len - out_len);
-                @memcpy(buf[out_len .. out_len + n], base[0..n]);
+            var num_buf: [20]u8 = undefined;
+            const replacement: ?[]const u8 = if (std.ascii.eqlIgnoreCase(code, "NM"))
+                name
+            else if (std.ascii.eqlIgnoreCase(code, "CS"))
+                callsign
+            else if (std.ascii.eqlIgnoreCase(code, "BN"))
+                base
+            else if (std.ascii.eqlIgnoreCase(code, "U1"))
+                std.fmt.bufPrint(&num_buf, "{d}", .{trade.u1_trade_in}) catch "0"
+            else if (std.ascii.eqlIgnoreCase(code, "U2"))
+                std.fmt.bufPrint(&num_buf, "{d}", .{trade.u2_extras}) catch "0"
+            else if (std.ascii.eqlIgnoreCase(code, "U3"))
+                std.fmt.bufPrint(&num_buf, "{d}", .{trade.u3_price}) catch "0"
+            else if (std.ascii.eqlIgnoreCase(code, "U4"))
+                std.fmt.bufPrint(&num_buf, "{d}", .{trade.u4_remaining}) catch "0"
+            else
+                null;
+
+            if (replacement) |rep| {
+                const n = @min(rep.len, buf.len - out_len);
+                @memcpy(buf[out_len .. out_len + n], rep[0..n]);
                 out_len += n;
                 i += 3;
                 continue;
@@ -445,6 +473,7 @@ pub const ConversationScene = struct {
     pilot_callsign_len: usize = 0,
     base_name: [24]u8 = @splat(0),
     base_name_len: usize = 0,
+    trade_tokens: TradeTokens = .{},
 
     // Decoded close-up background & NPC portrait sprites for the current line
     palette: pal.Palette,
@@ -886,12 +915,13 @@ pub const ConversationScene = struct {
                 _ = f.drawTextColored(fb, 10, 148, speaker_label, gold_idx);
 
                 var expanded_buf: [320]u8 = undefined;
-                const expanded = expandDialogueTokens(
+                const expanded = expandDialogueTokensWithTrade(
                     &expanded_buf,
                     line.text,
                     self.pilot_name[0..self.pilot_name_len],
                     self.pilot_callsign[0..self.pilot_callsign_len],
                     self.base_name[0..self.base_name_len],
+                    self.trade_tokens,
                 );
 
                 // Word-wrap across up to 3 lines inside x=10..310
@@ -1038,6 +1068,19 @@ test "expandDialogueTokens replaces $NM, $CS, and $BN case-insensitively" {
     var buf: [128]u8 = undefined;
     const out = expandDialogueTokens(&buf, "$NM. Call me $CS at $BN, $nm!", "Grayson", "HUNTER", "Achilles");
     try std.testing.expectEqualStrings("Grayson. Call me HUNTER at Achilles, Grayson!", out);
+}
+
+test "expandDialogueTokensWithTrade expands $U1 through $U4 ship trade values" {
+    var buf: [160]u8 = undefined;
+    const out = expandDialogueTokensWithTrade(
+        &buf,
+        "Price $U3, trade-in $U1 + extras $U2 leaves $U4 credits.",
+        "Grayson",
+        "HUNTER",
+        "Achilles",
+        .{ .u1_trade_in = 25000, .u2_extras = 7500, .u3_price = 200000, .u4_remaining = 32500 },
+    );
+    try std.testing.expectEqualStrings("Price 200000, trade-in 25000 + extras 7500 leaves 32500 credits.", out);
 }
 
 test "resolveRandomCuName maps randcu_1..3 to base-type bar close-ups" {

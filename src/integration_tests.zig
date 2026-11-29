@@ -4226,3 +4226,171 @@ test "integration: Bar FORM:FORE NPCs and close-up ConversationScene render with
     const pfc_name = try std.fmt.bufPrint(&pfc_buf, "{s}.PFC", .{stem});
     try std.testing.expect(tre_index.findEntry(pfc_name) != null);
 }
+
+test "integration: real Ship Dealer SHIPSTUF/SHIPART hangar UI and BUYFIGHT.PFC trade-in" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const iso_path = app_config.findGameIso(io, allocator, ".") catch return;
+    defer allocator.free(iso_path);
+    const iso_data = app_config.readFileAuto(io, allocator, iso_path) catch return;
+    defer allocator.free(iso_data);
+
+    const pvd = try iso9660.readPvd(iso_data);
+    const priv_info = iso9660.findFile(allocator, iso_data, pvd, "PRIV.TRE") catch return;
+    const priv_tre = try iso9660.readFileData(iso_data, priv_info.lba, priv_info.size);
+
+    var tre_index = try tre.TreIndex.build(allocator, priv_tre);
+    defer tre_index.deinit();
+
+    const ship_dealer_ui = @import("ui/ship_dealer_ui.zig");
+    const conv_scene_mod = @import("conversations/conversation_scene.zig");
+    const save_game = @import("persistence/save_game.zig");
+    const tractor_cargo = @import("combat/tractor_cargo.zig");
+
+    // 1. Parse real OPTIONS/SHIPSTUF.IFF (FORM:SHPM)
+    const shipstuf_entry = tre_index.findEntry("SHIPSTUF.IFF") orelse return error.MissingShipStuf;
+    const shipstuf_data = try tre.extractFileData(priv_tre, shipstuf_entry.offset, shipstuf_entry.size);
+    const items = try ship_dealer_ui.parseShipStuf(allocator, shipstuf_data);
+    defer {
+        for (items) |*it| it.deinit();
+        allocator.free(items);
+    }
+
+    var hw_count: usize = 0;
+    var sw_count: usize = 0;
+    var saw_laser = false;
+    var saw_cargo_exp = false;
+    var saw_iris = false;
+    var icon_count: usize = 0;
+    for (items) |it| {
+        if (it.category == .hardware) hw_count += 1 else sw_count += 1;
+        if (it.icon != null) icon_count += 1;
+        if (std.mem.eql(u8, it.nameSlice(), "Laser")) saw_laser = true;
+        if (it.id == ship_dealer_ui.CARGO_EXPANSION_ID) saw_cargo_exp = true;
+        if (std.mem.startsWith(u8, it.nameSlice(), "Iris")) saw_iris = true;
+    }
+    try std.testing.expect(hw_count >= 25);
+    try std.testing.expect(sw_count >= 10);
+    try std.testing.expect(icon_count >= 20);
+    try std.testing.expect(saw_laser);
+    try std.testing.expect(saw_cargo_exp);
+    try std.testing.expect(saw_iris);
+
+    // 2. Decode all 4 playable ships from OPTIONS/SHIPART.IFF (CLNK/TUGS/FIGH/MRCH)
+    const shipart_entry = tre_index.findEntry("SHIPART.IFF") orelse return error.MissingShipArt;
+    const shipart_data = try tre.extractFileData(priv_tre, shipart_entry.offset, shipart_entry.size);
+    for (0..4) |ship_id| {
+        var spr = ship_dealer_ui.loadShipHangarSprite(allocator, shipart_data, @intCast(ship_id)) orelse
+            return error.MissingShipSprite;
+        defer spr.deinit();
+        try std.testing.expect(spr.width > 100);
+        try std.testing.expect(spr.height > 80);
+    }
+
+    // 3. Init ShipDealerUI with real OPTSHPS.PAK[23] + OPTPALS.PAK[18], render, and round-trip Buy + Sell
+    const optshps_entry = tre_index.findEntry("OPTSHPS.PAK") orelse return error.MissingOptShps;
+    const optshps_data = try tre.extractFileData(priv_tre, optshps_entry.offset, optshps_entry.size);
+    var optshps_pak = try pak.parse(allocator, optshps_data);
+    defer optshps_pak.deinit();
+
+    const optpals_entry = tre_index.findEntry("OPTPALS.PAK") orelse return error.MissingOptPals;
+    const optpals_data = try tre.extractFileData(priv_tre, optpals_entry.offset, optpals_entry.size);
+    var optpals_pak = try pak.parse(allocator, optpals_data);
+    defer optpals_pak.deinit();
+
+    var ui = try ship_dealer_ui.ShipDealerUI.init(allocator, shipstuf_data, shipart_data, &optshps_pak, &optpals_pak, 0);
+    defer ui.deinit();
+    try std.testing.expect(ui.bg != null);
+    try std.testing.expect(ui.ship_sprite != null);
+    try std.testing.expect(ui.palette != null);
+
+    var credits: i32 = 50_000;
+    var cargo = tractor_cargo.CargoHold.init(20);
+    var save = save_game.SaveGameData{ .credits = credits };
+
+    var fb = framebuffer_mod.Framebuffer.create();
+    ui.render(&fb, &ui.palette.?, null, null, 160, 100, credits, &cargo, &save);
+    var lit_pixels: usize = 0;
+    for (fb.pixels) |px| {
+        if (px != 0) lit_pixels += 1;
+    }
+    try std.testing.expect(lit_pixels > 20000);
+
+    // Find Cargo Expansion in Hardware list and purchase it (+25 tons)
+    var cargo_list_idx: ?usize = null;
+    var hw_idx: usize = 0;
+    for (ui.items) |it| {
+        if (it.category == .hardware) {
+            if (it.id == ship_dealer_ui.CARGO_EXPANSION_ID) {
+                cargo_list_idx = hw_idx;
+                break;
+            }
+            hw_idx += 1;
+        }
+    }
+    try std.testing.expect(cargo_list_idx != null);
+    ui.mode = .buy;
+    ui.category = .hardware;
+    ui.selected_idx = cargo_list_idx.?;
+    ui.executeAction(&credits, &cargo, &save);
+    try std.testing.expectEqual(@as(u16, 45), cargo.capacity);
+    try std.testing.expectEqual(@as(u8, 1), save.equipment_count);
+
+    // Sell it back
+    ui.mode = .sell;
+    ui.selected_idx = 0;
+    ui.executeAction(&credits, &cargo, &save);
+    try std.testing.expectEqual(@as(u16, 20), cargo.capacity);
+    try std.testing.expectEqual(@as(u8, 0), save.equipment_count);
+
+    // 4. Load real BUYFIGHT.PFC through ConversationScene with $U1..$U4 TradeTokens
+    var conv = try conv_scene_mod.ConversationScene.init(
+        allocator,
+        &tre_index,
+        priv_tre,
+        "BUYFIGHT",
+        3,
+        0,
+        "Ship Dealer",
+        "Grayson",
+        "HUNTER",
+        "New Detroit",
+        false,
+    );
+    defer conv.deinit();
+
+    const quote = ship_dealer_ui.computeShipTradeQuote(0, 2, 200_000, 1_500);
+    conv.trade_tokens = .{
+        .u1_trade_in = quote.trade_in_value,
+        .u2_extras = quote.equipment_value,
+        .u3_price = quote.new_ship_price,
+        .u4_remaining = quote.remaining_credits,
+    };
+    try std.testing.expect(conv.script.has_choice);
+
+    // Verify $U1..$U4 expand on real BUYFIGHT.PFC dialogue lines
+    var expanded_any_trade = false;
+    var exp_buf: [512]u8 = undefined;
+    for (conv.script.lines) |line| {
+        if (std.mem.indexOf(u8, line.text, "$U") != null) {
+            const expanded = conv_scene_mod.expandDialogueTokensWithTrade(
+                &exp_buf,
+                line.text,
+                "Grayson",
+                "HUNTER",
+                "New Detroit",
+                conv.trade_tokens,
+            );
+            try std.testing.expect(std.mem.indexOf(u8, expanded, "$U") == null);
+            expanded_any_trade = true;
+        }
+    }
+    try std.testing.expect(expanded_any_trade);
+
+    var steps: usize = 0;
+    while (conv.phase == .main and steps < 50) : (steps += 1) {
+        _ = conv.advance();
+    }
+    try std.testing.expectEqual(conv_scene_mod.Phase.awaiting_choice, conv.phase);
+}

@@ -118,6 +118,7 @@ pub const save_load_ui = @import("ui/save_load_ui.zig");
 pub const edition_selector = @import("ui/edition_selector.zig");
 pub const commodity_exchange_ui = @import("ui/commodity_exchange_ui.zig");
 pub const mission_computer_ui = @import("ui/mission_computer_ui.zig");
+pub const ship_dealer_ui = @import("ui/ship_dealer_ui.zig");
 
 // Modding support
 pub const mod_loader = @import("modding/mod_loader.zig");
