@@ -4042,3 +4042,81 @@ test "integration: GAME.bin detects RF.TRE, Jolson starting area, and OPTSHPS2/O
     }
     try std.testing.expect(temple_px > 40000);
 }
+
+test "integration: Righteous Fire 19-scene opening movie plays completely through MoviePlayer" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const movie_player = @import("movie/movie_player.zig");
+
+    // Gracefully skip on machines/CI without GAME.bin (e.g. legacy GAME.DAT only)
+    const iso_data = app_config.readFileAuto(io, allocator, "GAME.bin") catch return;
+    defer allocator.free(iso_data);
+
+    const pvd = try iso9660.readPvd(iso_data);
+    const rf_info = iso9660.findFile(allocator, iso_data, pvd, "RF.TRE") catch return;
+    const rf_tre = try iso9660.readFileData(iso_data, rf_info.lba, rf_info.size);
+    var rf_index = try tre.TreIndex.build(allocator, rf_tre);
+    defer rf_index.deinit();
+
+    // 1. Verify OPEN.GEN decodes to non-silence PCM via movie_music
+    const open_pcm = try movie_music.loadTrackFromTreIndex(allocator, &rf_index, rf_tre, "open");
+    defer allocator.free(open_pcm);
+    var non_silence: usize = 0;
+    for (open_pcm) |s| {
+        if (s != 128) non_silence += 1;
+    }
+    try std.testing.expect(open_pcm.len > 100000);
+    try std.testing.expect(non_silence > 10000);
+
+    // 2. Verify BANKTEXT.PAK parses all 28 Righteous Fire opening subtitles
+    const bt_entry = rf_index.findEntry("BANKTEXT.PAK") orelse return error.FileNotFound;
+    const bt_data = try tre.extractFileData(rf_tre, bt_entry.offset, bt_entry.size);
+    var banktext = try movie_text.parse(allocator, bt_data);
+    defer banktext.deinit();
+    try std.testing.expectEqual(@as(usize, 28), banktext.count());
+
+    // 3. Parse GFMIDGAM.IFF -> OPENING.PAK (19 scenes: bankru01..bankru16 + xy/xz/xx)
+    const gfm_entry = rf_index.findEntry("GFMIDGAM.IFF") orelse return error.FileNotFound;
+    var gfm = try opening.parseMidgameTable(allocator, try tre.extractFileData(rf_tre, gfm_entry.offset, gfm_entry.size));
+    defer gfm.deinit();
+    const op_name = gfm.getOpeningFilename() orelse return error.FileNotFound;
+    const op_entry = rf_index.findEntry(op_name) orelse return error.FileNotFound;
+    const seq = try opening.parsePlaylist(allocator, try tre.extractFileData(rf_tre, op_entry.offset, op_entry.size));
+    try std.testing.expectEqual(@as(usize, 19), seq.sceneCount());
+
+    // 4. Play all 19 scenes to completion through MoviePlayer
+    var fb = framebuffer_mod.Framebuffer.create();
+    var player = movie_player.MoviePlayer.init(allocator, seq, rf_tre, &rf_index, &fb);
+    defer player.deinit();
+
+    var max_lit: usize = 0;
+    var ticks: u32 = 0;
+    while (player.status != .done and ticks < 20000) : (ticks += 1) {
+        player.update();
+        if (ticks % 60 == 30) {
+            var lit: usize = 0;
+            for (fb.pixels) |p| {
+                if (p != 0) lit += 1;
+            }
+            if (lit > max_lit) max_lit = lit;
+        }
+    }
+
+    std.debug.print(
+        "RF opening movie: status={}, ticks={d} ({d:.1}s), shots={d}, voices={d}, sfx={d}, max_lit={d}\n",
+        .{
+            player.status,
+            player.total_ticks,
+            @as(f64, @floatFromInt(player.total_ticks)) / 60.0,
+            player.total_shots,
+            player.total_voices,
+            player.total_sfx,
+            max_lit,
+        },
+    );
+    try std.testing.expectEqual(movie_player.Status.done, player.status);
+    try std.testing.expect(player.total_ticks > 1000);
+    try std.testing.expectEqual(@as(u32, 25), player.total_voices);
+    try std.testing.expect(player.total_shots >= 25);
+    try std.testing.expect(max_lit > 20000);
+}

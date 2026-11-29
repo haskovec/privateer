@@ -20,8 +20,8 @@ star systems. This project faithfully recreates that experience with enhanced gr
 
 ## How to Play
 
-1. **Supply the original game data:** Point `PRIVATEER_DATA` (or `privateer.json`) to your legally purchased copy of *Wing Commander: Privateer* (`GAME.DAT` / `PRIV.TRE`). See [SETUP.md](SETUP.md).
-2. **Start a New Game:** Run `zig build run`. On the title screen, click **New Game** (or press `N`) and register your pilot name and callsign on the **Quine 4000** terminal. You begin on **Achilles** (an agricultural base in the **Troy** system) flying a starter **Tarsus** scout/merchant ship.
+1. **Supply the original game data:** Point `PRIVATEER_DATA` (or `privateer.json`) to your legally purchased copy of *Wing Commander: Privateer* (`GAME.bin` containing `PRIV.TRE` + `RF.TRE`, or legacy `GAME.DAT`). On Windows, the engine also auto-checks the default EA App install folder if no local image is found. See [SETUP.md](SETUP.md).
+2. **Choose an Edition & Start a New Game:** Run `zig build run`. When both `PRIV.TRE` and `RF.TRE` are present, the launch-time **Edition Selector** lets you pick **Wing Commander: Privateer** (starts on **Achilles / Troy** in a Tarsus) or **Privateer: Righteous Fire** (starts on **Jolson** in a Centurion), playing that edition's opening movie (press `Esc`/click to skip). You can also launch directly with `--edition privateer` or `--edition rf` (`--rf`). On the title screen, click **New Game** (or press `N`) and register your pilot name and callsign on the **Quine 4000** terminal.
 3. **Explore the Base:** Move the crosshair over the scene to highlight hotspots and left-click to move between rooms:
    - **Landing Pad:** Click your ship (**Launch**) to take off into space, or enter the **Main Concourse**.
    - **Main Concourse:** Central hub leading to the **Commodity Exchange** (buy low, sell high across different base types), **Mission Computer** (accept patrol, cargo, scout, and bounty contracts for credits), **Bar** (rumors and plot fixers), **Ship Dealer** (repair hull/armor, upgrade gear, or buy a new ship), and guild terminals.

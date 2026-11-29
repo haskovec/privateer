@@ -113,6 +113,7 @@ pub const BforRecord = struct {
     }
 
     /// Well-known BFOR/AFTR opcodes verified from PRCD.EXE CEXECUTE.CPP.
+    pub const OP_FADE_OUT: u16 = 4;
     pub const OP_PLAY_SHOT: u16 = 6;
     pub const OP_CLR_BACK: u16 = 7;
     pub const OP_CLR_FRONT: u16 = 8;
@@ -461,24 +462,60 @@ fn parseCommandChunks(allocator: std.mem.Allocator, container: *const iff.Chunk,
 }
 
 /// Parse a single FORM:SCEN container inside FORM:ACTS.
+/// Supports both direct chunks (`FILD`, `SPRI`, `BFOR`, `AFTR`) and nested `FORM:FRAM`
+/// frame containers used extensively in Righteous Fire opening scenes (`BANKRU03..15.IFF`).
 fn parseSceneBlock(allocator: std.mem.Allocator, scen_form: *const iff.Chunk) MovieError!SceneBlock {
-    const field_cmds = try parseFildChunks(allocator, scen_form);
-    errdefer if (field_cmds.len > 0) allocator.free(field_cmds);
+    var fild_list: std.ArrayListUnmanaged(FieldCommand) = .empty;
+    errdefer fild_list.deinit(allocator);
+    var spri_list: std.ArrayListUnmanaged(SpriteCommand) = .empty;
+    errdefer spri_list.deinit(allocator);
+    var bfor_list: std.ArrayListUnmanaged(BforRecord) = .empty;
+    errdefer bfor_list.deinit(allocator);
+    var aftr_list: std.ArrayListUnmanaged(BforRecord) = .empty;
+    errdefer aftr_list.deinit(allocator);
 
-    const sprite_cmds = try parseSpriChunks(allocator, scen_form);
-    errdefer if (sprite_cmds.len > 0) allocator.free(sprite_cmds);
+    const direct_fild = try parseFildChunks(allocator, scen_form);
+    defer if (direct_fild.len > 0) allocator.free(direct_fild);
+    fild_list.appendSlice(allocator, direct_fild) catch return MovieError.OutOfMemory;
 
-    const bfor_cmds = try parseCommandChunks(allocator, scen_form, "BFOR".*);
-    errdefer if (bfor_cmds.len > 0) allocator.free(bfor_cmds);
+    const direct_spri = try parseSpriChunks(allocator, scen_form);
+    defer if (direct_spri.len > 0) allocator.free(direct_spri);
+    spri_list.appendSlice(allocator, direct_spri) catch return MovieError.OutOfMemory;
 
-    const aftr_cmds = try parseCommandChunks(allocator, scen_form, "AFTR".*);
-    errdefer if (aftr_cmds.len > 0) allocator.free(aftr_cmds);
+    const direct_bfor = try parseCommandChunks(allocator, scen_form, "BFOR".*);
+    defer if (direct_bfor.len > 0) allocator.free(direct_bfor);
+    bfor_list.appendSlice(allocator, direct_bfor) catch return MovieError.OutOfMemory;
+
+    const direct_aftr = try parseCommandChunks(allocator, scen_form, "AFTR".*);
+    defer if (direct_aftr.len > 0) allocator.free(direct_aftr);
+    aftr_list.appendSlice(allocator, direct_aftr) catch return MovieError.OutOfMemory;
+
+    // Descend into any nested FORM:FRAM containers inside FORM:SCEN (used by RF robot dialogue scenes)
+    const fram_forms = scen_form.findForms(allocator, "FRAM".*) catch return MovieError.OutOfMemory;
+    defer allocator.free(fram_forms);
+    for (fram_forms) |fram| {
+        const ff = try parseFildChunks(allocator, fram);
+        defer if (ff.len > 0) allocator.free(ff);
+        fild_list.appendSlice(allocator, ff) catch return MovieError.OutOfMemory;
+
+        const fs = try parseSpriChunks(allocator, fram);
+        defer if (fs.len > 0) allocator.free(fs);
+        spri_list.appendSlice(allocator, fs) catch return MovieError.OutOfMemory;
+
+        const fb = try parseCommandChunks(allocator, fram, "BFOR".*);
+        defer if (fb.len > 0) allocator.free(fb);
+        bfor_list.appendSlice(allocator, fb) catch return MovieError.OutOfMemory;
+
+        const fa = try parseCommandChunks(allocator, fram, "AFTR".*);
+        defer if (fa.len > 0) allocator.free(fa);
+        aftr_list.appendSlice(allocator, fa) catch return MovieError.OutOfMemory;
+    }
 
     return .{
-        .field_commands = field_cmds,
-        .sprite_commands = sprite_cmds,
-        .bfor_cmds = bfor_cmds,
-        .aftr_cmds = aftr_cmds,
+        .field_commands = fild_list.toOwnedSlice(allocator) catch return MovieError.OutOfMemory,
+        .sprite_commands = spri_list.toOwnedSlice(allocator) catch return MovieError.OutOfMemory,
+        .bfor_cmds = bfor_list.toOwnedSlice(allocator) catch return MovieError.OutOfMemory,
+        .aftr_cmds = aftr_list.toOwnedSlice(allocator) catch return MovieError.OutOfMemory,
     };
 }
 
@@ -690,4 +727,71 @@ test "parse rejects too-short data" {
     const allocator = std.testing.allocator;
     const result = parse(allocator, "short");
     try std.testing.expectError(MovieError.InvalidFormat, result);
+}
+
+test "parse descends into nested FORM:FRAM inside FORM:SCEN (Righteous Fire)" {
+    const allocator = std.testing.allocator;
+
+    // Build a minimal FORM:MOVI -> FORM:ACTS -> FORM:SCEN -> FORM:FRAM -> BFOR(OP_PLAY_SHOT)
+    var bfor_payload: [24]u8 = @splat(0);
+    std.mem.writeInt(u16, bfor_payload[0..2], BforRecord.OP_PLAY_SHOT, .little);
+    std.mem.writeInt(u16, bfor_payload[2..4], 34, .little);
+
+    // BFOR chunk (8 + 24 = 32 bytes)
+    var bfor_chunk: [32]u8 = undefined;
+    @memcpy(bfor_chunk[0..4], "BFOR");
+    std.mem.writeInt(u32, bfor_chunk[4..8], 24, .big);
+    @memcpy(bfor_chunk[8..32], &bfor_payload);
+
+    // FORM:FRAM (12 + 32 = 44 bytes; size = 4 + 32 = 36)
+    var fram_chunk: [44]u8 = undefined;
+    @memcpy(fram_chunk[0..4], "FORM");
+    std.mem.writeInt(u32, fram_chunk[4..8], 36, .big);
+    @memcpy(fram_chunk[8..12], "FRAM");
+    @memcpy(fram_chunk[12..44], &bfor_chunk);
+
+    // FORM:SCEN (12 + 44 = 56 bytes; size = 4 + 44 = 48)
+    var scen_chunk: [56]u8 = undefined;
+    @memcpy(scen_chunk[0..4], "FORM");
+    std.mem.writeInt(u32, scen_chunk[4..8], 48, .big);
+    @memcpy(scen_chunk[8..12], "SCEN");
+    @memcpy(scen_chunk[12..56], &fram_chunk);
+
+    // FORM:ACTS (12 + 56 = 68 bytes; size = 4 + 56 = 60)
+    var acts_chunk: [68]u8 = undefined;
+    @memcpy(acts_chunk[0..4], "FORM");
+    std.mem.writeInt(u32, acts_chunk[4..8], 60, .big);
+    @memcpy(acts_chunk[8..12], "ACTS");
+    @memcpy(acts_chunk[12..68], &scen_chunk);
+
+    // SPED chunk (8 + 2 = 10 bytes)
+    var sped_chunk: [10]u8 = undefined;
+    @memcpy(sped_chunk[0..4], "SPED");
+    std.mem.writeInt(u32, sped_chunk[4..8], 2, .big);
+    std.mem.writeInt(u16, sped_chunk[8..10], 4, .little);
+
+    // FILE chunk (8 + 6 = 14 bytes: slot=0, "a.p\0")
+    var file_chunk: [14]u8 = undefined;
+    @memcpy(file_chunk[0..4], "FILE");
+    std.mem.writeInt(u32, file_chunk[4..8], 6, .big);
+    std.mem.writeInt(u16, file_chunk[8..10], 0, .little);
+    @memcpy(file_chunk[10..14], "a.p\x00");
+
+    // FORM:MOVI (12 + 10 + 14 + 68 = 104 bytes; size = 4 + 10 + 14 + 68 = 96)
+    var movi_chunk: [104]u8 = undefined;
+    @memcpy(movi_chunk[0..4], "FORM");
+    std.mem.writeInt(u32, movi_chunk[4..8], 96, .big);
+    @memcpy(movi_chunk[8..12], "MOVI");
+    @memcpy(movi_chunk[12..22], &sped_chunk);
+    @memcpy(movi_chunk[22..36], &file_chunk);
+    @memcpy(movi_chunk[36..104], &acts_chunk);
+
+    var script = try parse(allocator, &movi_chunk);
+    defer script.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), script.acts_blocks.len);
+    try std.testing.expectEqual(@as(usize, 1), script.acts_blocks[0].scenes.len);
+    try std.testing.expectEqual(@as(usize, 1), script.acts_blocks[0].scenes[0].bfor_cmds.len);
+    try std.testing.expectEqual(@as(u16, BforRecord.OP_PLAY_SHOT), script.acts_blocks[0].scenes[0].bfor_cmds[0].opcode);
+    try std.testing.expectEqual(@as(u16, 34), script.acts_blocks[0].scenes[0].bfor_cmds[0].target);
 }
