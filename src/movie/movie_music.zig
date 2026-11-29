@@ -73,7 +73,8 @@ pub fn loadOpeningMusic(allocator: std.mem.Allocator, file_data: []const u8) Mov
     return pcm;
 }
 
-/// Load an opening/cinematic XMIDI track by basename stem (e.g. `"opening"` or `"open"`).
+/// Load an opening/cinematic XMIDI track by basename stem (e.g. `"opening"` or `"open"`),
+/// or by DOS/POSIX path (e.g. `"..\\..\\data\\sound\\open"`).
 /// Tries `<STEM>.GEN` (General MIDI) first, then `<STEM>.ADL` (AdLib).
 pub fn loadTrackFromTreIndex(
     allocator: std.mem.Allocator,
@@ -81,12 +82,13 @@ pub fn loadTrackFromTreIndex(
     tre_data: []const u8,
     track_stem: []const u8,
 ) MovieMusicError![]u8 {
-    if (track_stem.len == 0 or track_stem.len > 48) return MovieMusicError.MusicNotFound;
+    const stem = std.fs.path.basenameWindows(track_stem);
+    if (stem.len == 0 or stem.len > 48) return MovieMusicError.MusicNotFound;
 
     const exts = [_][]const u8{ ".GEN", ".ADL" };
     for (exts) |ext| {
         var name_buf: [64]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buf, "{s}{s}", .{ track_stem, ext }) catch continue;
+        const name = std.fmt.bufPrint(&name_buf, "{s}{s}", .{ stem, ext }) catch continue;
         if (index.findEntry(name)) |entry| {
             const file_data = tre.extractFileData(tre_data, entry.offset, entry.size) catch return MovieMusicError.MusicNotFound;
             return loadOpeningMusic(allocator, file_data);
@@ -186,4 +188,38 @@ test "loadTrackFromTreIndex rejects empty or overly long stems" {
         loadTrackFromTreIndex(allocator, &empty_index, &.{}, &long_stem),
     );
     try std.testing.expectError(MovieMusicError.MusicNotFound, loadTrackFromTreIndex(allocator, &empty_index, &.{}, "open"));
+}
+
+test "loadTrackFromTreIndex strips DOS and POSIX path prefixes cross-platform" {
+    const allocator = std.testing.allocator;
+    const xmidi_data = try testing_helpers.loadFixture(allocator, "test_xmidi_notes.bin");
+    defer allocator.free(xmidi_data);
+
+    var entries = [_]tre.TreEntry{.{
+        .flag = 0,
+        .path = try allocator.dupe(u8, "..\\..\\DATA\\SOUND\\OPEN.GEN"),
+        .offset = 0,
+        .size = @intCast(xmidi_data.len),
+        .allocator = allocator,
+    }};
+    defer allocator.free(entries[0].path);
+
+    var name_map: std.StringHashMapUnmanaged(usize) = .empty;
+    defer name_map.deinit(allocator);
+    try name_map.put(allocator, "open.gen", 0);
+
+    const mock_index = tre.TreIndex{
+        .allocator = allocator,
+        .entries = &entries,
+        .name_map = name_map,
+        .key_storage = .empty,
+    };
+
+    const pcm_dos = try loadTrackFromTreIndex(allocator, &mock_index, xmidi_data, "..\\..\\data\\sound\\open");
+    defer allocator.free(pcm_dos);
+    try std.testing.expect(pcm_dos.len > 0);
+
+    const pcm_posix = try loadTrackFromTreIndex(allocator, &mock_index, xmidi_data, "../../data/sound/open");
+    defer allocator.free(pcm_posix);
+    try std.testing.expectEqual(pcm_dos.len, pcm_posix.len);
 }

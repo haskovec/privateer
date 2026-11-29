@@ -338,7 +338,7 @@ pub const MoviePlayer = struct {
         // prefer that exact track over the generic fallback.
         if (self.script) |s| {
             for (s.file_references) |slot| {
-                const ref_basename = std.fs.path.basename(slot.path);
+                const ref_basename = std.fs.path.basenameWindows(slot.path);
                 if (extensionLower(ref_basename) == .none) {
                     ma.loadMusicTrack(self.tre_index, self.tre_data, ref_basename);
                 }
@@ -510,7 +510,7 @@ pub const MoviePlayer = struct {
 
             // Load all FILE slots referenced by this scene (PAK, SHP font, VOC voice, XMIDI music)
             for (script_ptr.file_references) |slot| {
-                const ref_basename = std.fs.path.basename(slot.path);
+                const ref_basename = std.fs.path.basenameWindows(slot.path);
                 const ext = extensionLower(ref_basename);
                 if (ext == .none) {
                     // Extensionless sound track reference (e.g. `opening` or RF `open`)
