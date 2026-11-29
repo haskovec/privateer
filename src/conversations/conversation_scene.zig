@@ -128,15 +128,21 @@ pub fn resolveRandomCuName(buf: *[16]u8, raw_name: []const u8, base_type: u8) []
 }
 
 /// Character face definition parsed from `OPTIONS/FACES.IFF`.
+///
+/// In `FACES.IFF`, `DATA[12..24]` holds three `(dx, dy)` i16 pairs:
+///   - `eyes_dx, eyes_dy`:   `EYES` offset relative to `HEAD` origin
+///   - `mouth_dx, mouth_dy`: `MOTH` offset relative to `HEAD` origin
+///   - `neck_dx, neck_dy`:   `HEAD` offset relative to `UNIF` at `(160, 90)`,
+///                           so `HEAD` is placed at `(160 - neck_dx, 90 - neck_dy)`
 pub const FaceDef = struct {
     name: [12]u8 = @splat(0),
     name_len: usize = 0,
-    head_x: i16 = 0,
-    head_y: i16 = 32,
-    eyes_x: i16 = 0,
-    eyes_y: i16 = 52,
-    mouth_x: i16 = 0,
-    mouth_y: i16 = 50,
+    eyes_dx: i16 = 0,
+    eyes_dy: i16 = 32,
+    mouth_dx: i16 = 0,
+    mouth_dy: i16 = 52,
+    neck_dx: i16 = 0,
+    neck_dy: i16 = 50,
     head_res: ?u16 = null,
     eyes_res: ?u16 = null,
     mouth_res: ?u16 = null,
@@ -181,12 +187,12 @@ pub const FaceCatalog = struct {
             @memcpy(def.name[0..name_end], data_chunk.data[0..name_end]);
             def.name_len = name_end;
 
-            def.head_x = std.mem.readInt(i16, data_chunk.data[12..14], .little);
-            def.head_y = std.mem.readInt(i16, data_chunk.data[14..16], .little);
-            def.eyes_x = std.mem.readInt(i16, data_chunk.data[16..18], .little);
-            def.eyes_y = std.mem.readInt(i16, data_chunk.data[18..20], .little);
-            def.mouth_x = std.mem.readInt(i16, data_chunk.data[20..22], .little);
-            def.mouth_y = std.mem.readInt(i16, data_chunk.data[22..24], .little);
+            def.eyes_dx = std.mem.readInt(i16, data_chunk.data[12..14], .little);
+            def.eyes_dy = std.mem.readInt(i16, data_chunk.data[14..16], .little);
+            def.mouth_dx = std.mem.readInt(i16, data_chunk.data[16..18], .little);
+            def.mouth_dy = std.mem.readInt(i16, data_chunk.data[18..20], .little);
+            def.neck_dx = std.mem.readInt(i16, data_chunk.data[20..22], .little);
+            def.neck_dy = std.mem.readInt(i16, data_chunk.data[22..24], .little);
 
             if (child.findChild("HEAD".*)) |c| if (c.data.len >= 2) {
                 def.head_res = std.mem.readInt(u16, c.data[0..2], .little);
@@ -271,15 +277,17 @@ pub fn speakerDisplayName(speaker: []const u8, pilot_callsign: []const u8, fallb
     return if (speaker.len > 0) speaker else "NPC";
 }
 
-/// Expand `$NM` (player name) and `$CS` (callsign) tokens inside a dialogue line.
+/// Expand `$NM` (player name), `$CS` (callsign), and `$BN` (base name) tokens inside a dialogue line.
 pub fn expandDialogueTokens(
     buf: []u8,
     raw: []const u8,
     pilot_name: []const u8,
     pilot_callsign: []const u8,
+    base_name: []const u8,
 ) []const u8 {
     const name = if (pilot_name.len > 0) pilot_name else "Burrows";
     const callsign = if (pilot_callsign.len > 0) pilot_callsign else "Grayson";
+    const base = if (base_name.len > 0) base_name else "Achilles";
 
     var out_len: usize = 0;
     var i: usize = 0;
@@ -296,6 +304,13 @@ pub fn expandDialogueTokens(
             if (std.ascii.eqlIgnoreCase(code, "CS")) {
                 const n = @min(callsign.len, buf.len - out_len);
                 @memcpy(buf[out_len .. out_len + n], callsign[0..n]);
+                out_len += n;
+                i += 3;
+                continue;
+            }
+            if (std.ascii.eqlIgnoreCase(code, "BN")) {
+                const n = @min(base.len, buf.len - out_len);
+                @memcpy(buf[out_len .. out_len + n], base[0..n]);
                 out_len += n;
                 i += 3;
                 continue;
@@ -426,6 +441,8 @@ pub const ConversationScene = struct {
     pilot_name_len: usize = 0,
     pilot_callsign: [12]u8 = @splat(0),
     pilot_callsign_len: usize = 0,
+    base_name: [24]u8 = @splat(0),
+    base_name_len: usize = 0,
 
     // Decoded close-up background & NPC portrait sprites for the current line
     palette: pal.Palette,
@@ -462,6 +479,7 @@ pub const ConversationScene = struct {
         fallback_speaker: []const u8,
         pilot_name: []const u8,
         pilot_callsign: []const u8,
+        base_name: []const u8,
         enable_audio: bool,
     ) !ConversationScene {
         // Load <script_stem>.PFC from TRE
@@ -541,6 +559,10 @@ pub const ConversationScene = struct {
         const cs_len = @min(pilot_callsign.len, self.pilot_callsign.len);
         @memcpy(self.pilot_callsign[0..cs_len], pilot_callsign[0..cs_len]);
         self.pilot_callsign_len = cs_len;
+
+        const bn_len = @min(base_name.len, self.base_name.len);
+        @memcpy(self.base_name[0..bn_len], base_name[0..bn_len]);
+        self.base_name_len = bn_len;
 
         if (self.findFirstLineInBranch(.main)) |idx| {
             self.current_line = idx;
@@ -813,18 +835,21 @@ pub const ConversationScene = struct {
 
         // 2. Animated character portrait (UNIF + HEAD + blinking EYES + lip-synced MOTH)
         if (self.active_face) |fdef| {
-            const cx: i16 = 160;
+            const unif_x: i16 = 160;
+            const unif_y: i16 = 90;
+            const head_x: i16 = unif_x - fdef.neck_dx;
+            const head_y: i16 = unif_y - fdef.neck_dy;
             if (self.unif_sprite) |unif| {
-                fb.blitSprite(unif, cx, 90);
+                fb.blitSprite(unif, unif_x, unif_y);
             }
             if (self.head_sprite) |head| {
-                fb.blitSprite(head, cx + fdef.head_x, fdef.head_y);
+                fb.blitSprite(head, head_x, head_y);
             }
             if (self.eyes_frames.len > 0) {
                 // Blink briefly every ~3.5 seconds
                 const blinking = (self.frame_tick % 210) >= 202;
                 const eye_idx: usize = if (blinking and self.eyes_frames.len > 1) 1 else 0;
-                fb.blitSprite(self.eyes_frames[eye_idx], cx + fdef.eyes_x, fdef.eyes_y);
+                fb.blitSprite(self.eyes_frames[eye_idx], head_x + fdef.eyes_dx, head_y + fdef.eyes_dy);
             }
             if (self.mouth_frames.len > 0) {
                 const voice_active = if (self.audio_player) |*ap| ap.isPlaying() else false;
@@ -833,20 +858,20 @@ pub const ConversationScene = struct {
                     ((self.frame_tick / 5) % @min(self.mouth_frames.len, 6))
                 else
                     0;
-                fb.blitSprite(self.mouth_frames[mouth_idx], cx + fdef.mouth_x, fdef.mouth_y);
+                fb.blitSprite(self.mouth_frames[mouth_idx], head_x + fdef.mouth_dx, head_y + fdef.mouth_dy);
             }
         }
 
-        // 3. Bottom subtitle panel (y=146..199)
+        // 3. Bottom subtitle panel (y=144..199)
         const dark_idx = options_scene.findDarkestColor(&self.palette);
         const bright_idx = options_scene.findBrightestColor(&self.palette);
         const gold_idx = findGoldColor(&self.palette);
 
-        fb.fillRect(4, 146, 312, 52, dark_idx);
-        fb.fillRect(4, 146, 312, 1, gold_idx);
+        fb.fillRect(4, 144, 312, 54, dark_idx);
+        fb.fillRect(4, 144, 312, 1, gold_idx);
         fb.fillRect(4, 197, 312, 1, gold_idx);
-        fb.fillRect(4, 146, 1, 52, gold_idx);
-        fb.fillRect(315, 146, 1, 52, gold_idx);
+        fb.fillRect(4, 144, 1, 54, gold_idx);
+        fb.fillRect(315, 144, 1, 54, gold_idx);
 
         if (font) |f| {
             if (self.currentDialogue()) |line| {
@@ -855,7 +880,7 @@ pub const ConversationScene = struct {
                     self.pilot_callsign[0..self.pilot_callsign_len],
                     self.speaker_fallback[0..self.speaker_fallback_len],
                 );
-                _ = f.drawTextColored(fb, 10, 150, speaker_label, gold_idx);
+                _ = f.drawTextColored(fb, 10, 148, speaker_label, gold_idx);
 
                 var expanded_buf: [320]u8 = undefined;
                 const expanded = expandDialogueTokens(
@@ -863,10 +888,11 @@ pub const ConversationScene = struct {
                     line.text,
                     self.pilot_name[0..self.pilot_name_len],
                     self.pilot_callsign[0..self.pilot_callsign_len],
+                    self.base_name[0..self.base_name_len],
                 );
 
                 // Word-wrap across up to 3 lines inside x=10..310
-                drawWrappedSubtitle(fb, f, 10, 160, 298, expanded, bright_idx, 3);
+                drawWrappedSubtitle(fb, f, 10, 159, 298, expanded, bright_idx, 3);
 
                 if (self.phase == .awaiting_choice) {
                     const yes_hover = YES_BTN.contains(mx, my);
@@ -1005,10 +1031,10 @@ fn findGoldColor(palette: *const pal.Palette) u8 {
 
 // ── Tests ────────────────────────────────────────────────────────────
 
-test "expandDialogueTokens replaces $NM and $CS case-insensitively" {
+test "expandDialogueTokens replaces $NM, $CS, and $BN case-insensitively" {
     var buf: [128]u8 = undefined;
-    const out = expandDialogueTokens(&buf, "$NM.  Call me $CS.  Welcome, $nm!", "Grayson", "HUNTER");
-    try std.testing.expectEqualStrings("Grayson.  Call me HUNTER.  Welcome, Grayson!", out);
+    const out = expandDialogueTokens(&buf, "$NM. Call me $CS at $BN, $nm!", "Grayson", "HUNTER", "Achilles");
+    try std.testing.expectEqualStrings("Grayson. Call me HUNTER at Achilles, Grayson!", out);
 }
 
 test "resolveRandomCuName maps randcu_1..3 to base-type bar close-ups" {

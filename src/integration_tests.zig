@@ -4191,6 +4191,7 @@ test "integration: Bar FORM:FORE NPCs and close-up ConversationScene render with
         "Sandoval",
         "Grayson",
         "HUNTER",
+        "Achilles",
         false,
     );
     defer conv.deinit();

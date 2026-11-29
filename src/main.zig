@@ -1656,6 +1656,10 @@ fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
         if (reg.findByIndex(base_idx)) |b| b.base_type else 3
     else
         3;
+    const base_name: []const u8 = if (state.base_registry) |reg|
+        if (reg.findByIndex(base_idx)) |b| b.name else "Achilles"
+    else
+        "Achilles";
 
     var stem_buf: [16]u8 = undefined;
     var fallback_speaker: []const u8 = "Bartender";
@@ -1726,6 +1730,7 @@ fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
         fallback_speaker,
         pilot_name,
         pilot_callsign,
+        base_name,
         true,
     ) catch |err| {
         std.debug.print("Warning: failed to open conversation '{s}': {}\n", .{ script_stem, err });
