@@ -70,6 +70,19 @@ pub fn hasAutoSave(io: std.Io, dir: std.Io.Dir) bool {
     return std.mem.eql(u8, header[save_slots.SLOT_HEADER_SIZE..][0..4], &save_game.MAGIC);
 }
 
+/// Read metadata for the auto-save file without loading full game state.
+/// Returns null if no valid auto-save file exists.
+pub fn getAutoSaveMetadata(io: std.Io, dir: std.Io.Dir) ?save_slots.SlotMetadata {
+    const file = dir.openFile(io, AUTOSAVE_FILENAME, .{}) catch return null;
+    defer file.close(io);
+
+    var file_buf: [save_slots.SLOT_FILE_SIZE]u8 = undefined;
+    const bytes_read = file.readPositionalAll(io, &file_buf, 0) catch return null;
+    if (bytes_read != save_slots.SLOT_FILE_SIZE) return null;
+
+    return save_slots.parseMetadataFromBuf(0xFF, &file_buf) catch null;
+}
+
 /// Delete the auto-save file.
 pub fn deleteAutoSave(io: std.Io, dir: std.Io.Dir) AutoSaveError!void {
     dir.deleteFile(io, AUTOSAVE_FILENAME) catch |err| {
@@ -316,4 +329,24 @@ test "autosave file is separate from manual save slots" {
 
     const auto_result = try loadAutoSave(testing.io, tmp.dir);
     try testing.expectEqual(@as(i32, 9999), auto_result.data.credits);
+}
+
+test "getAutoSaveMetadata returns pilot callsign and credits when present" {
+    const allocator = testing.allocator;
+    var tmp = openTmpDir();
+    defer closeTmpDir(&tmp);
+
+    try testing.expect(getAutoSaveMetadata(testing.io, tmp.dir) == null);
+
+    var auto_data = makeLandedData();
+    auto_data.setPlayerName("Grayson");
+    auto_data.setPlayerCallsign("GRAYSON");
+    auto_data.credits = 14250;
+    try performAutoSave(allocator, testing.io, tmp.dir, &auto_data, 500);
+
+    const meta = getAutoSaveMetadata(testing.io, tmp.dir) orelse return error.TestUnexpectedResult;
+    try testing.expect(meta.occupied);
+    try testing.expectEqual(@as(u8, 0xFF), meta.slot);
+    try testing.expectEqualStrings("GRAYSON", meta.getPlayerCallsign());
+    try testing.expectEqual(@as(i32, 14250), meta.credits);
 }

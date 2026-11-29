@@ -129,11 +129,6 @@ pub const MovieAudio = struct {
                 self.sfx_bank.loadFromPak(sfx_data) catch {};
             } else |_| {}
         }
-
-        std.debug.print("Movie audio: music={s}, sfx={d}\n", .{
-            if (self.music_pcm != null) "loaded" else "missing",
-            self.sfx_bank.loadedCount(),
-        });
     }
 
     /// Open SDL audio devices for playback. Call after loadFromTre().
@@ -151,7 +146,6 @@ pub const MovieAudio = struct {
             const owned = self.allocator.dupe(u8, pcm) catch return;
             mp.playPcm(owned, .opening);
             self.music_started = true;
-            std.debug.print("Movie music started ({d} bytes PCM)\n", .{pcm.len});
         }
     }
 
@@ -550,15 +544,6 @@ pub const MoviePlayer = struct {
 
             self.script = script_ptr;
             self.renderer = renderer;
-
-            const scene_name = self.sequence.getSceneName(self.current_scene_idx) orelse "?";
-            std.debug.print("Movie scene [{d}/{d}]: {s} ({d} ACTS, SPED={d})\n", .{
-                self.current_scene_idx + 1,
-                self.sequence.sceneCount(),
-                scene_name,
-                script_ptr.acts_blocks.len,
-                script_ptr.frame_speed_ticks,
-            });
             return;
         }
 

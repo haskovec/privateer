@@ -311,10 +311,12 @@ pub fn deserialize(bytes: []const u8) DeserializeError!SaveGameData {
     if (version >= 2) {
         const name = getSlice(MAX_NAME_LEN, bytes, &off) orelse return error.UnexpectedEof;
         @memcpy(&data.player_name, name);
-        data.player_name_len = getU8(bytes, &off) orelse return error.UnexpectedEof;
+        const raw_name_len = getU8(bytes, &off) orelse return error.UnexpectedEof;
+        data.player_name_len = @min(raw_name_len, @as(u8, MAX_NAME_LEN));
         const callsign = getSlice(MAX_CALLSIGN_LEN, bytes, &off) orelse return error.UnexpectedEof;
         @memcpy(&data.player_callsign, callsign);
-        data.player_callsign_len = getU8(bytes, &off) orelse return error.UnexpectedEof;
+        const raw_callsign_len = getU8(bytes, &off) orelse return error.UnexpectedEof;
+        data.player_callsign_len = @min(raw_callsign_len, @as(u8, MAX_CALLSIGN_LEN));
     }
 
     return data;

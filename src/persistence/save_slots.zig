@@ -21,7 +21,7 @@ pub const SLOT_FILE_SIZE: usize = SLOT_HEADER_SIZE + save_game.SAVE_SIZE;
 
 /// Metadata about a single save slot, extracted without loading full game state.
 pub const SlotMetadata = struct {
-    /// Slot number (0-based).
+    /// Slot number (0-based; 0xFF for auto-save).
     slot: u8,
     /// Whether this slot contains a save.
     occupied: bool = false,
@@ -35,6 +35,20 @@ pub const SlotMetadata = struct {
     current_base: u8 = 0xFF,
     /// Ship type ID.
     current_ship_id: u16 = 0,
+    /// Pilot name (v2 saves).
+    player_name: [save_game.MAX_NAME_LEN]u8 = @splat(0),
+    player_name_len: u8 = 0,
+    /// Pilot callsign (v2 saves).
+    player_callsign: [save_game.MAX_CALLSIGN_LEN]u8 = @splat(0),
+    player_callsign_len: u8 = 0,
+
+    pub fn getPlayerName(self: *const SlotMetadata) []const u8 {
+        return self.player_name[0..@min(@as(usize, self.player_name_len), save_game.MAX_NAME_LEN)];
+    }
+
+    pub fn getPlayerCallsign(self: *const SlotMetadata) []const u8 {
+        return self.player_callsign[0..@min(@as(usize, self.player_callsign_len), save_game.MAX_CALLSIGN_LEN)];
+    }
 };
 
 pub const SlotError = error{
@@ -114,6 +128,42 @@ pub fn loadFromSlot(
     return .{ .data = save_data, .timestamp = timestamp };
 }
 
+/// Extract slot metadata from a full slot file buffer without full deserialization.
+pub fn parseMetadataFromBuf(slot: u8, file_buf: *const [SLOT_FILE_SIZE]u8) SlotError!SlotMetadata {
+    // Verify magic before extracting metadata
+    if (!std.mem.eql(u8, file_buf[SLOT_HEADER_SIZE..][0..4], &save_game.MAGIC))
+        return SlotError.CorruptSlotFile;
+
+    const timestamp = std.mem.readInt(i64, file_buf[0..8], .little);
+    const save_start = SLOT_HEADER_SIZE;
+    const version = std.mem.readInt(u16, file_buf[save_start + 4 ..][0..2], .little);
+    const credits = std.mem.readInt(i32, file_buf[save_start + 6 ..][0..4], .little);
+    const ship_id = std.mem.readInt(u16, file_buf[save_start + 10 ..][0..2], .little);
+    const system_id = file_buf[save_start + 12];
+    const base_id = file_buf[save_start + 13];
+
+    var meta = SlotMetadata{
+        .slot = slot,
+        .occupied = true,
+        .timestamp = timestamp,
+        .credits = credits,
+        .current_system = system_id,
+        .current_base = base_id,
+        .current_ship_id = ship_id,
+    };
+
+    if (version >= 2) {
+        const name_off = save_start + save_game.SAVE_SIZE_V1;
+        @memcpy(&meta.player_name, file_buf[name_off..][0..save_game.MAX_NAME_LEN]);
+        meta.player_name_len = @min(file_buf[name_off + save_game.MAX_NAME_LEN], @as(u8, save_game.MAX_NAME_LEN));
+        const cs_off = name_off + save_game.MAX_NAME_LEN + 1;
+        @memcpy(&meta.player_callsign, file_buf[cs_off..][0..save_game.MAX_CALLSIGN_LEN]);
+        meta.player_callsign_len = @min(file_buf[cs_off + save_game.MAX_CALLSIGN_LEN], @as(u8, save_game.MAX_CALLSIGN_LEN));
+    }
+
+    return meta;
+}
+
 /// Read metadata for a single slot without loading full game state.
 /// Returns unoccupied metadata if slot file doesn't exist.
 pub fn getSlotMetadata(io: std.Io, dir: std.Io.Dir, slot: u8) SlotError!SlotMetadata {
@@ -131,28 +181,26 @@ pub fn getSlotMetadata(io: std.Io, dir: std.Io.Dir, slot: u8) SlotError!SlotMeta
     const bytes_read = file.readPositionalAll(io, &file_buf, 0) catch return SlotError.IoError;
     if (bytes_read != SLOT_FILE_SIZE) return SlotError.CorruptSlotFile;
 
-    // Verify magic before extracting metadata
-    if (!std.mem.eql(u8, file_buf[SLOT_HEADER_SIZE..][0..4], &save_game.MAGIC))
-        return SlotError.CorruptSlotFile;
+    return parseMetadataFromBuf(slot, &file_buf);
+}
 
-    const timestamp = std.mem.readInt(i64, file_buf[0..8], .little);
-    // Extract fields directly from known offsets within save data
-    // (avoids full deserialization)
-    const save_start = SLOT_HEADER_SIZE;
-    const credits = std.mem.readInt(i32, file_buf[save_start + 6 ..][0..4], .little);
-    const ship_id = std.mem.readInt(u16, file_buf[save_start + 10 ..][0..2], .little);
-    const system_id = file_buf[save_start + 12];
-    const base_id = file_buf[save_start + 13];
+/// Open (creating if necessary) the save directory `<output_dir>/saves/<edition_subdir>`.
+/// Caller owns the returned `std.Io.Dir` and must call `.close(io)`.
+pub fn openSaveDir(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    output_dir: []const u8,
+    edition_subdir: []const u8,
+) !std.Io.Dir {
+    const path = try std.fs.path.join(allocator, &.{ output_dir, "saves", edition_subdir });
+    defer allocator.free(path);
 
-    return SlotMetadata{
-        .slot = slot,
-        .occupied = true,
-        .timestamp = timestamp,
-        .credits = credits,
-        .current_system = system_id,
-        .current_base = base_id,
-        .current_ship_id = ship_id,
-    };
+    if (std.fs.path.isAbsolute(path)) {
+        try std.Io.Dir.cwd().createDirPath(io, path);
+        return std.Io.Dir.openDirAbsolute(io, path, .{});
+    }
+    try std.Io.Dir.cwd().createDirPath(io, path);
+    return std.Io.Dir.cwd().openDir(io, path, .{});
 }
 
 /// List metadata for all save slots.
@@ -489,4 +537,21 @@ test "negative timestamp round-trips correctly" {
 
     const result = try loadFromSlot(testing.io, tmp.dir, 0);
     try testing.expectEqual(ts, result.timestamp);
+}
+
+test "getSlotMetadata extracts pilot name and callsign from v2 saves" {
+    const allocator = testing.allocator;
+    var tmp = openTmpDir();
+    defer closeTmpDir(&tmp);
+
+    var data = makeSampleData();
+    data.setPlayerName("Grayson Burrows");
+    data.setPlayerCallsign("HUNTER");
+    try saveToSlot(allocator, testing.io, tmp.dir, 2, &data, 1710500000);
+
+    const meta = try getSlotMetadata(testing.io, tmp.dir, 2);
+    try testing.expect(meta.occupied);
+    try testing.expectEqualStrings("Grayson Burrows", meta.getPlayerName());
+    try testing.expectEqualStrings("HUNTER", meta.getPlayerCallsign());
+    try testing.expectEqual(@as(i32, 50000), meta.credits);
 }
