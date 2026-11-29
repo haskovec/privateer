@@ -90,22 +90,37 @@ pub const RumorChances = struct {
     }
 };
 
+/// Branch within a PFC conversation script (supporting 0x07 YES / 0x05 NO prompts).
+pub const DialogueBranch = enum {
+    main,
+    yes,
+    no,
+};
+
 /// A single line of dialogue from a PFC conversation script.
 pub const DialogueLine = struct {
-    /// Speaker type (e.g., "rand_npc").
+    /// Speaker type (e.g., "rand_npc", "merchguy", "monte", "pc").
     speaker: []const u8,
-    /// Mood/animation state (e.g., "normal").
+    /// Mood/animation state (e.g., "normal", "nervous", "angry", "surprise").
     mood: []const u8,
-    /// Costume/sprite reference (e.g., "randcu_3").
+    /// Costume/background reference (e.g., "randcu_3", "mrchcu", "mercecu").
     costume: []const u8,
-    /// The actual dialogue text.
+    /// The actual dialogue text (may contain `$NM` / `$CS` tokens).
     text: []const u8,
+    /// Subtitle palette color byte from binary PFC record (0 when unspecified).
+    text_color: u8 = 0,
+    /// Which branch this line belongs to (main, yes, or no).
+    branch: DialogueBranch = .main,
+    /// 0-based index into the corresponding VPK/VPF voice pack.
+    voice_index: usize = 0,
 };
 
 /// A conversation script parsed from a PFC file.
 pub const ConversationScript = struct {
     /// Parsed dialogue lines.
     lines: []DialogueLine,
+    /// True when the script contains an interactive `0x07` Yes/No choice point.
+    has_choice: bool = false,
     /// All raw string data (owned, backing storage for DialogueLine slices).
     raw_data: []const u8,
     allocator: std.mem.Allocator,
@@ -266,14 +281,86 @@ pub fn parseRumorChances(allocator: std.mem.Allocator, data: []const u8) ParseEr
     };
 }
 
+/// Extract a null-trimmed slice from a fixed-width field.
+fn fixedFieldStr(field: []const u8) []const u8 {
+    const end = std.mem.indexOfScalar(u8, field, 0) orelse field.len;
+    return field[0..end];
+}
+
 /// Parse a PFC conversation script file into dialogue lines.
-/// PFC files are null-separated string tables grouped in 7-string lines.
+///
+/// Supports both Origin's native binary PFC format (starting with record tag `0x00`:
+/// `[0x00][9B speaker][9B mood][9B bg][u16 x][u16 y][cstr text][u8 color]`, plus
+/// `0x07` Yes/No choice, `0x05` No-branch divider, `0x08` end) and the simplified
+/// 7-string null-separated format used by synthetic test fixtures.
 pub fn parseConversationScript(allocator: std.mem.Allocator, data: []const u8) ParseError!ConversationScript {
     // Own a copy of the raw data so slices remain valid
     const raw_data = allocator.dupe(u8, data) catch return ParseError.OutOfMemory;
     errdefer allocator.free(raw_data);
 
-    // Split into null-separated strings (find boundaries)
+    // Native binary PFC format starts with record opcode 0x00 followed by 9B speaker/mood/bg
+    if (raw_data.len >= 33 and raw_data[0] == 0x00) {
+        var parsed_lines: std.ArrayListUnmanaged(DialogueLine) = .empty;
+        errdefer parsed_lines.deinit(allocator);
+
+        var pos: usize = 0;
+        var current_branch: DialogueBranch = .main;
+        var has_choice = false;
+        var voice_idx: usize = 0;
+
+        while (pos < raw_data.len) {
+            const op = raw_data[pos];
+            if (op == 0x00) {
+                if (pos + 32 >= raw_data.len) break;
+                const speaker = fixedFieldStr(raw_data[pos + 1 .. pos + 10]);
+                const mood = fixedFieldStr(raw_data[pos + 10 .. pos + 19]);
+                const costume = fixedFieldStr(raw_data[pos + 19 .. pos + 28]);
+                const text_start = pos + 32;
+                const text_end = std.mem.indexOfScalarPos(u8, raw_data, text_start, 0) orelse raw_data.len;
+                const text = raw_data[text_start..text_end];
+                const color: u8 = if (text_end + 1 < raw_data.len) raw_data[text_end + 1] else 0;
+
+                if (speaker.len > 0 and text.len > 0) {
+                    parsed_lines.append(allocator, .{
+                        .speaker = speaker,
+                        .mood = mood,
+                        .costume = costume,
+                        .text = text,
+                        .text_color = color,
+                        .branch = current_branch,
+                        .voice_index = voice_idx,
+                    }) catch return ParseError.OutOfMemory;
+                    voice_idx += 1;
+                }
+
+                pos = if (text_end + 2 <= raw_data.len) text_end + 2 else raw_data.len;
+            } else if (op == 0x07) {
+                // Interactive Yes/No choice header (23 bytes) followed by Yes-branch lines
+                has_choice = true;
+                current_branch = .yes;
+                pos = if (pos + 23 <= raw_data.len) pos + 23 else raw_data.len;
+            } else if (op == 0x05) {
+                // Else / No-branch divider (1 byte)
+                current_branch = .no;
+                pos += 1;
+            } else if (op == 0x08) {
+                // End-of-conversation marker
+                break;
+            } else {
+                // Unknown control byte — advance safely
+                pos += 1;
+            }
+        }
+
+        return ConversationScript{
+            .lines = parsed_lines.toOwnedSlice(allocator) catch return ParseError.OutOfMemory,
+            .has_choice = has_choice,
+            .raw_data = raw_data,
+            .allocator = allocator,
+        };
+    }
+
+    // Legacy 7-string null-separated format (used by synthetic fixtures)
     var string_offsets: std.ArrayListUnmanaged(struct { start: usize, end: usize }) = .empty;
     defer string_offsets.deinit(allocator);
 
@@ -300,11 +387,13 @@ pub fn parseConversationScript(allocator: std.mem.Allocator, data: []const u8) P
             .mood = raw_data[offsets[base + 1].start..offsets[base + 1].end],
             .costume = raw_data[offsets[base + 2].start..offsets[base + 2].end],
             .text = raw_data[offsets[base + 5].start..offsets[base + 5].end],
+            .voice_index = i,
         };
     }
 
     return ConversationScript{
         .lines = lines,
+        .has_choice = false,
         .raw_data = raw_data,
         .allocator = allocator,
     };
@@ -638,4 +727,34 @@ test "ConvReference.nameStr handles full-length name" {
         .name = "agrirumr".*,
     };
     try std.testing.expectEqualStrings("agrirumr", ref.nameStr());
+}
+
+test "parseConversationScript parses binary PFC with 0x07 YES and 0x05 NO branches" {
+    const allocator = std.testing.allocator;
+    const raw =
+        "\x00" ++ "merchguy\x00" ++ "normal\x00\x00\x00" ++ "mrchcu\x00\x00\x00" ++ "\x9f\x00\x14\x00" ++ "Join our guild?\x00\xf5" ++
+        "\x07" ++ "merchguy\x00" ++ "mrchcu\x00\x00\x00" ++ "\x9f\x00\x14\x00" ++
+        "\x00" ++ "merchguy\x00" ++ "normal\x00\x00\x00" ++ "mrchcu\x00\x00\x00" ++ "\x9f\x00\x14\x00" ++ "Great! Welcome aboard.\x00\xf5" ++
+        "\x05" ++
+        "\x00" ++ "merchguy\x00" ++ "angry\x00\x00\x00\x00" ++ "mrchcu\x00\x00\x00" ++ "\x9f\x00\x14\x00" ++ "Your loss, friend.\x00\xf5" ++
+        "\x08";
+
+    var script = try parseConversationScript(allocator, raw);
+    defer script.deinit();
+
+    try std.testing.expect(script.has_choice);
+    try std.testing.expectEqual(@as(usize, 3), script.lineCount());
+    try std.testing.expectEqual(DialogueBranch.main, script.lines[0].branch);
+    try std.testing.expectEqualStrings("merchguy", script.lines[0].speaker);
+    try std.testing.expectEqualStrings("Join our guild?", script.lines[0].text);
+    try std.testing.expectEqual(@as(usize, 0), script.lines[0].voice_index);
+
+    try std.testing.expectEqual(DialogueBranch.yes, script.lines[1].branch);
+    try std.testing.expectEqualStrings("Great! Welcome aboard.", script.lines[1].text);
+    try std.testing.expectEqual(@as(usize, 1), script.lines[1].voice_index);
+
+    try std.testing.expectEqual(DialogueBranch.no, script.lines[2].branch);
+    try std.testing.expectEqualStrings("angry", script.lines[2].mood);
+    try std.testing.expectEqualStrings("Your loss, friend.", script.lines[2].text);
+    try std.testing.expectEqual(@as(usize, 2), script.lines[2].voice_index);
 }

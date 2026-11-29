@@ -104,12 +104,33 @@ pub const ShipOverlay = struct {
     }
 };
 
+/// An interactive animated NPC foreground sprite declared in `FORM:FORE/FORM:SPRT`
+/// (e.g., Bartenders, Fixers like Sandra Goodin/Lynn Murphy/Monkhouse, Guild Receptionists).
+pub const ForeSprite = struct {
+    /// Matches `GAMEFLOW.IFF` `FORM:SPRT.info` (e.g., 216=Bartender, 7=Sandra Goodin, 223=Guild NPC).
+    sprite_id: u8,
+    /// Resource index in `OPTSHPS.PAK` (or `OPTSHPS2.PAK` when >= 300).
+    resource_id: u16,
+    x: i16,
+    y: i16,
+    /// Owned hover label string (e.g., "Talk to Bartender").
+    label: []const u8,
+    /// Clickable bounding box in 320x200 coordinates.
+    x1: i16,
+    y1: i16,
+    x2: i16,
+    y2: i16,
+    /// Optional frame index sequence from `SEQU` chunk.
+    sequence: []u16,
+};
+
 /// Parsed metadata for a single scene in `OPTIONS.IFF`.
 pub const SceneDef = struct {
     scene_id: u8,
     /// Index into `OPTPALS.PAK` from `FORM:BACK/PALT`.
     palette_id: ?u16,
     back_shapes: []BackShape,
+    fore_sprites: []ForeSprite,
     hotspots: []Hotspot,
     ship_overlay: ?ShipOverlay,
     allocator: std.mem.Allocator,
@@ -119,6 +140,11 @@ pub const SceneDef = struct {
             self.allocator.free(hs.label);
         }
         self.allocator.free(self.hotspots);
+        for (self.fore_sprites) |fs| {
+            self.allocator.free(fs.label);
+            if (fs.sequence.len > 0) self.allocator.free(fs.sequence);
+        }
+        self.allocator.free(self.fore_sprites);
         self.allocator.free(self.back_shapes);
     }
 };
@@ -180,6 +206,15 @@ pub const OptionsArchive = struct {
         var palette_id: ?u16 = null;
         var back_shapes: std.ArrayListUnmanaged(BackShape) = .empty;
         errdefer back_shapes.deinit(allocator);
+
+        var fore_sprites: std.ArrayListUnmanaged(ForeSprite) = .empty;
+        errdefer {
+            for (fore_sprites.items) |fs| {
+                allocator.free(fs.label);
+                if (fs.sequence.len > 0) allocator.free(fs.sequence);
+            }
+            fore_sprites.deinit(allocator);
+        }
 
         var hotspots: std.ArrayListUnmanaged(Hotspot) = .empty;
         errdefer {
@@ -261,6 +296,55 @@ pub const OptionsArchive = struct {
                     .label = label,
                     .shape = .{ .quad = quad },
                 }) catch return Error.OutOfMemory;
+            } else if (std.mem.eql(u8, &ftype, "FORE")) {
+                for (child.children) |fchild| {
+                    if (!fchild.isContainer()) continue;
+                    const sft = fchild.form_type orelse continue;
+                    if (!std.mem.eql(u8, &sft, "SPRT")) continue;
+
+                    const shap_chunk = fchild.findChild("SHAP".*) orelse continue;
+                    if (shap_chunk.data.len < 7) continue;
+                    const spr_id = shap_chunk.data[0];
+                    const res_id = std.mem.readInt(u16, shap_chunk.data[1..3], .little);
+                    const sx = std.mem.readInt(i16, shap_chunk.data[3..5], .little);
+                    const sy = std.mem.readInt(i16, shap_chunk.data[5..7], .little);
+
+                    const rect_chunk = fchild.findChild("RECT".*) orelse continue;
+                    if (rect_chunk.data.len < 8) continue;
+                    const rx1 = std.mem.readInt(i16, rect_chunk.data[0..2], .little);
+                    const ry1 = std.mem.readInt(i16, rect_chunk.data[2..4], .little);
+                    const rx2 = std.mem.readInt(i16, rect_chunk.data[4..6], .little);
+                    const ry2 = std.mem.readInt(i16, rect_chunk.data[6..8], .little);
+
+                    const label_slice = extractLabel(fchild.findChild("LABL".*));
+                    const label = allocator.dupe(u8, label_slice) catch return Error.OutOfMemory;
+                    errdefer allocator.free(label);
+
+                    var sequence: []u16 = &.{};
+                    if (fchild.findChild("SEQU".*)) |sequ_chunk| {
+                        const seq_len = sequ_chunk.data.len / 2;
+                        if (seq_len > 0) {
+                            sequence = allocator.alloc(u16, seq_len) catch return Error.OutOfMemory;
+                            for (0..seq_len) |si| {
+                                sequence[si] = std.mem.readInt(u16, sequ_chunk.data[si * 2 ..][0..2], .little);
+                            }
+                        }
+                    }
+                    errdefer if (sequence.len > 0) allocator.free(sequence);
+
+                    fore_sprites.append(allocator, .{
+                        .sprite_id = spr_id,
+                        .resource_id = res_id,
+                        .x = sx,
+                        .y = sy,
+                        .label = label,
+                        .x1 = rx1,
+                        .y1 = ry1,
+                        .x2 = rx2,
+                        .y2 = ry2,
+                        .sequence = sequence,
+                    }) catch return Error.OutOfMemory;
+                }
             } else if (std.mem.eql(u8, &ftype, "SHIP")) {
                 const info_chunk = child.findChild("INFO".*) orelse continue;
                 const shap_chunk = child.findChild("SHAP".*) orelse continue;
@@ -281,6 +365,7 @@ pub const OptionsArchive = struct {
             .scene_id = scene_id,
             .palette_id = palette_id,
             .back_shapes = back_shapes.toOwnedSlice(allocator) catch return Error.OutOfMemory,
+            .fore_sprites = fore_sprites.toOwnedSlice(allocator) catch return Error.OutOfMemory,
             .hotspots = hotspots.toOwnedSlice(allocator) catch return Error.OutOfMemory,
             .ship_overlay = ship_overlay,
             .allocator = allocator,
@@ -294,13 +379,15 @@ fn extractLabel(maybe_chunk: ?*const iff.Chunk) []const u8 {
     return chunk.data[0..end];
 }
 
-/// A live animated background layer decoded from `OPTSHPS.PAK`.
+/// A live animated background or foreground NPC layer decoded from `OPTSHPS.PAK`.
 pub const AnimatedLayer = struct {
     anim_type: AnimType,
     x: i16,
     y: i16,
     param: u16,
     frames: []sprite_mod.Sprite,
+    /// Optional frame playback sequence from `FORM:FORE/FORM:SPRT/SEQU`.
+    sequence: []u16 = &.{},
     current_frame: usize = 0,
     active: bool = false,
     tick_counter: u16 = 0,
@@ -312,6 +399,17 @@ pub const AnimatedLayer = struct {
             s.deinit();
         }
         self.allocator.free(self.frames);
+        if (self.sequence.len > 0) self.allocator.free(self.sequence);
+    }
+
+    /// Resolve the active sprite index into `self.frames`.
+    pub fn frameIndex(self: AnimatedLayer) usize {
+        if (self.frames.len == 0) return 0;
+        if (self.sequence.len > 0) {
+            const seq_pos = self.current_frame % self.sequence.len;
+            return @min(@as(usize, self.sequence[seq_pos]), self.frames.len - 1);
+        }
+        return @min(self.current_frame, self.frames.len - 1);
     }
 
     /// Whether this layer should be drawn on the current frame.
@@ -327,12 +425,13 @@ pub const AnimatedLayer = struct {
     /// `rand15` is a 15-bit random number in `[0, 32767]` (like Borland C `rand()`).
     pub fn tick(self: *AnimatedLayer, rand15: u15) void {
         if (self.frames.len == 0) return;
-        if (self.frames.len == 1 and self.anim_type != .random_hidden) return;
+        const cycle_len: usize = if (self.sequence.len > 0) self.sequence.len else self.frames.len;
+        if (cycle_len <= 1 and self.anim_type != .random_hidden) return;
 
         switch (self.anim_type) {
             .loop => {
                 self.current_frame += 1;
-                if (self.current_frame >= self.frames.len) self.current_frame = 0;
+                if (self.current_frame >= cycle_len) self.current_frame = 0;
             },
             .slow_loop => {
                 const prev = self.tick_counter;
@@ -340,13 +439,13 @@ pub const AnimatedLayer = struct {
                 if (prev >= self.param) {
                     self.tick_counter = 0;
                     self.current_frame += 1;
-                    if (self.current_frame >= self.frames.len) self.current_frame = 0;
+                    if (self.current_frame >= cycle_len) self.current_frame = 0;
                 }
             },
             .random_hidden => {
                 if (self.active) {
                     self.current_frame += 1;
-                    if (self.current_frame >= self.frames.len) {
+                    if (self.current_frame >= cycle_len) {
                         self.current_frame = 0;
                         self.active = false;
                     }
@@ -361,7 +460,7 @@ pub const AnimatedLayer = struct {
             .random_visible => {
                 if (self.active) {
                     self.current_frame += 1;
-                    if (self.current_frame >= self.frames.len) {
+                    if (self.current_frame >= cycle_len) {
                         self.current_frame = 0;
                         self.active = false;
                     }
@@ -609,6 +708,98 @@ pub const LoadedScene = struct {
             }
         }
 
+        // 4b. Decode & register FORM:FORE animated NPC sprites (Bartenders, Fixers, Guild NPCs)
+        // matching GAMEFLOW.IFF FORM:SPRT entries for this base/room.
+        for (def.fore_sprites) |fs| {
+            var matched_effect: ?[]const u8 = null;
+            for (gf_scene.sprites) |gf_spr| {
+                if (gf_spr.info == fs.sprite_id) {
+                    matched_effect = gf_spr.effect;
+                    break;
+                }
+            }
+            const gf_effect = matched_effect orelse continue;
+
+            // Decode NPC animation frames from OPTSHPS.PAK / OPTSHPS2.PAK
+            if (optshps.getResource(fs.resource_id)) |res| {
+                if (scene_renderer.parseScenePack(allocator, res)) |pack_val| {
+                    var pack = pack_val;
+                    defer pack.deinit();
+                    const n_frames = pack.spriteCount();
+                    if (n_frames > 0) {
+                        var frames = allocator.alloc(sprite_mod.Sprite, n_frames) catch return Error.OutOfMemory;
+                        var decoded_count: usize = 0;
+                        errdefer {
+                            for (frames[0..decoded_count]) |*f| {
+                                var s = f.*;
+                                s.deinit();
+                            }
+                            allocator.free(frames);
+                        }
+                        for (0..n_frames) |fi| {
+                            if (pack.decodeSprite(allocator, fi)) |spr| {
+                                frames[decoded_count] = spr;
+                                decoded_count += 1;
+                            } else |_| {}
+                        }
+                        if (decoded_count > 0) {
+                            if (decoded_count < n_frames) {
+                                frames = allocator.realloc(frames, decoded_count) catch frames;
+                            }
+                            const seq_copy: []u16 = if (fs.sequence.len > 0)
+                                allocator.dupe(u16, fs.sequence) catch return Error.OutOfMemory
+                            else
+                                &.{};
+                            errdefer if (seq_copy.len > 0) allocator.free(seq_copy);
+
+                            layers.append(allocator, .{
+                                .anim_type = .slow_loop,
+                                .x = fs.x,
+                                .y = fs.y,
+                                .param = 1,
+                                .frames = frames,
+                                .sequence = seq_copy,
+                                .allocator = allocator,
+                            }) catch return Error.OutOfMemory;
+                        } else {
+                            allocator.free(frames);
+                        }
+                    }
+                } else |_| {}
+            }
+
+            // Build clickable NPC region (preserving explicit EFCT action or assigning bar conversation)
+            var action = click_region.parseAction(gf_effect);
+            if (action == .none or action == .scripted) {
+                action = if (fs.sprite_id == 216)
+                    .{ .bartender_conversation = fs.sprite_id }
+                else
+                    .{ .bar_conversation = fs.sprite_id };
+            }
+
+            const owned_label = allocator.dupe(u8, fs.label) catch return Error.OutOfMemory;
+            labels.append(allocator, owned_label) catch {
+                allocator.free(owned_label);
+                return Error.OutOfMemory;
+            };
+
+            const min_x = @min(fs.x1, fs.x2);
+            const max_x = @max(fs.x1, fs.x2);
+            const min_y = @min(fs.y1, fs.y2);
+            const max_y = @max(fs.y1, fs.y2);
+            const w: u16 = @intCast(@max(0, @as(i32, max_x) - @as(i32, min_x) + 1));
+            const h: u16 = @intCast(@max(0, @as(i32, max_y) - @as(i32, min_y) + 1));
+            regions.append(allocator, .{
+                .x = min_x,
+                .y = min_y,
+                .width = w,
+                .height = h,
+                .sprite_id = fs.sprite_id,
+                .action = action,
+                .label = owned_label,
+            }) catch return Error.OutOfMemory;
+        }
+
         return .{
             .layers = layers.toOwnedSlice(allocator) catch return Error.OutOfMemory,
             .ship_sprite = ship_sprite,
@@ -646,7 +837,7 @@ pub const LoadedScene = struct {
         fb.clear(0);
         for (self.layers) |layer| {
             if (!layer.isVisible()) continue;
-            fb.blitSprite(layer.frames[layer.current_frame], layer.x, layer.y);
+            fb.blitSprite(layer.frames[layer.frameIndex()], layer.x, layer.y);
         }
         if (self.ship_sprite) |ship| {
             fb.blitSprite(ship, 0, 0);

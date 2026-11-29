@@ -4120,3 +4120,109 @@ test "integration: Righteous Fire 19-scene opening movie plays completely throug
     try std.testing.expect(player.total_shots >= 25);
     try std.testing.expect(max_lit > 20000);
 }
+
+test "integration: Bar FORM:FORE NPCs and close-up ConversationScene render with real PRIV.TRE" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const options_scene = @import("game/options_scene.zig");
+    const iso_path = app_config.findGameIso(io, allocator, ".") catch return;
+    defer allocator.free(iso_path);
+    const iso_data = app_config.readFileAuto(io, allocator, iso_path) catch return;
+    defer allocator.free(iso_data);
+
+    const pvd = try iso9660.readPvd(iso_data);
+    const priv_info = iso9660.findFile(allocator, iso_data, pvd, "PRIV.TRE") catch return;
+    const priv_tre = try iso9660.readFileData(iso_data, priv_info.lba, priv_info.size);
+
+    var tre_index = try tre.TreIndex.build(allocator, priv_tre);
+    defer tre_index.deinit();
+
+    // 1. Verify Achilles Bar (Room 0, Scene 14) loads animated Bartender (216) + Sandra Goodin (7)
+    const gf_entry = tre_index.findEntry("GAMEFLOW.IFF") orelse return error.FileNotFound;
+    var gameflow = try scene_mod.parseGameFlow(allocator, try tre.extractFileData(priv_tre, gf_entry.offset, gf_entry.size));
+    defer gameflow.deinit();
+
+    const opt_entry = tre_index.findEntry("OPTIONS.IFF") orelse return error.FileNotFound;
+    var opts = try options_scene.OptionsArchive.parse(allocator, try tre.extractFileData(priv_tre, opt_entry.offset, opt_entry.size));
+    defer opts.deinit();
+
+    const shps_entry = tre_index.findEntry(room_assets.OPTSHPS_PAK) orelse return error.FileNotFound;
+    var optshps = try pak.parse(allocator, try tre.extractFileData(priv_tre, shps_entry.offset, shps_entry.size));
+    defer optshps.deinit();
+
+    const pals_entry = tre_index.findEntry(room_assets.OPTPALS_PAK) orelse return error.FileNotFound;
+    var optpals = try pak.parse(allocator, try tre.extractFileData(priv_tre, pals_entry.offset, pals_entry.size));
+    defer optpals.deinit();
+
+    const room0 = gameflow.findRoom(0) orelse return error.FileNotFound;
+    var bar_scene: ?scene_mod.Scene = null;
+    for (room0.scenes) |sc| {
+        if (sc.info == 14) {
+            bar_scene = sc;
+            break;
+        }
+    }
+    try std.testing.expect(bar_scene != null);
+
+    var loaded_bar = try options_scene.LoadedScene.load(allocator, opts, &optshps, &optpals, bar_scene.?, 0);
+    defer loaded_bar.deinit();
+
+    var saw_bartender = false;
+    var saw_sandra = false;
+    var saw_taryn = false;
+    for (loaded_bar.click_regions) |reg| {
+        if (reg.sprite_id == 216 and std.mem.eql(u8, reg.label, "Talk to Bartender")) saw_bartender = true;
+        if (reg.sprite_id == 7 and std.mem.eql(u8, reg.label, "Talk to Sandra Goodin")) saw_sandra = true;
+        if (reg.sprite_id == 6) saw_taryn = true;
+    }
+    try std.testing.expect(saw_bartender);
+    try std.testing.expect(saw_sandra);
+    try std.testing.expect(!saw_taryn); // Taryn Cross is not in Achilles Room 0
+
+    // 2. Verify close-up ConversationScene parses S0MAC1.PFC (YES/NO branches), composites portrait + bg
+    const conv_scene_mod = @import("conversations/conversation_scene.zig");
+    var conv = try conv_scene_mod.ConversationScene.init(
+        allocator,
+        &tre_index,
+        priv_tre,
+        "S0MAC1",
+        3,
+        1,
+        "Sandoval",
+        "Grayson",
+        "HUNTER",
+        "Achilles",
+        false,
+    );
+    defer conv.deinit();
+
+    try std.testing.expect(conv.script.has_choice);
+    try std.testing.expect(conv.bg_sprite != null);
+    try std.testing.expect(conv.head_sprite != null);
+    try std.testing.expect(conv.eyes_frames.len > 0);
+    try std.testing.expect(conv.mouth_frames.len > 0);
+
+    var fb = framebuffer_mod.Framebuffer.create();
+    conv.render(&fb, null, null, 160, 100);
+    var lit_pixels: usize = 0;
+    for (fb.pixels) |px| {
+        if (px != 0) lit_pixels += 1;
+    }
+    try std.testing.expect(lit_pixels > 20000);
+
+    // Step through main lines to the YES/NO choice prompt and accept YES
+    var steps: usize = 0;
+    while (conv.phase == .main and steps < 50) : (steps += 1) {
+        _ = conv.advance();
+    }
+    try std.testing.expectEqual(conv_scene_mod.Phase.awaiting_choice, conv.phase);
+    _ = conv.choose(true);
+    try std.testing.expectEqual(conv_scene_mod.Phase.yes_branch, conv.phase);
+
+    // 3. Verify pickBarRumorStem resolves a real PFC script in PRIV.TRE
+    var stem_buf: [16]u8 = undefined;
+    const stem = conv_scene_mod.pickBarRumorStem(allocator, &tre_index, priv_tre, 4, 42, &stem_buf);
+    var pfc_buf: [24]u8 = undefined;
+    const pfc_name = try std.fmt.bufPrint(&pfc_buf, "{s}.PFC", .{stem});
+    try std.testing.expect(tre_index.findEntry(pfc_name) != null);
+}
