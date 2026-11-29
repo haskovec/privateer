@@ -211,7 +211,7 @@ pub const EditionSelector = struct {
         }
 
         // Bottom hint bar
-        const hint = "Click or press 1-3 / Enter   (ESC to skip intro movie)";
+        const hint = "Click or press 1-3 / Enter   (ESC to quit)";
         if (sub_font orelse body_font) |sf| {
             var f = sf.*;
             const tw = f.measureText(hint);
