@@ -18,11 +18,17 @@ const music = @import("../formats/music.zig");
 const music_player = @import("../audio/music_player.zig");
 const tre = @import("../formats/tre.zig");
 
-/// TRE filename for the General MIDI opening music track.
+/// TRE filename for the General MIDI opening music track (original Privateer).
 pub const OPENING_GEN_FILENAME = "OPENING.GEN";
 
-/// TRE filename for the AdLib opening music track (fallback).
+/// TRE filename for the AdLib opening music track (original Privateer fallback).
 pub const OPENING_ADL_FILENAME = "OPENING.ADL";
+
+/// TRE filename for Righteous Fire's General MIDI opening music track.
+pub const RF_OPEN_GEN_FILENAME = "OPEN.GEN";
+
+/// TRE filename for Righteous Fire's AdLib opening music track (fallback).
+pub const RF_OPEN_ADL_FILENAME = "OPEN.ADL";
 
 pub const MovieMusicError = error{
     /// The music file could not be parsed as a recognized format.
@@ -67,21 +73,47 @@ pub fn loadOpeningMusic(allocator: std.mem.Allocator, file_data: []const u8) Mov
     return pcm;
 }
 
+/// Load an opening/cinematic XMIDI track by basename stem (e.g. `"opening"` or `"open"`),
+/// or by DOS/POSIX path (e.g. `"..\\..\\data\\sound\\open"`).
+/// Tries `<STEM>.GEN` (General MIDI) first, then `<STEM>.ADL` (AdLib).
+pub fn loadTrackFromTreIndex(
+    allocator: std.mem.Allocator,
+    index: *const tre.TreIndex,
+    tre_data: []const u8,
+    track_stem: []const u8,
+) MovieMusicError![]u8 {
+    const stem = std.fs.path.basenameWindows(track_stem);
+    if (stem.len == 0 or stem.len > 48) return MovieMusicError.MusicNotFound;
+
+    const exts = [_][]const u8{ ".GEN", ".ADL" };
+    for (exts) |ext| {
+        var name_buf: [64]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "{s}{s}", .{ stem, ext }) catch continue;
+        if (index.findEntry(name)) |entry| {
+            const file_data = tre.extractFileData(tre_data, entry.offset, entry.size) catch return MovieMusicError.MusicNotFound;
+            return loadOpeningMusic(allocator, file_data);
+        }
+    }
+    return MovieMusicError.MusicNotFound;
+}
+
 /// Load opening music from a TRE index.
 ///
-/// Tries OPENING.GEN first (General MIDI), falls back to OPENING.ADL (AdLib).
+/// Tries Privateer's `OPENING.GEN` and Righteous Fire's `OPEN.GEN` (General MIDI)
+/// first, then falls back to `OPENING.ADL` / `OPEN.ADL` (AdLib).
 /// Returns owned PCM data the caller must free.
 pub fn loadFromTreIndex(allocator: std.mem.Allocator, index: *const tre.TreIndex, tre_data: []const u8) MovieMusicError![]u8 {
-    // Try General MIDI first
-    if (index.findEntry(OPENING_GEN_FILENAME)) |entry| {
-        const file_data = tre.extractFileData(tre_data, entry.offset, entry.size) catch return MovieMusicError.MusicNotFound;
-        return loadOpeningMusic(allocator, file_data);
-    }
-
-    // Fall back to AdLib
-    if (index.findEntry(OPENING_ADL_FILENAME)) |entry| {
-        const file_data = tre.extractFileData(tre_data, entry.offset, entry.size) catch return MovieMusicError.MusicNotFound;
-        return loadOpeningMusic(allocator, file_data);
+    const candidates = [_][]const u8{
+        OPENING_GEN_FILENAME,
+        RF_OPEN_GEN_FILENAME,
+        OPENING_ADL_FILENAME,
+        RF_OPEN_ADL_FILENAME,
+    };
+    for (candidates) |filename| {
+        if (index.findEntry(filename)) |entry| {
+            const file_data = tre.extractFileData(tre_data, entry.offset, entry.size) catch return MovieMusicError.MusicNotFound;
+            return loadOpeningMusic(allocator, file_data);
+        }
     }
 
     return MovieMusicError.MusicNotFound;
@@ -139,4 +171,55 @@ test "loadOpeningMusic rejects XMIDI with no event data" {
     const pcm = try loadOpeningMusic(allocator, xmidi_data);
     defer allocator.free(pcm);
     // PCM may be empty since the only event is end_of_track with no notes
+}
+
+test "loadTrackFromTreIndex rejects empty or overly long stems" {
+    const allocator = std.testing.allocator;
+    var empty_index = tre.TreIndex{
+        .allocator = allocator,
+        .entries = &.{},
+        .name_map = .empty,
+        .key_storage = .empty,
+    };
+    try std.testing.expectError(MovieMusicError.MusicNotFound, loadTrackFromTreIndex(allocator, &empty_index, &.{}, ""));
+    const long_stem: [49]u8 = @splat('a');
+    try std.testing.expectError(
+        MovieMusicError.MusicNotFound,
+        loadTrackFromTreIndex(allocator, &empty_index, &.{}, &long_stem),
+    );
+    try std.testing.expectError(MovieMusicError.MusicNotFound, loadTrackFromTreIndex(allocator, &empty_index, &.{}, "open"));
+}
+
+test "loadTrackFromTreIndex strips DOS and POSIX path prefixes cross-platform" {
+    const allocator = std.testing.allocator;
+    const xmidi_data = try testing_helpers.loadFixture(allocator, "test_xmidi_notes.bin");
+    defer allocator.free(xmidi_data);
+
+    var entries = [_]tre.TreEntry{.{
+        .flag = 0,
+        .path = try allocator.dupe(u8, "..\\..\\DATA\\SOUND\\OPEN.GEN"),
+        .offset = 0,
+        .size = @intCast(xmidi_data.len),
+        .allocator = allocator,
+    }};
+    defer allocator.free(entries[0].path);
+
+    var name_map: std.StringHashMapUnmanaged(usize) = .empty;
+    defer name_map.deinit(allocator);
+    try name_map.put(allocator, "open.gen", 0);
+
+    const mock_index = tre.TreIndex{
+        .allocator = allocator,
+        .entries = &entries,
+        .name_map = name_map,
+        .key_storage = .empty,
+    };
+
+    const pcm_dos = try loadTrackFromTreIndex(allocator, &mock_index, xmidi_data, "..\\..\\data\\sound\\open");
+    defer allocator.free(pcm_dos);
+    try std.testing.expect(pcm_dos.len > 0);
+
+    const pcm_posix = try loadTrackFromTreIndex(allocator, &mock_index, xmidi_data, "../../data/sound/open");
+    defer allocator.free(pcm_posix);
+    try std.testing.expectEqual(pcm_dos.len, pcm_posix.len);
 }

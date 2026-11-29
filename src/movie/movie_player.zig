@@ -43,8 +43,10 @@ pub const FADE_FRAMES: u32 = 30;
 pub const MovieAudio = struct {
     allocator: std.mem.Allocator,
 
-    // Music (OPENING.GEN → XMIDI → PCM)
+    // Music (OPENING.GEN or Righteous Fire OPEN.GEN → XMIDI → PCM)
     music_pcm: ?[]u8,
+    music_track_buf: [48]u8 = @splat(0),
+    music_track_len: usize = 0,
     music_player: ?music_player_mod.MusicPlayer,
     music_started: bool,
 
@@ -83,6 +85,31 @@ pub const MovieAudio = struct {
         self.sfx_player = null;
     }
 
+    /// Load an explicit music track stem referenced by a FORM:MOVI FILE slot
+    /// (e.g. `..\..\data\sound\open` → `OPEN.GEN` in Righteous Fire, or `opening` → `OPENING.GEN`).
+    /// No-op if the same track is already loaded.
+    pub fn loadMusicTrack(
+        self: *MovieAudio,
+        tre_index: *const tre_mod.TreIndex,
+        tre_data: []const u8,
+        track_stem: []const u8,
+    ) void {
+        if (track_stem.len == 0 or track_stem.len > self.music_track_buf.len) return;
+        if (self.music_pcm != null and std.ascii.eqlIgnoreCase(self.music_track_buf[0..self.music_track_len], track_stem)) {
+            return;
+        }
+        const new_pcm = movie_music_mod.loadTrackFromTreIndex(
+            self.allocator,
+            tre_index,
+            tre_data,
+            track_stem,
+        ) catch return;
+        if (self.music_pcm) |old_pcm| self.allocator.free(old_pcm);
+        self.music_pcm = new_pcm;
+        @memcpy(self.music_track_buf[0..track_stem.len], track_stem);
+        self.music_track_len = track_stem.len;
+    }
+
     /// Load all audio assets from the TRE archive. Failures are non-fatal.
     pub fn loadFromTre(
         self: *MovieAudio,
@@ -103,10 +130,8 @@ pub const MovieAudio = struct {
             } else |_| {}
         }
 
-        std.debug.print("Movie audio: music={s}, voices={d}/{d}, sfx={d}\n", .{
+        std.debug.print("Movie audio: music={s}, sfx={d}\n", .{
             if (self.music_pcm != null) "loaded" else "missing",
-            self.voice_set.loadedCount(),
-            movie_voice_mod.TOTAL_CLIP_COUNT,
             self.sfx_bank.loadedCount(),
         });
     }
@@ -309,6 +334,16 @@ pub const MoviePlayer = struct {
         const ma = self.allocator.create(MovieAudio) catch return;
         ma.* = MovieAudio.init(self.allocator);
         ma.loadFromTre(self.tre_index, self.tre_data);
+        // If scene 0 already declared a specific music FILE slot (e.g. `open` in Righteous Fire),
+        // prefer that exact track over the generic fallback.
+        if (self.script) |s| {
+            for (s.file_references) |slot| {
+                const ref_basename = std.fs.path.basenameWindows(slot.path);
+                if (extensionLower(ref_basename) == .none) {
+                    ma.loadMusicTrack(self.tre_index, self.tre_data, ref_basename);
+                }
+            }
+        }
         ma.initPlayback();
         self.audio = ma;
         if (self.renderer) |*r| {
@@ -473,11 +508,17 @@ pub const MoviePlayer = struct {
                 renderer.setAudioHooks(a.hooks());
             }
 
-            // Load all FILE slots referenced by this scene (PAK, SHP font, VOC voice)
+            // Load all FILE slots referenced by this scene (PAK, SHP font, VOC voice, XMIDI music)
             for (script_ptr.file_references) |slot| {
-                const ref_basename = std.fs.path.basename(slot.path);
+                const ref_basename = std.fs.path.basenameWindows(slot.path);
                 const ext = extensionLower(ref_basename);
-                if (ext == .none) continue; // e.g. "opening" music dir (handled by MovieAudio)
+                if (ext == .none) {
+                    // Extensionless sound track reference (e.g. `opening` or RF `open`)
+                    if (self.audio) |a| {
+                        a.loadMusicTrack(self.tre_index, self.tre_data, ref_basename);
+                    }
+                    continue;
+                }
 
                 if (self.tre_index.findEntry(ref_basename)) |ref_entry| {
                     const file_data = tre_mod.extractFileData(
