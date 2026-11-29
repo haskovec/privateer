@@ -23,6 +23,7 @@ const save_load_ui_mod = privateer.save_load_ui;
 const edition_selector_mod = privateer.edition_selector;
 const commodity_exchange_ui_mod = privateer.commodity_exchange_ui;
 const mission_computer_ui_mod = privateer.mission_computer_ui;
+const conversation_scene_mod = privateer.conversation_scene;
 const config_mod = privateer.config;
 const bases_mod = privateer.bases;
 const tractor_cargo_mod = privateer.tractor_cargo;
@@ -71,6 +72,8 @@ const GameState = struct {
     // Active base terminal overlays while landed
     exchange_ui: ?commodity_exchange_ui_mod.CommodityExchangeUI,
     mission_ui: ?mission_computer_ui_mod.MissionComputerUI,
+    active_conversation: ?conversation_scene_mod.ConversationScene,
+    conversation_count: u64,
     active_missions: [mission_computer_ui_mod.MAX_ACTIVE_MISSIONS]mission_computer_ui_mod.MissionOffer,
     active_mission_count: usize,
     // Hover label font (OPTFONT.SHP), crisp 7x8 terminal font (CONVFONT.SHP),
@@ -128,6 +131,7 @@ const GameState = struct {
         if (self.space_flight) |*sf| sf.deinit();
         if (self.exchange_ui) |*ex| ex.deinit();
         if (self.mission_ui) |*mu| mu.deinit();
+        if (self.active_conversation) |*cv| cv.deinit();
         if (self.base_registry) |*br| br.deinit();
         if (self.loaded_scene) |*ls| {
             ls.deinit();
@@ -467,8 +471,12 @@ fn update(state_ptr: *anyopaque) void {
     const state: *GameState = @ptrCast(@alignCast(state_ptr));
     state.frame_count += 1;
 
-    // Hide OS cursor while landed, in the edition launcher, or in the Quine 4000 Save/Load PDA
-    if (state.state_machine.state == .landed or state.state_machine.state == .edition_select or state.save_load_ui != null) {
+    // Hide OS cursor while landed, in conversation, in the edition launcher, or in the Quine 4000 PDA
+    if (state.state_machine.state == .landed or
+        state.state_machine.state == .conversation or
+        state.state_machine.state == .edition_select or
+        state.save_load_ui != null)
+    {
         if (privateer.sdl.raw.SDL_CursorVisible()) {
             _ = privateer.sdl.raw.SDL_HideCursor();
         }
@@ -592,6 +600,10 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
     if (state.mission_ui) |*mu| {
         mu.deinit();
         state.mission_ui = null;
+    }
+    if (state.active_conversation) |*cv| {
+        cv.deinit();
+        state.active_conversation = null;
     }
     state.save_load_ui = null;
     if (state.options_archive) |*oa| oa.deinit();
@@ -956,6 +968,10 @@ fn applyLoadedSave(state: *GameState, loaded: save_game_mod.SaveGameData) void {
         mu.deinit();
         state.mission_ui = null;
     }
+    if (state.active_conversation) |*cv| {
+        cv.deinit();
+        state.active_conversation = null;
+    }
     if (state.takeoff_seq) |*ts| {
         ts.deinit();
         state.takeoff_seq = null;
@@ -1233,6 +1249,10 @@ fn openMissionComputer(state: *GameState) void {
     if (state.mission_ui) |*mu| {
         mu.deinit();
         state.mission_ui = null;
+    }
+    if (state.active_conversation) |*cv| {
+        cv.deinit();
+        state.active_conversation = null;
     }
     state.save_load_ui = null;
 
@@ -1553,6 +1573,12 @@ fn updateLanded(state: *GameState) void {
     // Handle mouse clicks for scene transitions and base facilities
     if (state.window.mouse_clicked) {
         if (hovered) |result| {
+            // In Guild scenes (59 Mercenaries' Guild, 61 Merchants' Guild), sprite 225 ("Computer")
+            // opens the Mission Computer directly rather than a face-to-face NPC conversation.
+            if (result.region.sprite_id == 225) {
+                openMissionComputer(state);
+                return;
+            }
             const action = state.state_machine.handleAction(result.region.action) catch return;
             switch (action) {
                 .scene_transition => |target| {
@@ -1567,6 +1593,9 @@ fn updateLanded(state: *GameState) void {
                 },
                 .mission_computer => {
                     openMissionComputer(state);
+                },
+                .bar_conversation, .bartender_conversation => {
+                    openConversation(state, result.region.*);
                 },
                 .launch, .takeoff => {
                     startLaunch(state);
@@ -1614,38 +1643,156 @@ fn updateLanded(state: *GameState) void {
     }
 }
 
-fn updateConversation(state: *GameState) void {
-    // Render the current scene as background during conversation
-    if (state.loaded_scene) |*ls| {
-        ls.render(&state.fb);
-    } else if (state.current_bg) |bg| {
-        const view = scene_renderer.SceneView{
-            .background = bg,
-            .sprites = state.current_overlays,
-        };
-        scene_renderer.renderScene(&state.fb, view);
-    } else {
-        state.fb.clear(0);
+fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
+    if (state.active_conversation) |*cv| {
+        cv.deinit();
+        state.active_conversation = null;
     }
 
-    state.fb.applyPalette(&state.palette);
+    state.conversation_count +%= 1;
+
+    const base_idx: u8 = if (state.current_save) |sv| sv.current_base else state.edition.startingBase();
+    const base_type: u8 = if (state.base_registry) |reg|
+        if (reg.findByIndex(base_idx)) |b| b.base_type else 3
+    else
+        3;
+
+    var stem_buf: [16]u8 = undefined;
+    var fallback_speaker: []const u8 = "Bartender";
+
+    const script_stem: []const u8 = blk: {
+        // Guild NPCs (Scene 59 Mercenaries' Guild Receptionist, Scene 61 Merchants' Guild Master)
+        if (region.sprite_id == 223) {
+            const scene_id = state.state_machine.current_scene orelse 0;
+            const variant = state.conversation_count % 3;
+            if (scene_id == 59) {
+                fallback_speaker = "Mercenaries' Guild";
+                const scripts = [_][]const u8{ "MERCGLD1", "MERCGLD2", "MERCGLD3" };
+                break :blk scripts[variant];
+            } else {
+                fallback_speaker = "Merchants' Guild";
+                const scripts = [_][]const u8{ "MRCHGLD1", "MRCHGLD2", "MRCHGLD3" };
+                break :blk scripts[variant];
+            }
+        }
+
+        // Named bar fixers (matched by sprite ID / OPTIONS.IFF LABL)
+        if (region.sprite_id != 216) {
+            if (region.label.len > 8 and std.ascii.startsWithIgnoreCase(region.label, "Talk to ")) {
+                fallback_speaker = region.label[8..];
+            } else if (region.label.len > 0) {
+                fallback_speaker = region.label;
+            } else {
+                fallback_speaker = "Patron";
+            }
+
+            const fixer_candidate: ?[]const u8 = switch (region.sprite_id) {
+                7 => "S0MAC1", // Sandra Goodin / Sandoval intro
+                5 => "S4MONK", // Dr. Monkhouse
+                4 => "S3MAC1", // Lynn Murphy
+                6 => "S2MAC1", // Taryn Cross
+                else => null,
+            };
+            if (fixer_candidate) |cand| {
+                var check_buf: [24]u8 = undefined;
+                const pfc_name = std.fmt.bufPrint(&check_buf, "{s}.PFC", .{cand}) catch "";
+                if (state.tre_index.findEntry(pfc_name) != null) {
+                    break :blk cand;
+                }
+            }
+        }
+
+        // Bartender (sprite 216) or patron rumor via BASERUMR / GENRUMOR / SERRUM0
+        break :blk conversation_scene_mod.pickBarRumorStem(
+            state.allocator,
+            &state.tre_index,
+            state.tre_data,
+            base_type,
+            state.frame_count ^ (state.conversation_count *% 2654435761),
+            &stem_buf,
+        );
+    };
+
+    const pilot_name: []const u8 = if (state.current_save) |*sv| sv.getPlayerName() else "";
+    const pilot_callsign: []const u8 = if (state.current_save) |*sv| sv.getPlayerCallsign() else "";
+
+    const conv = conversation_scene_mod.ConversationScene.init(
+        state.allocator,
+        &state.tre_index,
+        state.tre_data,
+        script_stem,
+        base_type,
+        @intCast(state.conversation_count),
+        fallback_speaker,
+        pilot_name,
+        pilot_callsign,
+        true,
+    ) catch |err| {
+        std.debug.print("Warning: failed to open conversation '{s}': {}\n", .{ script_stem, err });
+        state.state_machine.transition(.landed) catch {};
+        return;
+    };
+
+    state.active_conversation = conv;
+}
+
+fn finishConversation(state: *GameState) void {
+    if (state.active_conversation) |*cv| {
+        cv.deinit();
+        state.active_conversation = null;
+    }
+    state.state_machine.transition(.landed) catch return;
+    if (state.loaded_scene) |ls| {
+        if (ls.palette) |p| state.palette = p;
+    } else if (state.state_machine.current_room) |room_id| {
+        if (state.state_machine.current_scene) |scene_id| {
+            loadLandingScene(state, room_id, scene_id);
+        }
+    }
+}
+
+fn updateConversation(state: *GameState) void {
+    const conv = if (state.active_conversation) |*c| c else {
+        finishConversation(state);
+        return;
+    };
+
+    conv.tick();
+    const fb_pos = windowToFb(state.window, state.window.mouse_x, state.window.mouse_y, state.viewport_mode);
+
+    var done = conv.isDone();
+    if (!done) {
+        for (state.window.keyEvents()) |ev| {
+            if (conv.handleKey(ev.key) == .finished) {
+                done = true;
+                break;
+            }
+        }
+    }
+    if (!done and state.window.mouse_clicked) {
+        if (conv.handleClick(fb_pos.x, fb_pos.y) == .finished) {
+            done = true;
+        }
+    }
+
+    if (done) {
+        finishConversation(state);
+        return;
+    }
+
+    const font_ptr: ?*const text_mod.Font = if (state.conv_font) |*f| f else if (state.comm_font) |*f| f else if (state.hud_font) |*f| f else null;
+    const is_hover = conv.phase == .awaiting_choice and
+        (conversation_scene_mod.YES_BTN.contains(fb_pos.x, fb_pos.y) or conversation_scene_mod.NO_BTN.contains(fb_pos.x, fb_pos.y));
+    const cursor = if (is_hover) state.cursor_hover orelse state.cursor_idle else state.cursor_idle orelse state.cursor_hover;
+    conv.render(&state.fb, font_ptr, cursor, fb_pos.x, fb_pos.y);
+
+    state.fb.applyPalette(&conv.palette);
     state.fb.presentWithMode(
         state.renderer,
         @intCast(state.window.width),
         @intCast(state.window.height),
         state.viewport_mode,
     );
-
-    // Click or key press returns to the landed state
-    if (state.window.mouse_clicked or state.window.key_pressed != 0) {
-        state.state_machine.transition(.landed) catch return;
-        // Reload the scene (room/scene preserved by state machine)
-        if (state.state_machine.current_room) |room_id| {
-            if (state.state_machine.current_scene) |scene_id| {
-                loadLandingScene(state, room_id, scene_id);
-            }
-        }
-    }
 }
 
 fn updateDefault(state: *GameState) void {
@@ -1937,6 +2084,8 @@ fn initGameState(
         .loaded_scene = null,
         .exchange_ui = null,
         .mission_ui = null,
+        .active_conversation = null,
+        .conversation_count = 0,
         .active_missions = undefined,
         .active_mission_count = 0,
         .opt_font = opt_font,
