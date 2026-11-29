@@ -8,6 +8,8 @@ const click_region = @import("click_region.zig");
 
 /// High-level game states.
 pub const State = enum {
+    /// Launch-time edition selector (Privateer vs. Righteous Fire when both TREs exist).
+    edition_select,
     /// Playing the intro cinematic movie on startup.
     intro_movie,
     /// Title/main menu screen.
@@ -63,6 +65,7 @@ pub const GameStateMachine = struct {
     /// the current state. Self-transitions are not allowed.
     pub fn canTransition(self: *const GameStateMachine, target: State) bool {
         return switch (self.state) {
+            .edition_select => target == .intro_movie or target == .title,
             .intro_movie => target == .title,
             .title => target == .loading or target == .options or target == .registration,
             .loading => target == .space_flight or target == .landed,

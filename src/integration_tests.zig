@@ -3947,3 +3947,98 @@ test "integration: Mission Computer hotspot (EFCT 0x18) opens MissionComputerUI 
     }
     try std.testing.expect(lit_px > 40000);
 }
+
+test "integration: GAME.bin detects RF.TRE, Jolson starting area, and OPTSHPS2/OPTPALS2 Temple Gaea" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const options_scene = @import("game/options_scene.zig");
+
+    // Gracefully skip on machines/CI without GAME.bin (e.g. legacy GAME.DAT only)
+    const iso_data = app_config.readFileAuto(io, allocator, "GAME.bin") catch return;
+    defer allocator.free(iso_data);
+
+    const pvd = try iso9660.readPvd(iso_data);
+    const available = app_config.detectEditions(allocator, iso_data, pvd);
+    try std.testing.expect(available.has_privateer);
+    try std.testing.expect(available.has_righteous_fire);
+    try std.testing.expect(available.hasBoth());
+
+    const rf_info = try iso9660.findFile(allocator, iso_data, pvd, app_config.GameEdition.righteous_fire.treFilename());
+    const rf_tre = try iso9660.readFileData(iso_data, rf_info.lba, rf_info.size);
+    var rf_index = try tre.TreIndex.build(allocator, rf_tre);
+    defer rf_index.deinit();
+
+    // Verify GAMEFLOW.IFF Room 18 (Jolson) starts on Scene 44 (Landing Pad)
+    const gf_entry = rf_index.findEntry("GAMEFLOW.IFF") orelse return error.FileNotFound;
+    const gf_data = try tre.extractFileData(rf_tre, gf_entry.offset, gf_entry.size);
+    var gf = try scene_mod.parseGameFlow(allocator, gf_data);
+    defer gf.deinit();
+
+    const jolson = gf.findRoom(app_config.GameEdition.righteous_fire.startingBase()) orelse return error.FileNotFound;
+    try std.testing.expectEqual(@as(?u8, 44), jolson.initialSceneId());
+
+    // Load OPTIONS.IFF + OPTSHPS/OPTSHPS2 + OPTPALS/OPTPALS2
+    const opt_entry = rf_index.findEntry(room_assets.OPTIONS_IFF) orelse return error.FileNotFound;
+    const opt_data = try tre.extractFileData(rf_tre, opt_entry.offset, opt_entry.size);
+    var opt_archive = try options_scene.OptionsArchive.parse(allocator, opt_data);
+    defer opt_archive.deinit();
+
+    const sh1_e = rf_index.findEntry(room_assets.OPTSHPS_PAK) orelse return error.FileNotFound;
+    var sh1 = try pak.parse(allocator, try tre.extractFileData(rf_tre, sh1_e.offset, sh1_e.size));
+    defer sh1.deinit();
+    const sh2_e = rf_index.findEntry(room_assets.OPTSHPS2_PAK) orelse return error.FileNotFound;
+    var sh2 = try pak.parse(allocator, try tre.extractFileData(rf_tre, sh2_e.offset, sh2_e.size));
+    defer sh2.deinit();
+    const pal1_e = rf_index.findEntry(room_assets.OPTPALS_PAK) orelse return error.FileNotFound;
+    var pal1 = try pak.parse(allocator, try tre.extractFileData(rf_tre, pal1_e.offset, pal1_e.size));
+    defer pal1.deinit();
+    const pal2_e = rf_index.findEntry(room_assets.OPTPALS2_PAK) orelse return error.FileNotFound;
+    var pal2 = try pak.parse(allocator, try tre.extractFileData(rf_tre, pal2_e.offset, pal2_e.size));
+    defer pal2.deinit();
+
+    // 1. Render Jolson Landing Pad (Scene 44) with parked Centurion (ship_id = 2)
+    var jolson_pad_scn: ?scene_mod.Scene = null;
+    for (jolson.scenes) |s| {
+        if (s.info == 44) jolson_pad_scn = s;
+    }
+    var pad = try options_scene.LoadedScene.loadWithSecondary(
+        allocator,
+        opt_archive,
+        .{ .primary = &sh1, .secondary = &sh2 },
+        .{ .primary = &pal1, .secondary = &pal2 },
+        jolson_pad_scn.?,
+        @truncate(app_config.GameEdition.righteous_fire.startingShipId()),
+    );
+    defer pad.deinit();
+    try std.testing.expect(pad.layers.len > 0);
+    try std.testing.expect(pad.ship_sprite != null);
+    try std.testing.expect(pad.palette != null);
+
+    var fb = framebuffer_mod.Framebuffer.create();
+    pad.render(&fb);
+    var lit_px: usize = 0;
+    for (fb.pixels) |p| {
+        if (p != 0) lit_px += 1;
+    }
+    try std.testing.expect(lit_px > 40000);
+
+    // 2. Verify OPTSHPS2/OPTPALS2 (>= 300 offset) resolves RF Temple Gaea (Scene 57: PALT 300, SHAP 303..309)
+    const dummy_temple_scn = scene_mod.Scene{ .info = 57, .sprites = &.{}, .allocator = allocator };
+    var temple = try options_scene.LoadedScene.loadWithSecondary(
+        allocator,
+        opt_archive,
+        .{ .primary = &sh1, .secondary = &sh2 },
+        .{ .primary = &pal1, .secondary = &pal2 },
+        dummy_temple_scn,
+        2,
+    );
+    defer temple.deinit();
+    try std.testing.expect(temple.layers.len >= 5);
+    try std.testing.expect(temple.palette != null);
+    temple.render(&fb);
+    var temple_px: usize = 0;
+    for (fb.pixels) |p| {
+        if (p != 0) temple_px += 1;
+    }
+    try std.testing.expect(temple_px > 40000);
+}
