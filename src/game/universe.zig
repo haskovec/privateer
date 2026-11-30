@@ -130,6 +130,28 @@ pub const Universe = struct {
         }
         return null;
     }
+
+    /// Find the star system index containing a given `BASES.IFF` base index.
+    pub fn findSystemForBase(self: Universe, base_index: u8) ?u8 {
+        for (self.quadrants) |q| {
+            for (q.systems) |sys| {
+                for (sys.base_indices) |bi| {
+                    if (bi == base_index) return sys.index;
+                }
+            }
+        }
+        return null;
+    }
+
+    /// Find the quadrant index (0..quadrants.len-1) containing `system_index`.
+    pub fn findQuadrantForSystem(self: Universe, system_index: u8) ?usize {
+        for (self.quadrants, 0..) |q, qi| {
+            for (q.systems) |sys| {
+                if (sys.index == system_index) return qi;
+            }
+        }
+        return null;
+    }
 };
 
 pub const UniverseError = error{

@@ -50,6 +50,7 @@ pub const universe = @import("game/universe.zig");
 pub const bases = @import("game/bases.zig");
 pub const nav_graph = @import("game/nav_graph.zig");
 pub const nav_map = @import("game/nav_map.zig");
+pub const sectors = @import("game/sectors.zig");
 pub const room_assets = @import("game/room_assets.zig");
 // Mission system
 pub const missions = @import("missions/missions.zig");
@@ -119,6 +120,7 @@ pub const edition_selector = @import("ui/edition_selector.zig");
 pub const commodity_exchange_ui = @import("ui/commodity_exchange_ui.zig");
 pub const mission_computer_ui = @import("ui/mission_computer_ui.zig");
 pub const ship_dealer_ui = @import("ui/ship_dealer_ui.zig");
+pub const nav_map_ui = @import("ui/nav_map_ui.zig");
 
 // Modding support
 pub const mod_loader = @import("modding/mod_loader.zig");
