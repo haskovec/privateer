@@ -576,12 +576,7 @@ pub const SpaceFlight = struct {
         // Seed inside_nav_mask for nav points the ship already spawns inside so takeoff/jump entry
         // does not fire a duplicate arrival banner on frame 1.
         self.inside_nav_mask = 0;
-        for (0..count) |i| {
-            const dist = self.nav_points[i].flightPos().sub(self.flight.position).length();
-            if (dist <= NAV_ARRIVAL_PROXIMITY) {
-                self.inside_nav_mask |= @as(u16, 1) << @intCast(i);
-            }
-        }
+        self.markNearbyNavsInside();
 
         // Select initial nav target:
         // If we have a multi-jump route destination, auto-lock the next hop jump point (or base if we arrived!)
@@ -634,11 +629,23 @@ pub const SpaceFlight = struct {
         self.setStatus(std.fmt.bufPrint(&buf, "AUTOPILOT: {s}", .{lbl}) catch "AUTOPILOT ENGAGED");
     }
 
+    fn markNearbyNavsInside(self: *SpaceFlight) void {
+        for (0..self.nav_point_count) |i| {
+            const dist = self.nav_points[i].flightPos().sub(self.flight.position).length();
+            if (dist <= NAV_ARRIVAL_PROXIMITY) {
+                self.inside_nav_mask |= @as(u16, 1) << @intCast(i);
+            }
+        }
+    }
+
     /// Disengage autopilot cleanly and drop out of high-speed autopilot cruise velocity.
     pub fn disengageAutopilot(self: *SpaceFlight) void {
         self.autopilot.disengage();
         self.flight.setThrottle(0.0);
         self.flight.velocity = flight_physics.Vec3.zero;
+        // Mark any nav sphere we are currently inside so hostile interrupt or manual cancel
+        // does not immediately retrigger a synthetic manual nav arrival.
+        self.markNearbyNavsInside();
     }
 
     /// Toggle autopilot on (`A`) or off if currently engaged.
@@ -728,8 +735,9 @@ pub const SpaceFlight = struct {
         if (self.hit_flash_timer > 0) self.hit_flash_timer -= 1;
         self.arrived_nav_this_frame = null;
         self.jump_drive.update(dt);
+        const ap_was_engaged = self.autopilot.isEngaged();
 
-        if (self.autopilot.isEngaged()) {
+        if (ap_was_engaged) {
             const hostile_near = self.combat.hasHostileNear(self.flight.position);
             const ap_state = self.autopilot.update(&self.flight, dt, hostile_near);
             if (ap_state == .interrupted) {
@@ -791,7 +799,7 @@ pub const SpaceFlight = struct {
             const bit: u16 = @as(u16, 1) << @intCast(i);
             const dist = self.nav_points[i].flightPos().sub(self.flight.position).length();
             if (dist <= NAV_ARRIVAL_PROXIMITY) {
-                if (!self.autopilot.isEngaged() and (self.inside_nav_mask & bit) == 0 and self.arrived_nav_this_frame == null) {
+                if (!ap_was_engaged and !self.autopilot.isEngaged() and (self.inside_nav_mask & bit) == 0 and self.arrived_nav_this_frame == null) {
                     self.inside_nav_mask |= bit;
                     const np = self.nav_points[i];
                     self.arrived_nav_this_frame = np;
@@ -1517,4 +1525,37 @@ test "SpaceFlight manual flight into nav sphere triggers arrived_nav_this_frame 
     }
     try std.testing.expectEqual(@as(usize, 1), arrived_count);
     try std.testing.expectEqual(@as(u8, 2), arrived_nav_num);
+}
+
+test "SpaceFlight autopilot hostile interrupt inside nav sphere preserves banner and does not retrigger arrival" {
+    const test_pal = pal.Palette{
+        .header = .{ 0, 0, 0, 0 },
+        .colors = @splat(.{ .r = 0, .g = 0, .b = 0 }),
+    };
+    var sf = SpaceFlight.init(0, null, test_pal, "Troy", "Achilles");
+    defer sf.deinit();
+
+    const navs = [_]sectors_mod.NavPoint{
+        .{ .nav_num = 1, .kind = .base, .target_id = 0, .orig_x = 0, .orig_y = 0, .orig_z = 0, .radius = 2000 },
+        .{ .nav_num = 2, .kind = .nav_beacon, .target_id = 0, .orig_x = 0, .orig_y = 0, .orig_z = 40_000, .radius = 2000 },
+    };
+    sf.loadSystemNavPoints(58, "Troy", &navs, null, null, null, .{ .base = 0 });
+
+    // Place ship inside Nav 2's proximity sphere (outside autopilot's 180-unit arrival radius)
+    // with a hostile pirate nearby, then engage autopilot toward Nav 2 -> hostile interrupt!
+    const nav2_pos = navs[1].flightPos();
+    sf.flight.position = .{ .x = nav2_pos.x, .y = nav2_pos.y, .z = nav2_pos.z - 300.0 };
+    _ = sf.combat.spawnShip(.pirate, .{ .x = nav2_pos.x, .y = nav2_pos.y, .z = nav2_pos.z - 100.0 }, nav2_pos, false);
+    sf.selectNav(1);
+    sf.engageAutopilotToSelected();
+
+    // Update frame: hostile interrupts autopilot; must NOT trigger arrived_nav_this_frame or overwrite banner
+    sf.update(.{}, 1.0 / 60.0);
+    try std.testing.expect(!sf.autopilot.isEngaged());
+    try std.testing.expectEqual(@as(?sectors_mod.NavPoint, null), sf.arrived_nav_this_frame);
+    try std.testing.expectEqualStrings("HOSTILE CONTACT! AUTOPILOT OFF", sf.getStatus());
+
+    // Subsequent frame inside the same sphere also must not spuriously fire manual arrival
+    sf.update(.{}, 1.0 / 60.0);
+    try std.testing.expectEqual(@as(?sectors_mod.NavPoint, null), sf.arrived_nav_this_frame);
 }
