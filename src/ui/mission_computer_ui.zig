@@ -248,9 +248,14 @@ pub const MissionComputerUI = struct {
         var root_opt: ?iff.Chunk = if (misntext_data) |md| iff.parseFile(self.allocator, md) catch null else null;
         defer if (root_opt) |*r| r.deinit();
 
+        const Destination = struct { system: []const u8, base: []const u8 };
         const clients = [_][]const u8{ "Troy Mining Corp", "The Merchants Guild", "Gemini Militia", "Confed Navy" };
-        const systems = [_][]const u8{ "Troy", "Troy", "Regallis", "Palan" };
-        const bases = [_][]const u8{ "Helen", "Hector", "Achilles", "Kronecker" };
+        const destinations = [_]Destination{
+            .{ .system = "Troy", .base = "Helen" },
+            .{ .system = "Regallis", .base = "Kronecker" },
+            .{ .system = "Palan", .base = "Basra" },
+            .{ .system = "New Detroit", .base = "New Detroit" },
+        };
         const enemies = [_][]const u8{ "pirate", "retro", "Kilrathi", "pirate" };
         const cargos = [_][]const u8{ "Grain", "Iron", "Tungsten", "Mining Equip." };
 
@@ -268,8 +273,9 @@ pub const MissionComputerUI = struct {
                 else => "$CL offers $PY credits for the elimination of a rogue $EN in the $DS system.",
             };
 
-            const tgt_sys = systems[(pick + i) % systems.len];
-            const tgt_base = bases[(pick + i) % bases.len];
+            const dest = destinations[(pick + i) % destinations.len];
+            const tgt_sys = dest.system;
+            const tgt_base = dest.base;
             const tgt_enemy = enemies[(pick + i) % enemies.len];
             const nav_count: u8 = @intCast(2 + (pick % 3));
             const req_count: u8 = switch (sp.kind) {
@@ -663,4 +669,30 @@ test "MissionOffer tracks patrol nav visits, hostile kills, and cargo base landi
     try std.testing.expect(!cargo.recordBaseLanding("Achilles")); // wrong base
     try std.testing.expect(cargo.recordBaseLanding("Helen"));
     try std.testing.expect(cargo.completed);
+}
+
+test "populateOffers always pairs each target_system with an authentic base in that system" {
+    var ui = MissionComputerUI{
+        .allocator = std.testing.allocator,
+    };
+    defer ui.deinit();
+
+    for ([_]u64{ 1, 42, 1337, 99999 }) |seed| {
+        ui.populateOffers(null, seed);
+        for (ui.offers[0..ui.offer_count]) |offer| {
+            const sys = offer.targetSystemSlice();
+            const base = offer.targetBaseSlice();
+            if (std.mem.eql(u8, sys, "Troy")) {
+                try std.testing.expectEqualStrings("Helen", base);
+            } else if (std.mem.eql(u8, sys, "Regallis")) {
+                try std.testing.expectEqualStrings("Kronecker", base);
+            } else if (std.mem.eql(u8, sys, "Palan")) {
+                try std.testing.expectEqualStrings("Basra", base);
+            } else if (std.mem.eql(u8, sys, "New Detroit")) {
+                try std.testing.expectEqualStrings("New Detroit", base);
+            } else {
+                return error.UnexpectedTargetSystem;
+            }
+        }
+    }
 }

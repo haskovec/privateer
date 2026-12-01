@@ -34,6 +34,8 @@ pub const JUMP_PAK = "JUMP.PAK";
 pub const MAX_NAV_POINTS: usize = 16;
 /// Proximity radius (flight units) within which `J` can initiate a jump at a Jump Point.
 pub const JUMP_PROXIMITY: f32 = 450.0;
+/// Proximity radius (flight units) within which manual flight counts as arriving at a nav point.
+pub const NAV_ARRIVAL_PROXIMITY: f32 = 450.0;
 /// Proximity radius (flight units) within which `L` can dock/land at a Base nav point.
 pub const DOCK_PROXIMITY: f32 = 650.0;
 /// High-speed autopilot cruise velocity (flight units/sec) for responsive system traversal.
@@ -369,6 +371,8 @@ pub const SpaceFlight = struct {
     combat: space_combat.CombatEngine = space_combat.CombatEngine.init(),
     last_frame_combat: space_combat.FrameSummary = .{},
     arrived_nav_this_frame: ?sectors_mod.NavPoint = null,
+    /// Bitmask of nav point indices the player is currently inside (hysteresis for manual nav arrival).
+    inside_nav_mask: u16 = 0,
     hit_flash_timer: u8 = 0,
     frame_counter: u32 = 0,
 
@@ -569,6 +573,16 @@ pub const SpaceFlight = struct {
             self.flight.pitch = 0;
         }
 
+        // Seed inside_nav_mask for nav points the ship already spawns inside so takeoff/jump entry
+        // does not fire a duplicate arrival banner on frame 1.
+        self.inside_nav_mask = 0;
+        for (0..count) |i| {
+            const dist = self.nav_points[i].flightPos().sub(self.flight.position).length();
+            if (dist <= NAV_ARRIVAL_PROXIMITY) {
+                self.inside_nav_mask |= @as(u16, 1) << @intCast(i);
+            }
+        }
+
         // Select initial nav target:
         // If we have a multi-jump route destination, auto-lock the next hop jump point (or base if we arrived!)
         var target_idx: usize = spawn_idx orelse 0;
@@ -726,9 +740,11 @@ pub const SpaceFlight = struct {
                 self.flight.velocity = flight_physics.Vec3.zero;
                 var buf: [48]u8 = undefined;
                 if (self.nav_point_count > 0) {
-                    const sel = self.nav_points[@min(self.selected_nav, self.nav_point_count - 1)];
+                    const sel_idx = @min(self.selected_nav, self.nav_point_count - 1);
+                    const sel = self.nav_points[sel_idx];
                     self.arrived_nav_this_frame = sel;
-                    const lbl = self.navLabel(self.selected_nav);
+                    self.inside_nav_mask |= @as(u16, 1) << @intCast(sel_idx);
+                    const lbl = self.navLabel(sel_idx);
                     const suffix: []const u8 = switch (sel.kind) {
                         .base => " (L:LAND)",
                         .jump_point => " (J:JUMP)",
@@ -768,6 +784,29 @@ pub const SpaceFlight = struct {
                 .z = self.flight.velocity.z + (desired_vel.z - self.flight.velocity.z) * blend,
             };
             self.flight.position = self.flight.position.add(self.flight.velocity.scale(dt));
+        }
+
+        // Track nav-point sphere entry/exit so manual flight also advances Patrol missions and spawns encounters
+        for (0..self.nav_point_count) |i| {
+            const bit: u16 = @as(u16, 1) << @intCast(i);
+            const dist = self.nav_points[i].flightPos().sub(self.flight.position).length();
+            if (dist <= NAV_ARRIVAL_PROXIMITY) {
+                if (!self.autopilot.isEngaged() and (self.inside_nav_mask & bit) == 0 and self.arrived_nav_this_frame == null) {
+                    self.inside_nav_mask |= bit;
+                    const np = self.nav_points[i];
+                    self.arrived_nav_this_frame = np;
+                    var buf: [48]u8 = undefined;
+                    const lbl = self.navLabel(i);
+                    const suffix: []const u8 = switch (np.kind) {
+                        .base => " (L:LAND)",
+                        .jump_point => " (J:JUMP)",
+                        .nav_beacon => "",
+                    };
+                    self.setStatus(std.fmt.bufPrint(&buf, "ARRIVED: {s}{s}", .{ lbl, suffix }) catch "ARRIVED");
+                }
+            } else if (dist > NAV_ARRIVAL_PROXIMITY + 100.0) {
+                self.inside_nav_mask &= ~bit;
+            }
         }
 
         // Advance live 3D space combat (weapons, AI ships, projectiles, shield/armor hits, explosions)
@@ -1446,4 +1485,36 @@ test "SpaceFlight autopilot navigates from base nav point to jump point and reac
     try std.testing.expect(!sf.autopilot.isEngaged());
     try std.testing.expectEqual(@as(?u8, 49), sf.nearbyJumpDestination());
     try std.testing.expectEqual(@as(?u8, null), sf.nearbyBaseId());
+}
+
+test "SpaceFlight manual flight into nav sphere triggers arrived_nav_this_frame once per entry" {
+    const test_pal = pal.Palette{
+        .header = .{ 0, 0, 0, 0 },
+        .colors = @splat(.{ .r = 0, .g = 0, .b = 0 }),
+    };
+    var sf = SpaceFlight.init(0, null, test_pal, "Troy", "Achilles");
+    defer sf.deinit();
+
+    const navs = [_]sectors_mod.NavPoint{
+        .{ .nav_num = 1, .kind = .base, .target_id = 0, .orig_x = 0, .orig_y = 0, .orig_z = 0, .radius = 2000 },
+        .{ .nav_num = 2, .kind = .nav_beacon, .target_id = 0, .orig_x = 0, .orig_y = 0, .orig_z = 12_000, .radius = 2000 },
+    };
+    sf.loadSystemNavPoints(58, "Troy", &navs, null, null, null, .{ .base = 0 });
+
+    // Frame 1 right after launch near base should not spuriously re-trigger base arrival
+    sf.update(.{ .throttle = 1.0 }, 1.0 / 60.0);
+    try std.testing.expectEqual(@as(?sectors_mod.NavPoint, null), sf.arrived_nav_this_frame);
+
+    // Fly manually along +Z into Nav 2's arrival sphere without engaging autopilot
+    var arrived_count: usize = 0;
+    var arrived_nav_num: u8 = 0;
+    for (0..300) |_| {
+        sf.update(.{ .throttle = 1.0 }, 1.0 / 60.0);
+        if (sf.arrived_nav_this_frame) |np| {
+            arrived_count += 1;
+            arrived_nav_num = np.nav_num;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), arrived_count);
+    try std.testing.expectEqual(@as(u8, 2), arrived_nav_num);
 }
