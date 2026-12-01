@@ -35,6 +35,13 @@ pub const ActionResult = enum {
     exit,
 };
 
+pub const MissionKind = enum(u8) {
+    patrol = 0,
+    cargo = 1,
+    attack = 2,
+    bounty = 3,
+};
+
 pub const MissionOffer = struct {
     title: [32]u8 = @splat(0),
     title_len: usize = 0,
@@ -43,12 +50,79 @@ pub const MissionOffer = struct {
     reward: i32 = 1500,
     accepted: bool = false,
 
+    // Live objective tracking metadata
+    kind: MissionKind = .patrol,
+    target_system: [24]u8 = @splat(0),
+    target_system_len: usize = 0,
+    target_base: [24]u8 = @splat(0),
+    target_base_len: usize = 0,
+    target_enemy: [16]u8 = @splat(0),
+    target_enemy_len: usize = 0,
+    required_count: u8 = 2,
+    progress: u8 = 0,
+    /// Bitmask of nav point numbers already visited for patrol missions.
+    visited_nav_mask: u16 = 0,
+    completed: bool = false,
+
     pub fn titleSlice(self: *const MissionOffer) []const u8 {
         return self.title[0..self.title_len];
     }
 
     pub fn briefingSlice(self: *const MissionOffer) []const u8 {
         return self.briefing[0..self.briefing_len];
+    }
+
+    pub fn targetSystemSlice(self: *const MissionOffer) []const u8 {
+        return self.target_system[0..self.target_system_len];
+    }
+
+    pub fn targetBaseSlice(self: *const MissionOffer) []const u8 {
+        return self.target_base[0..self.target_base_len];
+    }
+
+    pub fn targetEnemySlice(self: *const MissionOffer) []const u8 {
+        return self.target_enemy[0..self.target_enemy_len];
+    }
+
+    /// Record a hostile kill in `system_name` (advances `.attack` and `.bounty` missions).
+    /// Returns true if newly completed.
+    pub fn recordHostileKill(self: *MissionOffer, system_name: []const u8) bool {
+        if (self.completed) return false;
+        if (self.kind != .attack and self.kind != .bounty) return false;
+        const tgt = self.targetSystemSlice();
+        if (tgt.len > 0 and system_name.len > 0 and !std.ascii.eqlIgnoreCase(tgt, system_name)) return false;
+        self.progress +|= 1;
+        if (self.progress >= @max(@as(u8, 1), self.required_count)) {
+            self.completed = true;
+            return true;
+        }
+        return false;
+    }
+
+    /// Record arriving at a nav point (advances `.patrol` missions). Returns true if newly completed.
+    pub fn recordNavVisit(self: *MissionOffer, system_name: []const u8, nav_num: u8) bool {
+        if (self.completed or self.kind != .patrol) return false;
+        const tgt = self.targetSystemSlice();
+        if (tgt.len > 0 and !std.ascii.eqlIgnoreCase(tgt, system_name)) return false;
+        const bit: u16 = if (nav_num < 16) (@as(u16, 1) << @intCast(nav_num)) else 0;
+        if (bit != 0 and (self.visited_nav_mask & bit) != 0) return false;
+        self.visited_nav_mask |= bit;
+        self.progress +|= 1;
+        if (self.progress >= @max(@as(u8, 1), self.required_count)) {
+            self.completed = true;
+            return true;
+        }
+        return false;
+    }
+
+    /// Record docking at a base (completes `.cargo` delivery missions). Returns true if newly completed.
+    pub fn recordBaseLanding(self: *MissionOffer, base_name: []const u8) bool {
+        if (self.completed or self.kind != .cargo) return false;
+        const tgt = self.targetBaseSlice();
+        if (tgt.len > 0 and !std.ascii.eqlIgnoreCase(tgt, base_name)) return false;
+        self.progress = self.required_count;
+        self.completed = true;
+        return true;
     }
 };
 
@@ -163,20 +237,20 @@ pub const MissionComputerUI = struct {
         self.offer_count = preserved;
         self.selected_idx = 0;
 
-        const Spec = struct { form: [4]u8, title: []const u8, reward_base: i32 };
+        const Spec = struct { form: [4]u8, kind: MissionKind, title: []const u8, reward_base: i32 };
         const specs = [_]Spec{
-            .{ .form = "PTRL".*, .title = "PATROL MISSION", .reward_base = 1200 },
-            .{ .form = "CRGO".*, .title = "CARGO MISSION", .reward_base = 1800 },
-            .{ .form = "ATAK".*, .title = "ATTACK MISSION", .reward_base = 2500 },
-            .{ .form = "BNTY".*, .title = "BOUNTY MISSION", .reward_base = 3200 },
+            .{ .form = "PTRL".*, .kind = .patrol, .title = "PATROL MISSION", .reward_base = 1200 },
+            .{ .form = "CRGO".*, .kind = .cargo, .title = "CARGO MISSION", .reward_base = 1800 },
+            .{ .form = "ATAK".*, .kind = .attack, .title = "ATTACK MISSION", .reward_base = 2500 },
+            .{ .form = "BNTY".*, .kind = .bounty, .title = "BOUNTY MISSION", .reward_base = 3200 },
         };
 
         var root_opt: ?iff.Chunk = if (misntext_data) |md| iff.parseFile(self.allocator, md) catch null else null;
         defer if (root_opt) |*r| r.deinit();
 
         const clients = [_][]const u8{ "Troy Mining Corp", "The Merchants Guild", "Gemini Militia", "Confed Navy" };
-        const systems = [_][]const u8{ "Troy", "Palan", "Junction", "Pentonville" };
-        const bases = [_][]const u8{ "Helen", "Hector", "Achilles", "Basra" };
+        const systems = [_][]const u8{ "Troy", "Troy", "Regallis", "Palan" };
+        const bases = [_][]const u8{ "Helen", "Hector", "Achilles", "Kronecker" };
         const enemies = [_][]const u8{ "pirate", "retro", "Kilrathi", "pirate" };
         const cargos = [_][]const u8{ "Grain", "Iron", "Tungsten", "Mining Equip." };
 
@@ -194,23 +268,47 @@ pub const MissionComputerUI = struct {
                 else => "$CL offers $PY credits for the elimination of a rogue $EN in the $DS system.",
             };
 
-            var offer = MissionOffer{ .reward = reward };
+            const tgt_sys = systems[(pick + i) % systems.len];
+            const tgt_base = bases[(pick + i) % bases.len];
+            const tgt_enemy = enemies[(pick + i) % enemies.len];
+            const nav_count: u8 = @intCast(2 + (pick % 3));
+            const req_count: u8 = switch (sp.kind) {
+                .patrol => nav_count,
+                .cargo => 1,
+                .attack => 2,
+                .bounty => 1,
+            };
+
+            var offer = MissionOffer{
+                .reward = reward,
+                .kind = sp.kind,
+                .required_count = req_count,
+            };
             const tlen = @min(sp.title.len, offer.title.len);
             @memcpy(offer.title[0..tlen], sp.title[0..tlen]);
             offer.title_len = tlen;
+            const slen = @min(tgt_sys.len, offer.target_system.len);
+            @memcpy(offer.target_system[0..slen], tgt_sys[0..slen]);
+            offer.target_system_len = slen;
+            const blen = @min(tgt_base.len, offer.target_base.len);
+            @memcpy(offer.target_base[0..blen], tgt_base[0..blen]);
+            offer.target_base_len = blen;
+            const elen = @min(tgt_enemy.len, offer.target_enemy.len);
+            @memcpy(offer.target_enemy[0..elen], tgt_enemy[0..elen]);
+            offer.target_enemy_len = elen;
 
             var pay_buf: [16]u8 = undefined;
             const pay_str = std.fmt.bufPrint(&pay_buf, "{d}", .{reward}) catch "2000";
             var nav_buf: [8]u8 = undefined;
-            const nav_str = std.fmt.bufPrint(&nav_buf, "{d}", .{2 + (pick % 3)}) catch "3";
+            const nav_str = std.fmt.bufPrint(&nav_buf, "{d}", .{nav_count}) catch "3";
 
             offer.briefing_len = expandTokens(
                 raw_tpl,
                 &offer.briefing,
                 clients[(pick + i) % clients.len],
-                bases[(pick + i) % bases.len],
-                systems[(pick + i) % systems.len],
-                enemies[(pick + i) % enemies.len],
+                tgt_base,
+                tgt_sys,
+                tgt_enemy,
                 cargos[(pick + i) % cargos.len],
                 nav_str,
                 pay_str,
@@ -539,4 +637,30 @@ test "MissionComputerUI browses, accepts up to max 4, and exits on bottom strip"
 
     // Click bottom Exit strip -> .exit
     try std.testing.expectEqual(ActionResult.exit, ui.handleClick(160, 190, null, 42));
+}
+
+test "MissionOffer tracks patrol nav visits, hostile kills, and cargo base landings" {
+    var patrol = MissionOffer{ .kind = .patrol, .required_count = 2 };
+    @memcpy(patrol.target_system[0..4], "Troy");
+    patrol.target_system_len = 4;
+    try std.testing.expect(!patrol.recordNavVisit("Palan", 1)); // wrong system
+    try std.testing.expect(!patrol.recordNavVisit("Troy", 1));
+    try std.testing.expect(!patrol.recordNavVisit("Troy", 1)); // duplicate nav ignored
+    try std.testing.expect(patrol.recordNavVisit("Troy", 2));
+    try std.testing.expect(patrol.completed);
+
+    var attack = MissionOffer{ .kind = .attack, .required_count = 2 };
+    @memcpy(attack.target_system[0..4], "Troy");
+    attack.target_system_len = 4;
+    try std.testing.expect(!attack.recordHostileKill("Regallis")); // wrong system
+    try std.testing.expect(!attack.recordHostileKill("Troy"));
+    try std.testing.expect(attack.recordHostileKill("Troy"));
+    try std.testing.expect(attack.completed);
+
+    var cargo = MissionOffer{ .kind = .cargo, .required_count = 1 };
+    @memcpy(cargo.target_base[0..5], "Helen");
+    cargo.target_base_len = 5;
+    try std.testing.expect(!cargo.recordBaseLanding("Achilles")); // wrong base
+    try std.testing.expect(cargo.recordBaseLanding("Helen"));
+    try std.testing.expect(cargo.completed);
 }

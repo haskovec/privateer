@@ -32,6 +32,8 @@ const universe_mod = privateer.universe;
 const nav_graph_mod = privateer.nav_graph;
 const sectors_mod = privateer.sectors;
 const tractor_cargo_mod = privateer.tractor_cargo;
+const weapons_mod = privateer.weapons;
+const space_combat_mod = privateer.space_combat;
 const cockpit_mod = privateer.cockpit;
 const space_flight_mod = privateer.space_flight;
 const save_game_mod = privateer.save_game;
@@ -77,6 +79,7 @@ const GameState = struct {
     base_registry: ?bases_mod.BaseRegistry,
     universe: ?universe_mod.Universe,
     nav_graph: ?nav_graph_mod.NavGraph,
+    weapon_data: ?weapons_mod.WeaponData,
     nav_map_assets: nav_map_ui_mod.NavMapAssets,
     options_archive: ?options_scene_mod.OptionsArchive,
     state_machine: game_state_mod.GameStateMachine,
@@ -155,6 +158,7 @@ const GameState = struct {
         if (self.base_registry) |*br| br.deinit();
         if (self.universe) |*u| u.deinit();
         if (self.nav_graph) |*ng| ng.deinit();
+        if (self.weapon_data) |*wd| wd.deinit();
         self.nav_map_assets.deinit();
         if (self.loaded_scene) |*ls| {
             ls.deinit();
@@ -631,6 +635,9 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
     var new_nav_map_assets = nav_map_ui_mod.NavMapAssets.init(state.allocator, new_navmap_data);
     errdefer new_nav_map_assets.deinit();
 
+    var new_weapon_data = loadWeaponData(state.allocator, new_tre_data, &new_tre_index);
+    errdefer if (new_weapon_data) |*wd| wd.deinit();
+
     // Free active TRE-dependent state and swap in the chosen edition
     if (state.movie_player) |*mp| {
         mp.deinit();
@@ -667,6 +674,7 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
     if (state.base_registry) |*br| br.deinit();
     if (state.universe) |*u| u.deinit();
     if (state.nav_graph) |*ng| ng.deinit();
+    if (state.weapon_data) |*wd| wd.deinit();
     state.nav_map_assets.deinit();
     state.gameflow.deinit();
     state.tre_index.deinit();
@@ -679,6 +687,7 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
     state.base_registry = new_bases;
     state.universe = new_universe;
     state.nav_graph = new_nav_graph;
+    state.weapon_data = new_weapon_data;
     state.nav_map_assets = new_nav_map_assets;
     state.player_credits = chosen.startingCredits();
     state.player_cargo = tractor_cargo_mod.CargoHold.init(chosen.startingCargoCapacity());
@@ -1566,6 +1575,84 @@ fn startLaunch(state: *GameState) void {
     enterSpaceFlight(state);
 }
 
+fn loadWeaponData(allocator: std.mem.Allocator, tre_data: []const u8, tre_index: *const tre.TreIndex) ?weapons_mod.WeaponData {
+    var guns: []weapons_mod.GunType = &.{};
+    if (tre_index.findEntry("GUNS.IFF")) |ge| {
+        if (tre.extractFileData(tre_data, ge.offset, ge.size)) |gd| {
+            guns = weapons_mod.parseGuns(allocator, gd) catch &.{};
+        } else |_| {}
+    }
+    errdefer if (guns.len > 0) allocator.free(guns);
+
+    var missiles: []weapons_mod.MissileType = &.{};
+    var launchers: []weapons_mod.LauncherType = &.{};
+    if (tre_index.findEntry("WEAPONS.IFF")) |we| {
+        if (tre.extractFileData(tre_data, we.offset, we.size)) |wd| {
+            if (weapons_mod.parseWeapons(allocator, wd)) |parsed| {
+                missiles = parsed.missile_types;
+                launchers = parsed.launcher_types;
+            } else |_| {}
+        } else |_| {}
+    }
+    if (guns.len == 0 and missiles.len == 0 and launchers.len == 0) return null;
+    return .{
+        .gun_types = guns,
+        .missile_types = missiles,
+        .launcher_types = launchers,
+        .allocator = allocator,
+    };
+}
+
+fn consumeOneMissileFromSave(save: *save_game_mod.SaveGameData, item_id: u8) void {
+    const count = @min(@as(usize, save.equipment_count), save_game_mod.MAX_EQUIPMENT);
+    for (0..count) |i| {
+        if (save.equipment_ids[i] == item_id) {
+            var j = i;
+            while (j + 1 < count) : (j += 1) {
+                save.equipment_ids[j] = save.equipment_ids[j + 1];
+            }
+            save.equipment_ids[count - 1] = 0;
+            save.equipment_count -= 1;
+            return;
+        }
+    }
+}
+
+fn activeCombatMissionInfo(state: *const GameState) struct { active: bool, enemy: []const u8 } {
+    for (state.active_missions[0..state.active_mission_count]) |*m| {
+        if (!m.completed and (m.kind == .attack or m.kind == .bounty)) {
+            return .{ .active = true, .enemy = m.targetEnemySlice() };
+        }
+    }
+    return .{ .active = false, .enemy = "" };
+}
+
+/// Pay out rewards for any newly completed missions and remove them from `state.active_missions`.
+fn processCompletedMissions(state: *GameState, sf_opt: ?*space_flight_mod.SpaceFlight) void {
+    var total_paid: i32 = 0;
+    var write_idx: usize = 0;
+    for (0..state.active_mission_count) |i| {
+        const m = state.active_missions[i];
+        if (m.completed) {
+            total_paid +|= m.reward;
+        } else {
+            state.active_missions[write_idx] = m;
+            write_idx += 1;
+        }
+    }
+    state.active_mission_count = write_idx;
+
+    if (total_paid > 0) {
+        const save = ensureCurrentSave(state);
+        state.player_credits +|= total_paid;
+        save.credits = state.player_credits;
+        var buf: [48]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "MISSION COMPLETE! +{d} CR", .{total_paid}) catch "MISSION COMPLETE!";
+        if (sf_opt) |sf| sf.setStatus(msg);
+        std.debug.print("{s} (credits={d})\n", .{ msg, state.player_credits });
+    }
+}
+
 /// Load `SECTORS.IFF` nav points for `system_id` into `sf`, positioning the ship at `anchor`.
 fn loadSystemIntoSpaceFlight(
     state: *GameState,
@@ -1576,6 +1663,8 @@ fn loadSystemIntoSpaceFlight(
     const save = ensureCurrentSave(state);
     save.current_system = system_id;
     sf.jump_drive.installed = hasJumpDriveInstalled(save);
+    const wptr: ?*const weapons_mod.WeaponData = if (state.weapon_data) |*wd| wd else null;
+    sf.combat.loadout = space_combat_mod.WeaponLoadout.fromSave(save, wptr);
 
     const uni_ptr: ?*const universe_mod.Universe = if (state.universe) |*u| u else null;
     const base_ptr: ?*const bases_mod.BaseRegistry = if (state.base_registry) |*br| br else null;
@@ -1586,6 +1675,7 @@ fn loadSystemIntoSpaceFlight(
     else
         "TROY";
 
+    var loaded_navs = false;
     if (state.tre_index.findEntry(sectors_mod.SECTORS_IFF)) |se| {
         if (tre.extractFileData(state.tre_data, se.offset, se.size)) |sdata| {
             if (sectors_mod.parseSystemNav(state.allocator, sdata, system_id)) |sys_nav_val| {
@@ -1593,13 +1683,25 @@ fn loadSystemIntoSpaceFlight(
                 defer sys_nav.deinit();
                 const display_name = if (sys_nav.name.len > 0) sys_nav.name else sys_name;
                 sf.loadSystemNavPoints(system_id, display_name, sys_nav.nav_points, uni_ptr, base_ptr, graph_ptr, anchor);
-                return;
+                loaded_navs = true;
             } else |_| {}
         } else |_| {}
     }
 
-    // Fallback when SECTORS.IFF is unavailable
-    sf.loadSystemNavPoints(system_id, sys_name, &.{}, uni_ptr, base_ptr, graph_ptr, anchor);
+    if (!loaded_navs) {
+        // Fallback when SECTORS.IFF is unavailable
+        sf.loadSystemNavPoints(system_id, sys_name, &.{}, uni_ptr, base_ptr, graph_ptr, anchor);
+    }
+
+    // Spawn an initial ambient encounter around the arrival anchor
+    const cm = activeCombatMissionInfo(state);
+    const spawn_kind: sectors_mod.NavPointKind = switch (anchor) {
+        .base => .base,
+        .jump_from_system => .jump_point,
+        .default => .nav_beacon,
+    };
+    const seed: u32 = @truncate(state.frame_count ^ (@as(u64, system_id) * 2654435761));
+    sf.combat.spawnEncounterAtNav(sf.flight.position, spawn_kind, seed, cm.active, cm.enemy);
 }
 
 fn completeHyperspaceJump(state: *GameState, sf: *space_flight_mod.SpaceFlight, origin_sys: u8, dest_sys: u8) void {
@@ -1895,6 +1997,17 @@ fn updateSpaceFlight(state: *GameState) void {
                 save.current_base = base_idx;
                 save.current_system = landed_sys;
                 ship_dealer_ui_mod.syncHealthToSave(save, landed_health);
+
+                // Complete any Cargo delivery missions targeting this base
+                if (state.base_registry) |br| {
+                    if (br.findByIndex(base_idx)) |b| {
+                        for (state.active_missions[0..state.active_mission_count]) |*m| {
+                            _ = m.recordBaseLanding(b.name);
+                        }
+                        processCompletedMissions(state, null);
+                    }
+                }
+
                 state.state_machine.transition(.landed) catch return;
                 if (state.gameflow.findRoom(base_idx) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
                     if (room.initialSceneId()) |entry_scene| {
@@ -1916,8 +2029,64 @@ fn updateSpaceFlight(state: *GameState) void {
     const input = state.window.getFlightInput();
     sf.update(input, dt);
     if (ap_before_update and !sf.autopilot.isEngaged()) {
-        // Zero sticky keyboard throttle on autopilot arrival so the ship holds station at the nav point
+        // Zero sticky keyboard throttle on autopilot arrival/interrupt so the ship holds station
         state.window.keyboard.setThrottle(0.0);
+    }
+
+    // Handle nav-point arrival: spawn encounter + advance Patrol mission objectives
+    if (sf.arrived_nav_this_frame) |arrived_np| {
+        const cm = activeCombatMissionInfo(state);
+        const seed: u32 = @truncate(state.frame_count ^ (@as(u64, arrived_np.nav_num) * 1664525));
+        sf.combat.spawnEncounterAtNav(arrived_np.flightPos(), arrived_np.kind, seed, cm.active, cm.enemy);
+        const sys_str = sf.system_name[0..sf.system_name_len];
+        for (state.active_missions[0..state.active_mission_count]) |*m| {
+            _ = m.recordNavVisit(sys_str, arrived_np.nav_num);
+        }
+        processCompletedMissions(state, sf);
+    }
+
+    // Sync live combat results (missiles fired, bounties, kills, mission completion, player destruction)
+    const cres = sf.last_frame_combat;
+    if (cres.fired_missile_id) |mid| {
+        consumeOneMissileFromSave(ensureCurrentSave(state), mid);
+    }
+    if (cres.bounties_earned > 0) {
+        const save = ensureCurrentSave(state);
+        state.player_credits +|= cres.bounties_earned;
+        save.credits = state.player_credits;
+    }
+    if (cres.hostiles_destroyed > 0) {
+        const sys_str = sf.system_name[0..sf.system_name_len];
+        var k: u8 = 0;
+        while (k < cres.hostiles_destroyed) : (k += 1) {
+            for (state.active_missions[0..state.active_mission_count]) |*m| {
+                _ = m.recordHostileKill(sys_str);
+            }
+        }
+        processCompletedMissions(state, sf);
+    }
+    if (cres.player_destroyed) {
+        // Eject & rescue player back to last safe base with 25% hull so Repair Hangar shows damage
+        const save = ensureCurrentSave(state);
+        var rescue_health = sf.health;
+        for (0..4) |fi| {
+            rescue_health.shield[fi] = 0;
+            rescue_health.armor[fi] = @max(10.0, rescue_health.max_armor[fi] * 0.25);
+        }
+        ship_dealer_ui_mod.syncHealthToSave(save, rescue_health);
+        sf.deinit();
+        state.space_flight = null;
+        state.nav_map_ui = null;
+        state.state_machine.transition(.landed) catch return;
+        const rescue_base: u8 = if (save.current_base != 0xFF) save.current_base else state.edition.startingBase();
+        if (state.gameflow.findRoom(rescue_base) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
+            if (room.initialSceneId()) |entry_scene| {
+                loadLandingScene(state, room.info, entry_scene);
+            }
+        }
+        performAutoSaveNow(state);
+        std.debug.print("Ship destroyed — pilot ejected and rescued to base {d}\n", .{rescue_base});
+        return;
     }
 
     const font_ptr: ?*const text_mod.Font = if (state.hud_font) |*f| f else if (state.quine_font) |*f| f else null;
@@ -2638,6 +2807,7 @@ fn initGameState(
     else
         null;
     const nav_map_assets = nav_map_ui_mod.NavMapAssets.init(allocator, navmap_data);
+    const weapon_data = loadWeaponData(allocator, tre_data, &tre_index);
 
     // Load CONVFONT.SHP for sharp 1-bit 7x8 Commodity Exchange terminal text
     var conv_font: ?text_mod.Font = null;
@@ -2700,6 +2870,7 @@ fn initGameState(
         .base_registry = base_registry,
         .universe = universe,
         .nav_graph = nav_graph,
+        .weapon_data = weapon_data,
         .nav_map_assets = nav_map_assets,
         .options_archive = options_archive,
         .state_machine = game_state_mod.GameStateMachine.init(),
