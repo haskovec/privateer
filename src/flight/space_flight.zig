@@ -771,6 +771,8 @@ pub const SpaceFlight = struct {
         } else if (key == sdl_raw.SDLK_I) {
             self.itts_enabled = !self.itts_enabled;
             self.setStatus(if (self.itts_enabled) "ITTS LEAD: ON" else "ITTS LEAD: OFF");
+        } else if (key == sdl_raw.SDLK_B) {
+            self.setStatus(self.combat.toggleTractorBeam());
         } else if (key == sdl_raw.SDLK_G) {
             self.setStatus(self.combat.cycleGunMode());
         } else if (key == sdl_raw.SDLK_W) {
@@ -1212,6 +1214,32 @@ pub const SpaceFlight = struct {
             setClamped(fb, dxi, dyi, if (dp.remainingFraction() > 0.5) self.col_yellow else self.col_orange);
         }
 
+        // 2e. Render floating tractorable cargo pods & active Tractor Beam energy cone
+        for (self.combat.floating_cargo.items) |cslot| {
+            const pod = cslot orelse continue;
+            const rel = pod.position.sub(self.flight.position);
+            const cam = self.worldToCamera(rel);
+            if (cam.z <= 6.0) continue;
+            const pxi: i32 = @intFromFloat(cx + (cam.x / cam.z) * focal);
+            const pyi: i32 = @intFromFloat(cy - (cam.y / cam.z) * focal);
+            if (pxi < -20 or pxi > 340 or pyi < -20 or pyi > 220) continue;
+
+            // Active Tractor Beam energy cone pulling pods inside TRACTOR_RANGE
+            const dist = rel.length();
+            if (self.combat.tractor.active and self.combat.tractor.installed and dist <= 500.0 and self.view_dir == .front) {
+                const beam_col = if (((self.frame_counter / 3) & 1) == 0) self.col_cyan else self.col_white;
+                drawLineClamped(fb, 152, 128, pxi, pyi, beam_col);
+                drawLineClamped(fb, 168, 128, pxi, pyi, beam_col);
+                drawCircleOutline(fb, pxi, pyi, 5, beam_col);
+            }
+
+            // Tumbling cargo canister body (cyan outer hull + orange/white core)
+            const r: i32 = @intFromFloat(std.math.clamp(280.0 / cam.z, 2.0, 9.0));
+            const pulse_col = if (((self.frame_counter / 10) & 1) == 0) self.col_cyan else self.col_white;
+            drawPlanetDisc(fb, pxi, pyi, r, self.col_orange, pulse_col);
+            drawCircleOutline(fb, pxi, pyi, r + 1, self.col_cyan);
+        }
+
         // 3. Center gunsight crosshair (front view only)
         if (self.view_dir == .front) {
             const hx: u16 = 160;
@@ -1319,6 +1347,20 @@ pub const SpaceFlight = struct {
             }
         }
 
+        // Plot floating cargo salvage pods on radar (blinking cyan/white single pixels)
+        for (self.combat.floating_cargo.items) |cslot| {
+            const pod = cslot orelse continue;
+            const cam = self.worldToCamera(pod.position.sub(self.flight.position));
+            const rx = std.math.clamp(cam.x / 1800.0, -0.85, 0.85);
+            const ry = std.math.clamp(-cam.z / 1800.0, -0.85, 0.85);
+            const blip_x: i32 = rad_cx + @as(i32, @intFromFloat(rx * @as(f32, @floatFromInt(rad_r))));
+            const blip_y: i32 = rad_cy + @as(i32, @intFromFloat(ry * @as(f32, @floatFromInt(rad_r))));
+            if (blip_x >= 1 and blip_x < 319 and blip_y >= 1 and blip_y < 199) {
+                const col = if (((self.frame_counter / 6) & 1) == 0) self.col_white else self.col_cyan;
+                setClamped(fb, blip_x, blip_y, col);
+            }
+        }
+
         // Right MFD & Upper-left CRT readouts
         if (hud_font) |font| {
             var line: [48]u8 = undefined;
@@ -1357,6 +1399,11 @@ pub const SpaceFlight = struct {
                     _ = font.drawTextColored(fb, 38, 45, "L: LAND", self.col_yellow);
                 } else if (self.flight.afterburner_active) {
                     _ = font.drawTextColored(fb, 38, 45, "AFTERBURNER", self.col_orange);
+                } else if (self.combat.tractor.active and self.combat.tractor.installed) {
+                    _ = font.drawTextColored(fb, 38, 45, "TRACTOR ON", self.col_cyan);
+                } else if (self.combat.floating_cargo.count() > 0) {
+                    const pod_str = std.fmt.bufPrint(&line, "PODS:{d} (B)", .{self.combat.floating_cargo.count()}) catch "CARGO PODS";
+                    _ = font.drawTextColored(fb, 38, 45, pod_str, self.col_cyan);
                 }
                 _ = font.drawTextColored(fb, 38, 56, "N:NAV A:AUTO T:TGT", self.col_gray);
             }

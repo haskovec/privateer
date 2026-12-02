@@ -21,6 +21,7 @@ const scene_renderer = @import("../render/scene_renderer.zig");
 const framebuffer_mod = @import("../render/framebuffer.zig");
 const text_mod = @import("../render/text.zig");
 const options_scene = @import("../game/options_scene.zig");
+const save_game = @import("../persistence/save_game.zig");
 const sdl_raw = @import("../sdl.zig").raw;
 
 pub const MISNTEXT_IFF = "MISNTEXT.IFF";
@@ -29,6 +30,56 @@ pub const LIGHTS_RESOURCE_ID: usize = 191;
 pub const PALETTE_ID: usize = 2;
 pub const MAX_ACTIVE_MISSIONS: usize = 4;
 pub const MAX_OFFERED_MISSIONS: usize = 6;
+
+/// Authentic 1993 Guild membership entry fees (verified from MRCHGLD2/MERCGLD2.PFC).
+pub const MERCHANTS_GUILD_FEE: i32 = 1000;
+pub const MERCENARIES_GUILD_FEE: i32 = 5000;
+/// Persistent `SaveGameData.plot_flags` indices storing Guild memberships.
+pub const FLAG_MERCHANTS_GUILD: usize = 4;
+pub const FLAG_MERCENARIES_GUILD: usize = 5;
+const MIN_GUILD_FLAG_COUNT: u8 = 6;
+
+pub const GuildKind = enum {
+    none,
+    merchants,
+    mercenaries,
+
+    pub fn fee(self: GuildKind) i32 {
+        return switch (self) {
+            .merchants => MERCHANTS_GUILD_FEE,
+            .mercenaries => MERCENARIES_GUILD_FEE,
+            .none => 0,
+        };
+    }
+
+    pub fn displayName(self: GuildKind) []const u8 {
+        return switch (self) {
+            .merchants => "Merchants' Guild",
+            .mercenaries => "Mercenaries' Guild",
+            .none => "Mission Computer",
+        };
+    }
+
+    pub fn isMember(self: GuildKind, save: *const save_game.SaveGameData) bool {
+        return switch (self) {
+            .merchants => save.plot_flags[FLAG_MERCHANTS_GUILD] != 0,
+            .mercenaries => save.plot_flags[FLAG_MERCENARIES_GUILD] != 0,
+            .none => true,
+        };
+    }
+
+    pub fn setMember(self: GuildKind, save: *save_game.SaveGameData) void {
+        if (self == .none) return;
+        if (save.plot_flag_count < MIN_GUILD_FLAG_COUNT) {
+            save.plot_flag_count = MIN_GUILD_FLAG_COUNT;
+        }
+        switch (self) {
+            .merchants => save.plot_flags[FLAG_MERCHANTS_GUILD] = 1,
+            .mercenaries => save.plot_flags[FLAG_MERCENARIES_GUILD] = 1,
+            .none => {},
+        }
+    }
+};
 
 pub const ActionResult = enum {
     none,
@@ -139,6 +190,8 @@ pub const MissionComputerUI = struct {
     status_timer: u32 = 0,
     anim_frame: usize = 0,
     anim_accum: u32 = 0,
+    guild: GuildKind = .none,
+    guild_locked: bool = false,
 
     // Visual assets (owned)
     bg: ?sprite_mod.Sprite = null,
@@ -153,6 +206,19 @@ pub const MissionComputerUI = struct {
         optpals_pak: *const pak.PakFile,
         active: []const MissionOffer,
         seed: u64,
+    ) !MissionComputerUI {
+        return initForGuild(allocator, misntext_data, optshps_pak, optpals_pak, active, seed, .none, true);
+    }
+
+    pub fn initForGuild(
+        allocator: std.mem.Allocator,
+        misntext_data: ?[]const u8,
+        optshps_pak: *const pak.PakFile,
+        optpals_pak: *const pak.PakFile,
+        active: []const MissionOffer,
+        seed: u64,
+        guild: GuildKind,
+        is_member: bool,
     ) !MissionComputerUI {
         var bg: ?sprite_mod.Sprite = null;
         if (optshps_pak.getResource(BG_RESOURCE_ID)) |res| {
@@ -195,6 +261,8 @@ pub const MissionComputerUI = struct {
             .bg = bg,
             .lights_frames = lights.toOwnedSlice(allocator) catch &.{},
             .palette = palette,
+            .guild = guild,
+            .guild_locked = (guild != .none and !is_member),
             .allocator = allocator,
         };
         const n_active = @min(active.len, MAX_ACTIVE_MISSIONS);
@@ -204,6 +272,12 @@ pub const MissionComputerUI = struct {
         }
         ui.active_count = n_active;
         ui.populateOffers(misntext_data, seed);
+        if (ui.guild_locked) {
+            ui.setStatus(if (guild == .merchants)
+                "Members only! Join Guild (1000 cr)"
+            else
+                "Members only! Join Guild (5000 cr)");
+        }
         return ui;
     }
 
@@ -240,11 +314,28 @@ pub const MissionComputerUI = struct {
         self.selected_idx = 0;
 
         const Spec = struct { form: [4]u8, kind: MissionKind, title: []const u8, reward_base: i32 };
-        const specs = [_]Spec{
+        const standard_specs = [_]Spec{
             .{ .form = "PTRL".*, .kind = .patrol, .title = "PATROL MISSION", .reward_base = 1200 },
             .{ .form = "CRGO".*, .kind = .cargo, .title = "CARGO MISSION", .reward_base = 1800 },
             .{ .form = "ATAK".*, .kind = .attack, .title = "ATTACK MISSION", .reward_base = 2500 },
             .{ .form = "BNTY".*, .kind = .bounty, .title = "BOUNTY MISSION", .reward_base = 3200 },
+        };
+        const merchant_specs = [_]Spec{
+            .{ .form = "CRGO".*, .kind = .cargo, .title = "MERCH GUILD CARGO", .reward_base = 4200 },
+            .{ .form = "CRGO".*, .kind = .cargo, .title = "MERCH BULK HAUL", .reward_base = 5400 },
+            .{ .form = "PTRL".*, .kind = .patrol, .title = "MERCH LANE ESCORT", .reward_base = 4000 },
+            .{ .form = "BNTY".*, .kind = .bounty, .title = "MERCH RAIDER BOUNTY", .reward_base = 6000 },
+        };
+        const merc_specs = [_]Spec{
+            .{ .form = "ATAK".*, .kind = .attack, .title = "MERC GUILD STRIKE", .reward_base = 6500 },
+            .{ .form = "BNTY".*, .kind = .bounty, .title = "MERC HIGH BOUNTY", .reward_base = 8000 },
+            .{ .form = "ATAK".*, .kind = .attack, .title = "MERC SEARCH & DESTROY", .reward_base = 7500 },
+            .{ .form = "PTRL".*, .kind = .patrol, .title = "MERC RECON PATROL", .reward_base = 5200 },
+        };
+        const specs: []const Spec = switch (self.guild) {
+            .merchants => &merchant_specs,
+            .mercenaries => &merc_specs,
+            .none => &standard_specs,
         };
 
         var root_opt: ?iff.Chunk = if (misntext_data) |md| iff.parseFile(self.allocator, md) catch null else null;
@@ -327,6 +418,13 @@ pub const MissionComputerUI = struct {
     }
 
     pub fn acceptSelected(self: *MissionComputerUI) bool {
+        if (self.guild_locked) {
+            self.setStatus(if (self.guild == .merchants)
+                "Members only! Talk to Guild Master."
+            else
+                "Members only! Talk to Receptionist.");
+            return false;
+        }
         if (self.offer_count == 0) {
             self.setStatus("No missions available");
             return false;
