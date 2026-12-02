@@ -32,6 +32,7 @@ pub const CU_IFF = "CU.IFF";
 pub const CU_PAK = "CU.PAK";
 pub const FACES_IFF = "FACES.IFF";
 pub const STATFACE_PAK = "STATFACE.PAK";
+pub const STATFAC2_PAK = "STATFAC2.PAK";
 
 /// Metadata for a single close-up background in `OPTIONS/CU.IFF`.
 pub const CuBgEntry = struct {
@@ -149,6 +150,9 @@ pub const FaceDef = struct {
     mouth_res: ?u16 = null,
     unif_res: ?u16 = null,
     hand_res: ?u16 = null,
+    /// True when the `FORM:SHAP` entry carries a Righteous Fire `NEWF` marker chunk,
+    /// meaning its resource IDs reside in `STATFAC2.PAK` instead of `STATFACE.PAK`.
+    use_new_faces: bool = false,
 
     pub fn nameSlice(self: *const FaceDef) []const u8 {
         return self.name[0..self.name_len];
@@ -210,6 +214,7 @@ pub const FaceCatalog = struct {
             if (child.findChild("HAND".*)) |c| if (c.data.len >= 2) {
                 def.hand_res = std.mem.readInt(u16, c.data[0..2], .little);
             };
+            def.use_new_faces = child.findChild("NEWF".*) != null;
 
             try list.append(allocator, def);
         }
@@ -275,6 +280,44 @@ pub fn speakerDisplayName(speaker: []const u8, pilot_callsign: []const u8, fallb
         return if (fallback_title.len > 0) fallback_title else "Bartender";
     }
     return if (speaker.len > 0) speaker else "NPC";
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+/// Return ordered candidate plot/fixer `.PFC` script stems for a Bar / Office NPC hover label
+/// (from `OPTIONS.IFF` `LABL`, e.g. `"Talk to Sandra Goodin"`). Covers both Original (`PRIV.TRE`)
+/// and Righteous Fire (`RF.TRE`) campaign script names.
+pub fn barFixerScriptCandidates(label: []const u8) []const []const u8 {
+    if (containsIgnoreCase(label, "Sandra") or containsIgnoreCase(label, "Goodin")) return &.{ "S7MAC1", "S10MAC1" };
+    if (containsIgnoreCase(label, "Sandoval")) return &.{"S0MAC1"};
+    if (containsIgnoreCase(label, "Tayla")) return &.{"S1MAC1"};
+    if (containsIgnoreCase(label, "Roman") or containsIgnoreCase(label, "Lynch")) return &.{"S2MAC1"};
+    if (containsIgnoreCase(label, "Masterson")) return &.{ "S3MAC1", "S11MAC1" };
+    if (containsIgnoreCase(label, "Lynn") or containsIgnoreCase(label, "Murphy")) return &.{"S4MAC1"};
+    if (containsIgnoreCase(label, "Monkhouse")) return &.{"S4MONK"};
+    if (containsIgnoreCase(label, "Taryn") or containsIgnoreCase(label, "Cross")) return &.{"S5MAC1"};
+    if (containsIgnoreCase(label, "Miggs")) return &.{"MIGGS"};
+    if (containsIgnoreCase(label, "Sociologist")) return &.{"S8MAC1"};
+    if (containsIgnoreCase(label, "Informant")) return &.{"S9MAC1"};
+    return &.{};
+}
+
+/// Resolve a Bar / Office NPC hover label to the first matching `.PFC` script stem present in `tre_index`.
+pub fn resolveBarFixerScript(tre_index: *const tre.TreIndex, label: []const u8) ?[]const u8 {
+    for (barFixerScriptCandidates(label)) |cand| {
+        var check_buf: [24]u8 = undefined;
+        const pfc_name = std.fmt.bufPrint(&check_buf, "{s}.PFC", .{cand}) catch continue;
+        if (tre_index.findEntry(pfc_name) != null) return cand;
+    }
+    return null;
 }
 
 /// Optional ship trade-in numeric tokens expanded in `BUYFIGHT`/`BUYTUG`/`BUYMERCH.PFC`:
@@ -411,6 +454,9 @@ fn resolveStemFromTable(
 
     const stem = chosen.nameStr();
     if (stem.len == 0 or stem.len > out_buf.len) return null;
+    var pfc_check: [24]u8 = undefined;
+    const pfc_name = std.fmt.bufPrint(&pfc_check, "{s}.PFC", .{stem}) catch return null;
+    if (tre_index.findEntry(pfc_name) == null) return null;
     @memcpy(out_buf[0..stem.len], stem);
     return out_buf[0..stem.len];
 }
@@ -742,7 +788,9 @@ pub const ConversationScene = struct {
             }
             if (fcat.findForSpeaker(line.speaker, self.npc_variant)) |fdef| {
                 self.active_face = fdef;
-                if (self.tre_index.findEntry(STATFACE_PAK)) |se| {
+                const pak_name: []const u8 = if (fdef.use_new_faces) STATFAC2_PAK else STATFACE_PAK;
+                const pak_entry = self.tre_index.findEntry(pak_name) orelse self.tre_index.findEntry(STATFACE_PAK);
+                if (pak_entry) |se| {
                     if (tre.extractFileData(self.tre_data, se.offset, se.size)) |sf_bytes| {
                         if (pak.parse(self.allocator, sf_bytes)) |sf_pak_val| {
                             var sf_pak = sf_pak_val;
@@ -1118,4 +1166,23 @@ test "speakerDisplayName formats known Privateer NPCs and PC callsign" {
     try std.testing.expectEqualStrings("Mercenaries' Guild", speakerDisplayName("mercgirl", "", ""));
     try std.testing.expectEqualStrings("Sandoval", speakerDisplayName("monte", "", ""));
     try std.testing.expectEqualStrings("Bartender", speakerDisplayName("rand_npc", "", "Bartender"));
+}
+
+test "barFixerScriptCandidates maps Bar NPC hover labels to their exact PFC scripts" {
+    try std.testing.expectEqualStrings("S7MAC1", barFixerScriptCandidates("Talk to Sandra Goodin")[0]);
+    try std.testing.expectEqualStrings("S10MAC1", barFixerScriptCandidates("Talk to Sandra Goodin")[1]);
+    try std.testing.expectEqualStrings("S0MAC1", barFixerScriptCandidates("Talk to Sandoval")[0]);
+    try std.testing.expectEqualStrings("S1MAC1", barFixerScriptCandidates("Talk to Tayla")[0]);
+    try std.testing.expectEqualStrings("S2MAC1", barFixerScriptCandidates("Talk to Roman Lynch")[0]);
+    try std.testing.expectEqualStrings("S4MAC1", barFixerScriptCandidates("Talk to Lynn Murphy")[0]);
+    try std.testing.expectEqualStrings("S4MONK", barFixerScriptCandidates("Talk to Dr. Monkhouse")[0]);
+    try std.testing.expectEqualStrings("S5MAC1", barFixerScriptCandidates("Talk to Taryn Cross")[0]);
+    try std.testing.expectEqualStrings("MIGGS", barFixerScriptCandidates("Miggs")[0]);
+    const soc = barFixerScriptCandidates("Talk to Sociologist");
+    try std.testing.expectEqual(@as(usize, 1), soc.len);
+    try std.testing.expectEqualStrings("S8MAC1", soc[0]);
+    const inf = barFixerScriptCandidates("Talk to Informant");
+    try std.testing.expectEqual(@as(usize, 1), inf.len);
+    try std.testing.expectEqualStrings("S9MAC1", inf[0]);
+    try std.testing.expectEqual(@as(usize, 0), barFixerScriptCandidates("Talk to Bartender").len);
 }
