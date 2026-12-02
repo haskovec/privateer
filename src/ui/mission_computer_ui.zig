@@ -256,7 +256,7 @@ pub const MissionComputerUI = struct {
             .{ .system = "Palan", .base = "Basra" },
             .{ .system = "New Detroit", .base = "New Detroit" },
         };
-        const enemies = [_][]const u8{ "pirate", "retro", "Kilrathi", "pirate" };
+        const enemies = [_][]const u8{ "pirate", "retro", "Kilrathi" };
         const cargos = [_][]const u8{ "Grain", "Iron", "Tungsten", "Mining Equip." };
 
         var rng: u64 = seed ^ 0x9E37_79B9_7F4A_7C15;
@@ -276,7 +276,7 @@ pub const MissionComputerUI = struct {
             const dest = destinations[(pick + i) % destinations.len];
             const tgt_sys = dest.system;
             const tgt_base = dest.base;
-            const tgt_enemy = enemies[(pick + i) % enemies.len];
+            const tgt_enemy = enemies[((pick / destinations.len) + i) % enemies.len];
             const nav_count: u8 = @intCast(2 + (pick % 3));
             const req_count: u8 = switch (sp.kind) {
                 .patrol => nav_count,
@@ -677,13 +677,18 @@ test "populateOffers always pairs each target_system with an authentic base in t
     };
     defer ui.deinit();
 
-    for ([_]u64{ 1, 42, 1337, 99999 }) |seed| {
+    var troy_enemy_mask: u8 = 0;
+    for (1..25) |seed| {
         ui.populateOffers(null, seed);
         for (ui.offers[0..ui.offer_count]) |offer| {
             const sys = offer.targetSystemSlice();
             const base = offer.targetBaseSlice();
+            const enemy = offer.targetEnemySlice();
             if (std.mem.eql(u8, sys, "Troy")) {
                 try std.testing.expectEqualStrings("Helen", base);
+                if (std.mem.eql(u8, enemy, "pirate")) troy_enemy_mask |= 1;
+                if (std.mem.eql(u8, enemy, "retro")) troy_enemy_mask |= 2;
+                if (std.mem.eql(u8, enemy, "Kilrathi")) troy_enemy_mask |= 4;
             } else if (std.mem.eql(u8, sys, "Regallis")) {
                 try std.testing.expectEqualStrings("Kronecker", base);
             } else if (std.mem.eql(u8, sys, "Palan")) {
@@ -695,4 +700,6 @@ test "populateOffers always pairs each target_system with an authentic base in t
             }
         }
     }
+    // Verify enemy faction selection is independent of destination (multiple factions appear in Troy)
+    try std.testing.expect(@popCount(troy_enemy_mask) >= 2);
 }
