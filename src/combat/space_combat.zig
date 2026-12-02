@@ -219,8 +219,12 @@ pub const FrameSummary = struct {
     hostiles_destroyed: u8 = 0,
     bounties_earned: i32 = 0,
     player_hit: bool = false,
+    player_armor_hit: bool = false,
     player_destroyed: bool = false,
+    enemy_hit: bool = false,
+    ship_destroyed: bool = false,
     hostile_near_player: bool = false,
+    fired_gun_id: ?u8 = null,
     fired_missile_id: ?u8 = null,
     last_kill_name: []const u8 = "",
     status_msg: [48]u8 = @splat(0),
@@ -578,7 +582,9 @@ pub const CombatEngine = struct {
 
         // 2. Player weapon triggers
         if (fire_guns) {
-            _ = self.firePlayerGuns(player_flight);
+            if (self.firePlayerGuns(player_flight) and self.loadout.gun_count > 0) {
+                summary.fired_gun_id = self.loadout.guns[0].item_id;
+            }
         }
         if (fire_missile) {
             if (self.firePlayerMissile(player_flight)) |mid| {
@@ -686,9 +692,11 @@ pub const CombatEngine = struct {
                                 _ = ship.health.applyDamage(facing, @floatFromInt(cp.proj.damage));
                                 // Shooting a neutral/friendly ship turns it hostile
                                 ship.hostile_to_player = true;
+                                summary.enemy_hit = true;
                                 _ = self.explosions.spawn(cp.proj.position, .small);
 
                                 if (ship.health.isDestroyed()) {
+                                    summary.ship_destroyed = true;
                                     _ = self.explosions.spawn(ship.flight.position, .big);
                                     var debris_rng = std.Random.DefaultPrng.init(self.nextRand());
                                     _ = self.debris.spawnBurst(ship.flight.position, 10, explosions_mod.default_debris_type, &debris_rng);
@@ -725,9 +733,13 @@ pub const CombatEngine = struct {
                             player_flight.position,
                             player_flight.yaw,
                         );
+                        const armor_before = player_health.getArmor(facing);
                         _ = player_health.applyDamage(facing, @floatFromInt(cp.proj.damage));
                         self.shield_regen_timer = SHIELD_REGEN_DELAY;
                         summary.player_hit = true;
+                        if (player_health.getArmor(facing) < armor_before) {
+                            summary.player_armor_hit = true;
+                        }
                         if (player_health.isDestroyed()) {
                             summary.player_destroyed = true;
                             _ = self.explosions.spawn(player_flight.position, .death);

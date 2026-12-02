@@ -386,6 +386,7 @@ pub const MusicPlayer = struct {
     device: c.SDL_AudioDeviceID,
     stream: ?*c.SDL_AudioStream,
     pcm_data: ?[]const u8,
+    owns_pcm: bool = true,
     loop_enabled: bool,
     current_state: MusicState,
     volume: f32,
@@ -421,15 +422,30 @@ pub const MusicPlayer = struct {
 
     /// Start playing a PCM buffer. Takes ownership of the data.
     pub fn playPcm(self: *MusicPlayer, pcm: []const u8, state: MusicState) void {
+        self.startStream(pcm, state, true, self.loop_enabled);
+    }
+
+    /// Start playing a borrowed PCM buffer (caller retains ownership for the duration of playback).
+    pub fn playPcmBorrowed(self: *MusicPlayer, pcm: []const u8, state: MusicState, loop: bool) void {
+        self.startStream(pcm, state, false, loop);
+    }
+
+    fn startStream(self: *MusicPlayer, pcm: []const u8, state: MusicState, take_ownership: bool, loop: bool) void {
         self.stop();
 
         const src_spec = c.SDL_AudioSpec{ .format = c.SDL_AUDIO_U8, .channels = 1, .freq = @intCast(SAMPLE_RATE) };
-        const stream = c.SDL_CreateAudioStream(&src_spec, &src_spec) orelse return;
+        const stream = c.SDL_CreateAudioStream(&src_spec, &src_spec) orelse {
+            if (take_ownership) self.allocator.free(pcm);
+            return;
+        };
 
         if (!c.SDL_BindAudioStream(self.device, stream)) {
             c.SDL_DestroyAudioStream(stream);
+            if (take_ownership) self.allocator.free(pcm);
             return;
         }
+
+        _ = c.SDL_SetAudioStreamGain(stream, std.math.clamp(self.volume, 0.0, 1.0));
 
         if (pcm.len > 0) {
             _ = c.SDL_PutAudioStreamData(stream, pcm.ptr, @intCast(pcm.len));
@@ -438,10 +454,20 @@ pub const MusicPlayer = struct {
 
         self.stream = stream;
         self.pcm_data = pcm;
+        self.owns_pcm = take_ownership;
+        self.loop_enabled = loop;
         self.current_state = state;
     }
 
-    /// Stop playback and free PCM data.
+    /// Update output gain (0.0 = mute, 1.0 = full) immediately on the active stream.
+    pub fn setVolume(self: *MusicPlayer, vol: f32) void {
+        self.volume = std.math.clamp(vol, 0.0, 1.0);
+        if (self.stream) |s| {
+            _ = c.SDL_SetAudioStreamGain(s, self.volume);
+        }
+    }
+
+    /// Stop playback and free owned PCM data.
     pub fn stop(self: *MusicPlayer) void {
         if (self.stream) |s| {
             _ = c.SDL_ClearAudioStream(s);
@@ -449,9 +475,10 @@ pub const MusicPlayer = struct {
             self.stream = null;
         }
         if (self.pcm_data) |data| {
-            self.allocator.free(data);
+            if (self.owns_pcm) self.allocator.free(data);
             self.pcm_data = null;
         }
+        self.owns_pcm = true;
         self.current_state = .none;
     }
 

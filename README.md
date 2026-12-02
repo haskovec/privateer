@@ -27,54 +27,61 @@ star systems. This project faithfully recreates that experience with enhanced gr
    - **Main Concourse:** Central hub leading to the **Commodity Exchange** (buy low, sell high across different base types), **Mission Computer** (accept patrol, cargo, scout, and bounty contracts for credits), **Bar** (rumors and plot fixers), **Ship Dealer** (repair hull/armor, upgrade gear, or buy a new ship), and guild terminals.
 4. **Fly, Trade, and Fight in Space:** Once launched, open the **Nav Map** (`N`) to pick a destination (base, nav point, or jump point), engage **Autopilot** (`A`) to travel between nav points, and activate your **Jump Drive** (`J`) inside jump points to reach neighboring systems. Hail bases via **Comms** (`C`) to request landing clearance and dock.
 
-### Controls & Keyboard Bindings (Original 1993 Reference)
+### Controls & Keyboard Bindings
 
-> **Note:** This engine is under active development. The tables below list the classic *Wing Commander: Privateer* (1993) Reference Card bindings alongside current engine-specific shortcuts (marked where behavior currently differs).
+> **Note:** The tables below document the active keyboard and gamepad bindings in this engine (alongside classic *Wing Commander: Privateer* 1993 bindings where applicable).
 
-#### Menus, Base & System
+#### Menus, Audio & System
 
 | Key / Input | Action |
 |---|---|
 | `Mouse Move` + `Left Click` | Highlight and click base hotspots, terminals, and menus |
-| `N` / `L` / `O` / `Q` | Title screen shortcuts: **N**ew Game, **L**oad Game (Quine 4000), **O**ptions, **Q**uit |
+| `1` / `2` / `3` / `W` / `S` / `Up` / `Down` | **Edition Selector:** quick-select Privateer (`1`), Righteous Fire (`2`), or Exit (`3`/`Q`/`Esc`); `Enter`/`Space` to confirm |
+| `N` / `L` / `O` / `Q` | **Title Screen:** **N**ew Game (`Enter`/`Space`), **L**oad Game (Quine 4000), **O**ptions, **Q**uit (`Esc`) |
+| `Tab` / `Up` / `Down` / `Enter` | **Registration Terminal:** switch Name/Callsign fields, `Backspace` to edit, `Enter` to confirm, `Esc` to cancel |
 | `Q` / `Alt + S` / `F5` | Open **Quine 4000** PDA while landed (**Save**, **Load**, **Missions**, **Fin**, **Man**) |
 | `Alt + L` / `F9` | Open **Quine 4000** directly in **Load Game** mode while landed |
-| `Esc` | Skip intro/takeoff animation, close current terminal/menu, or cancel |
-| `Alt + Enter` | Toggle fullscreen *(this engine)* |
-| `Alt + O` | Open in-game Options screen |
-| `P` | Pause game |
-| `Alt + X` | Quit game |
-| `Alt + D` | Self-destruct *(original)* |
+| `M` | Toggle **in-game music** mute (landed or in space flight) |
+| `Alt + M` | Toggle **sound effects (SFX)** mute (landed or in space flight) |
+| `Esc` / `Space` / `Enter` | Skip intro movie, takeoff, or hyperspace jump animation; `Esc` closes current terminal/menu or returns to title |
+| `Alt + Enter` | Toggle fullscreen |
 
-#### Flight & Navigation
+#### Base Terminals, Quine 4000 PDA & Conversations
+
+| Screen | Keys | Action |
+|---|---|---|
+| **Quine 4000 PDA** | `S` / `L` / `M` / `F` / `C` | Switch tabs: **S**ave, **L**oad, **M**issions, **F**inancial, **C**argo Manifest |
+| **Quine 4000 PDA** | `Up` / `Down` / `0`–`9` / `Enter` / `Del` | Select save slot, quick-pick slot `0`–`9`, confirm (`Enter`/`Space`), delete slot (`Del`/`Backspace`), `Left`/`Right` to browse missions, `Esc` to close |
+| **Commodity Exchange** | `Up` / `Down` / `B` / `S` / `Enter` | Select commodity, switch **B**uy (`Right`) / **S**ell (`Left`), execute trade (`Enter`/`Space`), `Esc` to exit |
+| **Mission Computer** | `Up` / `Down` / `Left` / `Right` / `A` | Browse mission offers, accept (`A`/`Enter`/`Space`), `Esc` to exit |
+| **Ship Dealer Hangar** | `Up`(`W`) / `Down`(`X`) / `B` / `S` / `R` / `Tab`(`T`) | Browse gear, **B**uy, **S**ell, **R**epair, switch Hardware/Software (`Tab`/`T`), confirm (`Enter`/`Space`), `Esc` to exit |
+| **Bar & NPC Conversations** | `Space` / `Enter` / `Y`(`1`) / `N`(`2`) | Advance dialogue (`Space`/`Enter`/Click), answer **Y**es (`Y`/`1`/`Enter`) or **N**o (`N`/`2`), `Esc` to exit |
+
+#### Flight, Navigation & Nav Map
 
 | Key | Action |
 |---|---|
 | `Arrow Keys` | Pitch up/down and yaw left/right |
-| `+` / `=` | Increase throttle (accelerate) |
-| `-` | Decrease throttle (decelerate) |
+| `+` / `=` / `Numpad +` | Increase throttle (accelerate) |
+| `-` / `Numpad -` | Decrease throttle (decelerate) |
 | `\` | Full throttle (maximum cruise speed) |
 | `Backspace` | Full stop (zero throttle) |
 | `Tab` (hold) | Afterburner (burst speed; drains fuel) |
-| `N` | Open Navigation Map (Nav Map) |
-| `A` | Engage Autopilot (when a Nav point is selected and no hostiles are nearby) |
-| `J` | Activate Jump Drive (inside a jump point) |
-| `L` | Lock target *(also lands back at base in current space flight prototype)* |
+| `N` | Open / close **Navigation Map** (inside Nav Map: `Q`/`S`/`Tab` toggle Quadrant/System view, `Space`/Arrows cycle targets, `A`/`Enter` engage Autopilot, `Esc`/`N` close) |
+| `A` | Engage / disengage **Autopilot** toward the selected Nav point (automatically interrupts if hostiles are nearby) |
+| `J` | Activate **Jump Drive** (within range of a Jump Point when Jump Drive is installed) |
+| `L` | **Land / Dock** at a nearby Base nav point (`Esc` cancels active autopilot or docks when in range) |
 
 #### Weapons & Targeting
 
 | Key | Action |
 |---|---|
-| `Spacebar` | Fire active guns |
-| `Enter` | Fire selected missile / secondary weapon *(also fires guns in current build)* |
-| `G` | Cycle active gun groups |
-| `W` | Cycle missiles / secondary weapons & tractor beam |
-| `T` / `Shift + T` | Cycle targets forward / backward |
+| `Spacebar` / `Enter` | Fire installed guns |
+| `F` | Fire selected missile / torpedo |
+| `T` | Cycle targets |
 | `H` | Target nearest hostile |
-| `I` | Toggle ITTS (predictive lead targeting reticle) |
-| `F` | Fire missile *(current engine keyboard binding)* |
 
-#### Cockpit Views & Cameras
+#### Cockpit Views
 
 | Key | Action |
 |---|---|
@@ -82,23 +89,8 @@ star systems. This project faithfully recreates that experience with enhanced gr
 | `F2` | Left view |
 | `F3` | Right view |
 | `F4` | Rear (aft) view |
-| `F5` | Chase camera / Top turret (when equipped) |
-| `F6` | Tactical view / Bottom turret (when equipped) |
-| `F7` | Target / Missile camera |
-| `F8` | External / Theater camera |
 
-#### Cockpit MFDs & Ship Systems
-
-| Key | Action |
-|---|---|
-| `C` | Communications MFD (hail ships, request landing clearance) |
-| `R` / `D` | Damage Report MFD (shields, armor, subsystem status) |
-| `M` | Cargo Manifest & Mission Objectives MFD |
-| `V` | Target Camera / Info MFD |
-| `O` | Deactivate / cycle MFD |
-| `S` / `Shift + S` | Adjust shield level / toggle sound |
-
-#### Gamepad / Joystick (This Engine)
+#### Gamepad / Joystick
 
 | Control | Action |
 |---|---|
