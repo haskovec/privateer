@@ -1530,7 +1530,11 @@ fn startShipPurchaseConversation(state: *GameState, target_ship_id: u16) void {
         .u1_trade_in = quote.trade_in_value,
         .u2_extras = quote.equipment_value,
         .u3_price = quote.new_ship_price,
-        .u4_remaining = quote.remaining_credits,
+        // `TOOPOOR.PFC` reads "short by about $U4 credits", so display shortfall as a positive number.
+        .u4_remaining = if (quote.remaining_credits < 0)
+            @intCast(@min(@abs(quote.remaining_credits), @as(u32, std.math.maxInt(i32))))
+        else
+            quote.remaining_credits,
     };
 
     state.state_machine.transition(.conversation) catch {
@@ -2401,19 +2405,8 @@ fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
                 fallback_speaker = "Patron";
             }
 
-            const fixer_candidate: ?[]const u8 = switch (region.sprite_id) {
-                7 => "S0MAC1", // Sandra Goodin / Sandoval intro
-                5 => "S4MONK", // Dr. Monkhouse
-                4 => "S3MAC1", // Lynn Murphy
-                6 => "S2MAC1", // Taryn Cross
-                else => null,
-            };
-            if (fixer_candidate) |cand| {
-                var check_buf: [24]u8 = undefined;
-                const pfc_name = std.fmt.bufPrint(&check_buf, "{s}.PFC", .{cand}) catch "";
-                if (state.tre_index.findEntry(pfc_name) != null) {
-                    break :blk cand;
-                }
+            if (conversation_scene_mod.resolveBarFixerScript(&state.tre_index, region.label)) |cand| {
+                break :blk cand;
             }
         }
 

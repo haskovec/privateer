@@ -4616,3 +4616,113 @@ test "integration: real GUNS.IFF/WEAPONS.IFF loadout, live SpaceFlight combat, a
     }
     try std.testing.expect(lit_pixels > 200);
 }
+
+test "integration: RF.TRE NEWF portraits load from STATFAC2.PAK and Sandra Goodin opens S7MAC1" {
+    const conversation_scene = @import("conversations/conversation_scene.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Gracefully skip on machines/CI without GAME.bin (Righteous Fire ISO)
+    const iso_data = app_config.readFileAuto(io, allocator, "GAME.bin") catch return;
+    defer allocator.free(iso_data);
+
+    const pvd = try iso9660.readPvd(iso_data);
+    const rf_info = iso9660.findFile(allocator, iso_data, pvd, "RF.TRE") catch return;
+    const rf_tre = try iso9660.readFileData(iso_data, rf_info.lba, rf_info.size);
+
+    var tre_index = try tre.TreIndex.build(allocator, rf_tre);
+    defer tre_index.deinit();
+
+    // 1. Parse RF FACES.IFF and verify NEWF marker chunk flags monte/taryn/miggs for STATFAC2.PAK
+    const faces_entry = tre_index.findEntry(conversation_scene.FACES_IFF) orelse return error.MissingFacesIff;
+    var fcat = try conversation_scene.FaceCatalog.parse(
+        allocator,
+        try tre.extractFileData(rf_tre, faces_entry.offset, faces_entry.size),
+    );
+    defer fcat.deinit();
+
+    try std.testing.expect(fcat.findForSpeaker("taryn", 0).?.use_new_faces);
+    try std.testing.expect(fcat.findForSpeaker("monte", 0).?.use_new_faces);
+    try std.testing.expect(fcat.findForSpeaker("miggs", 0).?.use_new_faces);
+    try std.testing.expect(!fcat.findForSpeaker("lynn", 0).?.use_new_faces);
+    try std.testing.expect(!fcat.findForSpeaker("sandra", 0).?.use_new_faces);
+
+    // 2. Open an RF bartender conversation rolling taryn (variant 2 -> RAND_POOL[2] == "taryn")
+    //    and verify a full head sprite (height >= 45) decodes from STATFAC2.PAK instead of Lynn's eyes from STATFACE.PAK
+    var stem_buf: [16]u8 = undefined;
+    const rumor_stem = conversation_scene.pickBarRumorStem(allocator, &tre_index, rf_tre, 1, 123, &stem_buf);
+    for ([_]usize{ 2, 4, 6 }) |variant| {
+        var conv = try conversation_scene.ConversationScene.init(
+            allocator,
+            &tre_index,
+            rf_tre,
+            rumor_stem,
+            1, // Jolson (Pleasure)
+            variant,
+            "Bartender",
+            "Grayson",
+            "HUNTER",
+            "Jolson",
+            false,
+        );
+        defer conv.deinit();
+
+        try std.testing.expect(conv.active_face != null);
+        try std.testing.expect(conv.active_face.?.use_new_faces);
+        try std.testing.expect(conv.head_sprite != null);
+        try std.testing.expect(conv.head_sprite.?.height >= 45);
+        try std.testing.expect(conv.unif_sprite != null);
+        try std.testing.expect(conv.eyes_frames.len > 0);
+        try std.testing.expect(conv.mouth_frames.len > 0);
+    }
+
+    // 3. Verify "Talk to Sandra Goodin" resolves to S10MAC1 in RF.TRE (and S7MAC1 in PRIV.TRE)
+    //    and opens Capt. Sandra Goodin (speaker "sandra"), not Sandoval ("monte")
+    const sandra_stem = conversation_scene.resolveBarFixerScript(&tre_index, "Talk to Sandra Goodin") orelse return error.MissingSandraScript;
+    try std.testing.expectEqualStrings("S10MAC1", sandra_stem);
+    var sandra_conv = try conversation_scene.ConversationScene.init(
+        allocator,
+        &tre_index,
+        rf_tre,
+        sandra_stem,
+        3,
+        0,
+        "Sandra Goodin",
+        "Grayson",
+        "HUNTER",
+        "Achilles",
+        false,
+    );
+    defer sandra_conv.deinit();
+    var saw_sandra_speaker = false;
+    for (sandra_conv.script.lines) |ln| {
+        if (std.ascii.eqlIgnoreCase(ln.speaker, "sandra")) saw_sandra_speaker = true;
+        try std.testing.expect(!std.ascii.eqlIgnoreCase(ln.speaker, "monte"));
+    }
+    try std.testing.expect(saw_sandra_speaker);
+
+    // Also verify Original Privateer PRIV.TRE maps Sandra Goodin -> S7MAC1
+    if (iso9660.findFile(allocator, iso_data, pvd, "PRIV.TRE")) |priv_info| {
+        const priv_tre = try iso9660.readFileData(iso_data, priv_info.lba, priv_info.size);
+        var priv_index = try tre.TreIndex.build(allocator, priv_tre);
+        defer priv_index.deinit();
+        const priv_sandra = conversation_scene.resolveBarFixerScript(&priv_index, "Talk to Sandra Goodin") orelse return error.MissingSandraScript;
+        try std.testing.expectEqualStrings("S7MAC1", priv_sandra);
+        var orig_conv = try conversation_scene.ConversationScene.init(
+            allocator,
+            &priv_index,
+            priv_tre,
+            priv_sandra,
+            3,
+            0,
+            "Sandra Goodin",
+            "Grayson",
+            "HUNTER",
+            "Achilles",
+            false,
+        );
+        defer orig_conv.deinit();
+        const first_line = orig_conv.currentDialogue() orelse return error.MissingDialogue;
+        try std.testing.expectEqualStrings("sandra", first_line.speaker);
+    } else |_| {}
+}
