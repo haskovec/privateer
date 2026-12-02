@@ -310,6 +310,7 @@ pub const GameAudio = struct {
         self.track_failed = @splat(false);
         self.active_track = .none;
         self.resume_track = .none;
+        self.combat_hold_ticks = 0;
     }
 
     /// Reload sound effect VOCs from `SOUNDFX.PAK` and reset cached XMIDI tracks for the active TRE.
@@ -390,6 +391,7 @@ pub const GameAudio = struct {
         if (self.music_player) |*mp| mp.stop();
         self.active_track = .none;
         self.resume_track = .none;
+        self.combat_hold_ticks = 0;
     }
 
     /// Switch to `track` if not already playing it, rendering and caching PCM on first play.
@@ -534,4 +536,9 @@ test "GameAudio headless init, volume ducking, and mute toggles" {
 
     // playSfx in headless mode is a clean no-op
     ga.playSfx(.gun_laser);
+
+    // stopMusic clears any leftover combat tension hold timer
+    ga.combat_hold_ticks = 360;
+    ga.stopMusic();
+    try std.testing.expectEqual(@as(u32, 0), ga.combat_hold_ticks);
 }

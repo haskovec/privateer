@@ -562,6 +562,10 @@ fn updateGameAudio(state: *GameState) void {
     // Duck background music during voiced NPC conversations so speech stays clearly audible
     ga.setDucked(state.state_machine.state == .conversation);
 
+    if (state.state_machine.state != .space_flight and state.state_machine.state != .combat) {
+        ga.combat_hold_ticks = 0;
+    }
+
     const desired_track: game_audio_mod.GameMusicTrack = switch (state.state_machine.state) {
         .intro_movie => .none, // MoviePlayer owns synchronized cinematic soundtrack
         .edition_select, .title, .registration => .title,
