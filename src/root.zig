@@ -29,6 +29,7 @@ pub const upscale = @import("render/upscale.zig");
 pub const viewport = @import("render/viewport.zig");
 pub const text = @import("render/text.zig");
 pub const scene_renderer = @import("render/scene_renderer.zig");
+pub const ship_sprites = @import("render/ship_sprites.zig");
 pub const kitty_graphics = @import("render/kitty_graphics.zig");
 
 // Game systems

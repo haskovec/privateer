@@ -78,17 +78,22 @@ star systems. This project faithfully recreates that experience with enhanced gr
 |---|---|
 | `Spacebar` / `Enter` | Fire installed guns |
 | `F` | Fire selected missile / torpedo |
-| `T` | Cycle targets |
+| `G` | Toggle gun fire mode (**Full Volley** vs. **Alternating**) |
+| `W` | Cycle loaded missile / torpedo type |
+| `T` / `Shift + T` | Cycle targets forward / backward |
 | `H` | Target nearest hostile |
+| `I` | Toggle **ITTS** predictive lead targeting reticle |
 
-#### Cockpit Views
+#### Cockpit Views, MFDs & Pause
 
 | Key | Action |
 |---|---|
-| `F1` | Front cockpit view |
-| `F2` | Left view |
-| `F3` | Right view |
-| `F4` | Rear (aft) view |
+| `F1` / `F2` / `F3` / `F4` | Front / Left / Right / Rear cockpit views |
+| `V` | Right MFD: **Target VDU** (rotating 3D target view, shields/hull, speed & weapon bar) |
+| `R` / `D` | Right MFD: **Damage Report VDU** (per-facing Front/Rear/Left/Right shield & armor bars) |
+| `C` | Right MFD: **Comms VDU** (`1`: Request Landing Clearance, `2`: Taunt target, `3`: Hail patrol) |
+| `O` | Cycle Right MFD modes (`Target` → `Damage` → `Comms` → `Weapons` → `Off`) |
+| `P` | Pause / resume space flight |
 
 #### Gamepad / Joystick
 

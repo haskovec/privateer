@@ -4786,3 +4786,55 @@ test "integration: GameAudio loads real SOUNDFX.PAK VOCs and renders BASETUNE, C
         } else |_| {}
     } else |_| {}
 }
+
+test "integration: SpaceSpriteBank decodes all 6 APPEARNC 37-angle BM3D ships, 16-angle TARG VDUs, and BMAP explosions" {
+    const ship_sprites = @import("render/ship_sprites.zig");
+    const space_flight = @import("flight/space_flight.zig");
+    const allocator = std.testing.allocator;
+
+    const iso_data = try loadGameDat(allocator) orelse return;
+    defer allocator.free(iso_data);
+
+    const pvd = try iso9660.readPvd(iso_data);
+    const priv_info = try iso9660.findFile(allocator, iso_data, pvd, "PRIV.TRE");
+    const priv_tre = try iso9660.readFileData(iso_data, priv_info.lba, priv_info.size);
+    var tre_index = try tre.TreIndex.build(allocator, priv_tre);
+    defer tre_index.deinit();
+
+    var bank = ship_sprites.SpaceSpriteBank.loadFromTre(allocator, &tre_index, priv_tre);
+    defer bank.deinit();
+
+    // All 6 faction ships (TALPIR, TALRELIG, DRALTHI, TALMIL, GLADIUS, DRAYMAN) decode all 37 angles + 16 TARG VDU frames
+    try std.testing.expectEqual(@as(usize, 6), bank.loadedShipCount());
+    try std.testing.expectEqual(@as(usize, 37), bank.pirate.?.views.len);
+    try std.testing.expectEqual(@as(usize, 16), bank.pirate.?.targ_views.len);
+    try std.testing.expectEqual(@as(usize, 37), bank.kilrathi.?.views.len);
+    try std.testing.expectEqual(@as(usize, 16), bank.kilrathi.?.targ_views.len);
+
+    // All 3 animated explosion sheets decode multiple frames
+    try std.testing.expect(bank.expl_small != null and bank.expl_small.?.frames.len >= 4);
+    try std.testing.expect(bank.expl_med != null and bank.expl_med.?.frames.len >= 6);
+    try std.testing.expect(bank.expl_big != null and bank.expl_big.?.frames.len >= 10);
+
+    // Render a live SpaceFlight combat frame with real 3D BM3D ship sprite + Target VDU TARG sprite + animated explosion
+    const pal_entry = tre_index.findEntry(space_flight.SPACE_PAL) orelse return error.MissingSpacePal;
+    const space_pal = try pal.parse(try tre.extractFileData(priv_tre, pal_entry.offset, pal_entry.size));
+
+    var sf = space_flight.SpaceFlight.init(2, null, space_pal, "Troy", "Achilles");
+    defer sf.deinit();
+    sf.sprite_bank = &bank;
+
+    const tgt_idx = sf.combat.spawnShip(.kilrathi, .{ .x = 0, .y = 0, .z = 220 }, .{ .x = 0, .y = 0, .z = 220 }, true).?;
+    sf.combat.selected_target = tgt_idx;
+    _ = sf.combat.explosions.spawn(.{ .x = 40, .y = 10, .z = 240 }, .big);
+
+    var fb = framebuffer_mod.Framebuffer.create();
+    sf.render(&fb, null);
+
+    var lit_pixels: usize = 0;
+    for (fb.pixels) |px| {
+        if (px != 0) lit_pixels += 1;
+    }
+    // Real 3D Dralthi sprite + BIGEXPL explosion + Target VDU TARG sprite light thousands of pixels
+    try std.testing.expect(lit_pixels > 1000);
+}
