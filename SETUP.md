@@ -1,23 +1,32 @@
 # Setup Guide
 
-This guide explains how to configure the original Wing Commander: Privateer game
-data for building, testing, and running the Privateer engine.
+This guide explains how to configure the original *Wing Commander: Privateer* (and
+*Righteous Fire*) game data for building, testing, and running the Privateer engine.
 
 ## Prerequisites
 
-- **Zig 0.16.0** (or later)
-- **Original game files**: A copy of Wing Commander: Privateer containing `GAME.DAT`
-  (the ISO 9660 image with `PRIV.TRE` inside)
+- **Zig 0.17.1** (or later)
+- **Original game files**: A legally purchased copy of *Wing Commander: Privateer*
+  containing either:
+  - **`GAME.bin`** (EA App / GOG CD-ROM image containing both `PRIV.TRE` and `RF.TRE`
+    for the *Righteous Fire* expansion — recommended), **or**
+  - **`GAME.DAT`** (ISO 9660 image containing `PRIV.TRE`)
+
+> **Copyright Note:** Never commit or distribute original EA game assets (`GAME.DAT`,
+> `GAME.bin`, `PRIV.TRE`, `RF.TRE`, or extracted `.IFF`/`.PAK`/`.SHP`/`.VOC`/`.GEN`
+> files). Players must supply their own copy of the game.
 
 ## 1. Locate Your Game Data
 
-You need the directory that contains `GAME.DAT`. Common locations:
+Point the engine to the directory containing `GAME.bin` or `GAME.DAT`. Common locations:
 
-- **Windows (EA/GOG):** `C:\Program Files\EA Games\Wing Commander Privateer\DATA`
-- **macOS (manual install):** wherever you placed the game files, e.g. `~/Games/privateer`
-- **Linux:** e.g. `~/games/privateer`
+- **Windows (EA App / Origin):** `C:\Program Files\EA Games\Wing Commander Privateer\DATA`
+  *(checked automatically on Windows if no local image or explicit path is configured)*
+- **Windows / macOS / Linux (local):** copy `GAME.bin` or `GAME.DAT` into the repository
+  root or a dedicated folder (e.g. `~/Games/privateer`)
 
-The directory must contain `GAME.DAT` directly (not inside a subdirectory).
+The directory must contain `GAME.bin` or `GAME.DAT` directly (not nested inside a
+subdirectory).
 
 ## 2. Configuration
 
@@ -32,7 +41,7 @@ The full set of options:
 
 ```json
 {
-  "data_dir": "/path/to/directory/containing/GAME.DAT",
+  "data_dir": "/path/to/directory/containing/GAME.bin_or_GAME.DAT",
   "mod_dir": "mods",
   "output_dir": "output",
   "graphics": {
@@ -55,20 +64,20 @@ be omitted. A minimal config is just:
 
 ```json
 {
-  "data_dir": "/path/to/directory/containing/GAME.DAT"
+  "data_dir": "/path/to/directory/containing/GAME.bin_or_GAME.DAT"
 }
 ```
 
-### Configuration precedence
+### Configuration Precedence
 
 Settings are resolved in this order (highest priority first):
 
-1. **CLI arguments**: `--data-dir`, `--mod-dir`, `--output-dir`
-2. **PRIVATEER_DATA environment variable**: overrides `data_dir` only
+1. **CLI arguments**: `--data-dir`, `--mod-dir`, `--output-dir`, `--edition`, `--rf`, `--movie`, `--no-movie`
+2. **`PRIVATEER_DATA` environment variable**: overrides `data_dir` only
 3. **`privateer.json`** config file
-4. **Built-in defaults**
+4. **Built-in defaults** (plus automatic check of the default EA App DATA folder on Windows)
 
-### PRIVATEER_DATA environment variable
+### `PRIVATEER_DATA` Environment Variable
 
 As an alternative to (or override for) `privateer.json`, you can set the
 `PRIVATEER_DATA` environment variable. This is especially useful for integration
@@ -76,7 +85,7 @@ tests and CI where you don't want a config file checked in.
 
 **bash / zsh (macOS, Linux, Git Bash on Windows):**
 ```bash
-export PRIVATEER_DATA="/path/to/directory/containing/GAME.DAT"
+export PRIVATEER_DATA="/path/to/directory/containing/GAME.bin_or_GAME.DAT"
 ```
 
 **PowerShell (Windows):**
@@ -90,22 +99,46 @@ it via System Properties > Environment Variables on Windows.
 ## 3. Build and Test
 
 ```bash
-# Build the engine and tools
+# Build the engine and CLI tools (outputs zig-out/bin/privateer)
 zig build
 
-# Run unit tests only (no game data needed)
+# Run unit tests (and real-asset integration tests if GAME.DAT/GAME.bin is found)
 zig build test
 
-# Run all tests including integration tests (requires PRIVATEER_DATA or privateer.json)
+# Run all tests with an explicit game data directory
 PRIVATEER_DATA=/path/to/data zig build test
 ```
 
-If neither `PRIVATEER_DATA` nor a valid `privateer.json` `data_dir` is set,
-integration tests are skipped automatically. Unit tests always run regardless.
+If neither `PRIVATEER_DATA`, `privateer.json`, nor a local `GAME.DAT`/`GAME.bin` is
+present, real-asset integration tests skip automatically while all unit tests still run.
 
-## 4. Extract Game Assets (Optional)
+## 4. Run the Game
 
-The `privateer-extract` CLI tool extracts all 832 files from `GAME.DAT` into a
+```bash
+# Launch with Edition Selector (when both PRIV.TRE and RF.TRE are in GAME.bin)
+zig build run
+
+# Launch directly into Original Privateer or Righteous Fire
+zig build run -- --edition privateer
+zig build run -- --edition rf
+zig build run -- --rf
+
+# Skip the opening movie and jump straight to the Title Screen
+zig build run -- --no-movie
+
+# Override game data directory on the command line
+zig build run -- --data-dir /path/to/data
+```
+
+- **Saves & Auto-Save:** The **Quine 4000** PDA (`Q` / `Alt+S` / `F5` while landed, or `L` from the Title Screen) stores manual slots (`slot_0.sav`–`slot_9.sav`) and automatic landing saves (`autosave.sav`) in the `saves/` directory.
+- **Audio:** Original XMIDI music (`.GEN`/`.ADL`), `SOUNDFX.PAK` VOC effects, and `VPK`/`VPF` NPC voice acting play automatically via SDL3 (`M` toggles music mute; `Alt+M` toggles SFX mute).
+- **Controls:** See the **Controls & Keyboard Bindings** section in [README.md](README.md) for the complete up-to-date hotkey reference.
+
+## 5. Offline Asset Tools (Optional)
+
+### Extract Game Assets
+
+The `privateer-extract` CLI tool extracts all files from `GAME.DAT` into a
 directory tree for inspection or modding:
 
 ```bash
@@ -115,53 +148,27 @@ zig build extract -- --output ./extracted
 If `data_dir` is not set in `privateer.json` or `PRIVATEER_DATA`, pass it explicitly:
 
 ```bash
-zig build extract -- --data-dir /path/to/directory/containing/GAME.DAT --output ./extracted
+zig build extract -- --data-dir /path/to/data --output ./extracted
 ```
 
-This produces a directory tree mirroring the original TRE archive structure:
-```
-extracted/
-  AIDS/        -- AI behavior data (ATTITUDE.IFF, etc.)
-  APPEARNC/    -- Ship appearance sprites
-  COCKPITS/    -- Cockpit frame graphics
-  CONV/        -- Conversation scripts and data
-  MIDGAMES/    -- Landing/launch/jump animations
-  MISSIONS/    -- Plot mission scripts
-  OPTIONS/     -- Menu and UI resources
-  SECTORS/     -- Sector/system data
-  ...
-```
+This produces a directory tree mirroring the original TRE archive structure (`AIDS/`,
+`APPEARNC/`, `COCKPITS/`, `CONV/`, `MIDGAMES/`, `MISSIONS/`, `OPTIONS/`, `SECTORS/`, `SOUND/`, etc.).
 
-## 5. Repack Modded Assets (Optional)
+### Repack Modded Assets
 
-After extracting and modifying game assets (sprites, data files, etc.), you can
-repack them into a new `GAME.DAT` for distribution or testing:
+After modifying extracted assets (sprites, data files, etc.), repack them into a
+drop-in replacement `GAME.DAT`:
 
 ```bash
-zig build repack -- --input ./extracted --output ./GAME.DAT
+zig build repack -- --input ./extracted --output ./GAME_MODDED.DAT
 ```
 
-This builds a new `PRIV.TRE` archive from the directory tree and wraps it in a
-valid ISO 9660 image. The resulting `GAME.DAT` can be used as a drop-in
-replacement for the original.
+### Inspect Sprites
 
-**Modding workflow:**
-```bash
-# 1. Extract original assets
-zig build extract -- --data-dir /path/to/original --output ./modded
-
-# 2. Edit files in ./modded/ (replace sprites, tweak IFF data, etc.)
-
-# 3. Repack into a new GAME.DAT
-zig build repack -- --input ./modded --output ./GAME_MODDED.DAT
-```
-
-## 6. Run the Game
+List or preview sprites directly from the game archive (inline via Kitty graphics
+protocol or exported as PNG):
 
 ```bash
-zig build run
+zig build sprite -- list
+zig build sprite -- view --file OPTIONS/OPTSHPS.PAK
 ```
-
-The game loads configuration from `privateer.json`, with `PRIVATEER_DATA` env var
-and CLI arguments as overrides. The options menu (in-game) modifies settings and
-saves them back to `privateer.json`.

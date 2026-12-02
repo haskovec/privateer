@@ -8,6 +8,7 @@ const pal = privateer.pal;
 const scene_mod = privateer.scene;
 const options_scene_mod = privateer.options_scene;
 const scene_renderer = privateer.scene_renderer;
+const ship_sprites_mod = privateer.ship_sprites;
 const framebuffer_mod = privateer.framebuffer;
 const viewport_mod = privateer.viewport;
 const game_state_mod = privateer.game_state;
@@ -144,6 +145,8 @@ const GameState = struct {
 
     // Unified in-game XMIDI music & SOUNDFX.PAK VOC sound effects engine
     game_audio: ?game_audio_mod.GameAudio,
+    // Decoded 37-angle BM3D ship sprites, 16-angle TARG VDU sprites & BMAP explosion sheets
+    space_sprites: ship_sprites_mod.SpaceSpriteBank,
     prev_afterburner: bool,
 
     frame_count: u64,
@@ -157,6 +160,7 @@ const GameState = struct {
         if (self.takeoff_seq) |*ts| ts.deinit();
         if (self.jump_seq) |*js| js.deinit();
         if (self.space_flight) |*sf| sf.deinit();
+        self.space_sprites.deinit();
         if (self.exchange_ui) |*ex| ex.deinit();
         if (self.mission_ui) |*mu| mu.deinit();
         if (self.ship_dealer_ui) |*sd| sd.deinit();
@@ -757,6 +761,8 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
     if (state.game_audio) |*ga| {
         ga.loadFromTre(&state.tre_index, state.tre_data, chosen == .righteous_fire);
     }
+    state.space_sprites.deinit();
+    state.space_sprites = ship_sprites_mod.SpaceSpriteBank.loadFromTre(state.allocator, &state.tre_index, state.tre_data);
 
     if (state.tre_index.findEntry("PCMAIN.PAL")) |pal_entry| {
         if (tre.extractFileData(state.tre_data, pal_entry.offset, pal_entry.size)) |pd| {
@@ -1847,6 +1853,7 @@ fn enterSpaceFlight(state: *GameState) void {
         base_name,
     );
     sf.health = ship_dealer_ui_mod.healthFromSave(save);
+    sf.sprite_bank = &state.space_sprites;
     loadSystemIntoSpaceFlight(state, &sf, sys_id, .{ .base = base_idx });
 
     state.space_flight = sf;
@@ -2005,10 +2012,15 @@ fn updateSpaceFlight(state: *GameState) void {
             }
             continue;
         }
-        if (ev.key == privateer.sdl.raw.SDLK_T or ev.key == privateer.sdl.raw.SDLK_H) {
+        if (ev.key == privateer.sdl.raw.SDLK_T or ev.key == privateer.sdl.raw.SDLK_H or
+            ev.key == privateer.sdl.raw.SDLK_V or ev.key == privateer.sdl.raw.SDLK_R or
+            ev.key == privateer.sdl.raw.SDLK_D or ev.key == privateer.sdl.raw.SDLK_C or
+            ev.key == privateer.sdl.raw.SDLK_O or ev.key == privateer.sdl.raw.SDLK_I or
+            ev.key == privateer.sdl.raw.SDLK_G or ev.key == privateer.sdl.raw.SDLK_W)
+        {
             playSfx(state, .comm_beep);
         }
-        const flight_act = sf.handleKey(ev.key);
+        const flight_act = sf.handleKeyWithMod(ev.key, ev.mod);
         switch (flight_act) {
             .none => {},
             .open_nav_map => {
@@ -3034,6 +3046,11 @@ fn initGameState(
             ga.loadFromTre(&tre_index, tre_data, initial_edition == .righteous_fire);
             std.debug.print("In-game audio initialized ({d} SOUNDFX.PAK VOC clips loaded)\n", .{ga.voc_sfx_loaded});
             break :blk ga;
+        },
+        .space_sprites = blk: {
+            const sb = ship_sprites_mod.SpaceSpriteBank.loadFromTre(allocator, &tre_index, tre_data);
+            std.debug.print("Loaded 3D space sprites ({d} faction ship appearances)\n", .{sb.loadedShipCount()});
+            break :blk sb;
         },
         .prev_afterburner = false,
         .frame_count = 0,

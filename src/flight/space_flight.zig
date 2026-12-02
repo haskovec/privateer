@@ -20,6 +20,7 @@ const pak = @import("../formats/pak.zig");
 const pal = @import("../formats/pal.zig");
 const sprite_mod = @import("../formats/sprite.zig");
 const scene_renderer = @import("../render/scene_renderer.zig");
+const ship_sprites = @import("../render/ship_sprites.zig");
 const framebuffer_mod = @import("../render/framebuffer.zig");
 const text_mod = @import("../render/text.zig");
 const joystick_mod = @import("../input/joystick.zig");
@@ -324,6 +325,30 @@ pub const FlightAction = enum {
     initiate_jump,
 };
 
+/// Active display mode for the cockpit Right MFD / VDU screen.
+pub const RightMfdMode = enum {
+    /// Target VDU (`V`): real 16-angle rotating `TARG` ship sprite + shield/hull/speed telemetry.
+    target,
+    /// Damage Report VDU (`R` / `D`): per-facing Front/Rear/Left/Right shield & armor schematic.
+    damage,
+    /// Communications VDU (`C`): live hailing channels (`1` Land, `2` Taunt, `3` Hail).
+    comms,
+    /// Weapons & Ordnance VDU (`O` cycle): gun group mode, selected missile, capacitor energy.
+    weapons,
+    /// MFD blanked (`O` cycle).
+    off,
+
+    pub fn next(self: RightMfdMode) RightMfdMode {
+        return switch (self) {
+            .target => .damage,
+            .damage => .comms,
+            .comms => .weapons,
+            .weapons => .off,
+            .off => .target,
+        };
+    }
+};
+
 pub const SpawnAnchor = union(enum) {
     base: u8,
     jump_from_system: u8,
@@ -369,6 +394,11 @@ pub const SpaceFlight = struct {
     autopilot: autopilot_mod.Autopilot = autopilot_mod.Autopilot.init(),
     jump_drive: jump_drive_mod.JumpDrive = jump_drive_mod.JumpDrive.init(58, false),
     combat: space_combat.CombatEngine = space_combat.CombatEngine.init(),
+    /// Borrowed bank of decoded `APPEARNC/*.IFF` 3D ship & explosion sprites (optional; falls back to procedural).
+    sprite_bank: ?*const ship_sprites.SpaceSpriteBank = null,
+    right_mfd: RightMfdMode = .target,
+    itts_enabled: bool = true,
+    paused: bool = false,
     last_frame_combat: space_combat.FrameSummary = .{},
     arrived_nav_this_frame: ?sectors_mod.NavPoint = null,
     /// Bitmask of nav point indices the player is currently inside (hysteresis for manual nav arrival).
@@ -688,8 +718,29 @@ pub const SpaceFlight = struct {
         return best_base;
     }
 
-    /// Process a discrete key press (view switching F1-F4, Nav Map N, Autopilot A, Target T/H, Jump J, Landing L/ESC).
+    /// Process a discrete key press without modifiers (convenience wrapper around `handleKeyWithMod`).
     pub fn handleKey(self: *SpaceFlight, key: u32) FlightAction {
+        return self.handleKeyWithMod(key, 0);
+    }
+
+    /// Process a discrete key press with SDL modifier flags (Shift+T reverse target, G/W weapons,
+    /// I ITTS, V/R/D/C/O VDU modes, 1-3 Comms actions, P pause, F1-F4 views, N/A/J/L).
+    pub fn handleKeyWithMod(self: *SpaceFlight, key: u32, mod: u16) FlightAction {
+        const shift = (mod & sdl_raw.SDL_KMOD_SHIFT) != 0;
+
+        if (key == sdl_raw.SDLK_P) {
+            self.paused = !self.paused;
+            self.setStatus(if (self.paused) "GAME PAUSED" else "RESUMED");
+            return .none;
+        }
+        if (self.paused) {
+            if (key == sdl_raw.SDLK_ESCAPE) {
+                self.paused = false;
+                self.setStatus("RESUMED");
+            }
+            return .none;
+        }
+
         if (key == sdl_raw.SDLK_L or key == sdl_raw.SDLK_ESCAPE) {
             return .land_at_base;
         } else if (key == sdl_raw.SDLK_N) {
@@ -699,7 +750,8 @@ pub const SpaceFlight = struct {
         } else if (key == sdl_raw.SDLK_J) {
             return .initiate_jump;
         } else if (key == sdl_raw.SDLK_T) {
-            if (self.combat.cycleTarget() != null) {
+            const next_tgt = if (shift) self.combat.cycleTargetReverse() else self.combat.cycleTarget();
+            if (next_tgt != null) {
                 if (self.combat.activeTarget()) |tgt| {
                     var buf: [48]u8 = undefined;
                     self.setStatus(std.fmt.bufPrint(&buf, "TARGET: {s}", .{tgt.ship_name}) catch "TARGET LOCKED");
@@ -716,6 +768,52 @@ pub const SpaceFlight = struct {
             } else {
                 self.setStatus("NO HOSTILES DETECTED");
             }
+        } else if (key == sdl_raw.SDLK_I) {
+            self.itts_enabled = !self.itts_enabled;
+            self.setStatus(if (self.itts_enabled) "ITTS LEAD: ON" else "ITTS LEAD: OFF");
+        } else if (key == sdl_raw.SDLK_G) {
+            self.setStatus(self.combat.cycleGunMode());
+        } else if (key == sdl_raw.SDLK_W) {
+            if (self.combat.cycleMissile()) |mname| {
+                var buf: [48]u8 = undefined;
+                self.setStatus(std.fmt.bufPrint(&buf, "ORDNANCE: {s}", .{mname}) catch "ORDNANCE CYCLED");
+            } else {
+                self.setStatus("NO MISSILES LOADED");
+            }
+        } else if (key == sdl_raw.SDLK_V) {
+            self.right_mfd = .target;
+            self.setStatus("VDU: TARGET");
+        } else if (key == sdl_raw.SDLK_R or key == sdl_raw.SDLK_D) {
+            self.right_mfd = .damage;
+            self.setStatus("VDU: DAMAGE REPORT");
+        } else if (key == sdl_raw.SDLK_C) {
+            self.right_mfd = .comms;
+            self.setStatus("VDU: COMMS (1:LAND 2:TAUNT 3:HAIL)");
+        } else if (key == sdl_raw.SDLK_O) {
+            self.right_mfd = self.right_mfd.next();
+            const label: []const u8 = switch (self.right_mfd) {
+                .target => "VDU: TARGET",
+                .damage => "VDU: DAMAGE REPORT",
+                .comms => "VDU: COMMS",
+                .weapons => "VDU: WEAPONS",
+                .off => "VDU: OFF",
+            };
+            self.setStatus(label);
+        } else if (self.right_mfd == .comms and (key == sdl_raw.SDLK_1 or key == sdl_raw.SDLK_KP_1)) {
+            if (self.nearbyBaseId() != null) {
+                self.setStatus("COMM: LANDING CLEARANCE GRANTED");
+                return .land_at_base;
+            }
+            self.setStatus("COMM: NO BASE IN HAILING RANGE");
+        } else if (self.right_mfd == .comms and (key == sdl_raw.SDLK_2 or key == sdl_raw.SDLK_KP_2)) {
+            if (self.combat.activeTarget()) |tgt| {
+                var buf: [48]u8 = undefined;
+                self.setStatus(std.fmt.bufPrint(&buf, "TAUNTED {s}!", .{tgt.ship_name}) catch "COMM: TAUNT SENT");
+            } else {
+                self.setStatus("COMM: NO TARGET TO TAUNT");
+            }
+        } else if (self.right_mfd == .comms and (key == sdl_raw.SDLK_3 or key == sdl_raw.SDLK_KP_3)) {
+            self.setStatus("COMM: ALL LANES CLEAR, PILOT.");
         } else if (key == sdl_raw.SDLK_F1) {
             self.view_dir = .front;
         } else if (key == sdl_raw.SDLK_F2) {
@@ -730,6 +828,11 @@ pub const SpaceFlight = struct {
 
     /// Advance flight physics, autopilot cruise, live space combat, jump cooldown, and starfield.
     pub fn update(self: *SpaceFlight, input: joystick_mod.FlightInput, dt: f32) void {
+        if (self.paused) {
+            self.arrived_nav_this_frame = null;
+            self.last_frame_combat = .{};
+            return;
+        }
         self.frame_counter +%= 1;
         if (self.status_timer > 0) self.status_timer -= 1;
         if (self.hit_flash_timer > 0) self.hit_flash_timer -= 1;
@@ -960,29 +1063,85 @@ pub const SpaceFlight = struct {
             }
         }
 
-        // 2b. Render 3D AI ships (silhouettes colored by IFF + target brackets)
+        // 2b. Render 3D AI ships depth-sorted farthest-to-nearest using real 37-angle BM3D sprites
+        //     (falling back to procedural IFF silhouettes when no SpaceSpriteBank is attached)
+        const ProjectedShip = struct { idx: usize, cam_z: f32, sx: i32, sy: i32 };
+        var proj_ships: [space_combat.MAX_COMBAT_SHIPS]ProjectedShip = undefined;
+        var proj_count: usize = 0;
         for (self.combat.ships, 0..) |slot, si| {
             const ship = slot orelse continue;
             const cam = self.worldToCamera(ship.flight.position.sub(self.flight.position));
             if (cam.z <= 14.0) continue;
             const sx_f = cx + (cam.x / cam.z) * focal;
             const sy_f = cy - (cam.y / cam.z) * focal;
-            if (sx_f < -30 or sx_f > 350 or sy_f < -30 or sy_f > 230) continue;
-            const sxi: i32 = @intFromFloat(sx_f);
-            const syi: i32 = @intFromFloat(sy_f);
-            const sz: i32 = @intFromFloat(std.math.clamp(2200.0 / cam.z, 2.0, 22.0));
+            if (sx_f < -60 or sx_f > 380 or sy_f < -60 or sy_f > 260) continue;
+            proj_ships[proj_count] = .{
+                .idx = si,
+                .cam_z = cam.z,
+                .sx = @intFromFloat(sx_f),
+                .sy = @intFromFloat(sy_f),
+            };
+            proj_count += 1;
+        }
+        // Sort back-to-front (largest cam_z first) so closer ships properly occlude distant ones
+        var si_sort: usize = 1;
+        while (si_sort < proj_count) : (si_sort += 1) {
+            const key_item = proj_ships[si_sort];
+            var j: usize = si_sort;
+            while (j > 0 and proj_ships[j - 1].cam_z < key_item.cam_z) : (j -= 1) {
+                proj_ships[j] = proj_ships[j - 1];
+            }
+            proj_ships[j] = key_item;
+        }
 
-            const hull_col = if (ship.hostile_to_player)
-                self.col_red
-            else if (ship.faction.toRadarFaction() == .friendly)
-                self.col_cyan
-            else
-                self.col_yellow;
-            drawShipSilhouette(fb, sxi, syi, sz, hull_col, self.col_white, self.col_orange);
+        const canopy_clip = framebuffer_mod.ClipRect{ .x1 = 0, .y1 = 0, .x2 = 319, .y2 = 165 };
+        for (proj_ships[0..proj_count]) |ps| {
+            const ship = self.combat.ships[ps.idx] orelse continue;
+            const sz: i32 = @intFromFloat(std.math.clamp(2200.0 / ps.cam_z, 3.0, 32.0));
+            var drawn_sprite = false;
+            var bracket_r: i32 = sz + 5;
 
-            if (self.combat.selected_target == si) {
+            if (self.sprite_bank) |bank| {
+                if (bank.shipForFaction(ship.faction)) |app| {
+                    const local_dir = shipLocalViewerDir(ship.flight, self.flight.position);
+                    const view_sel = ship_sprites.selectBm3dView(local_dir);
+                    if (app.getView(view_sel.index)) |spr| {
+                        const scale = std.math.clamp(190.0 / ps.cam_z, 0.09, 1.35);
+                        ship_sprites.blitSpriteScaledClipped(fb, spr, ps.sx, ps.sy, scale, view_sel.flip_x, canopy_clip);
+                        bracket_r = @max(6, @as(i32, @intFromFloat(@as(f32, @floatFromInt(@max(spr.width, spr.height))) * scale * 0.45)) + 3);
+                        drawn_sprite = true;
+                    }
+                }
+            }
+
+            if (!drawn_sprite) {
+                const hull_col = if (ship.hostile_to_player)
+                    self.col_red
+                else if (ship.faction.toRadarFaction() == .friendly)
+                    self.col_cyan
+                else
+                    self.col_yellow;
+                drawShipSilhouette(fb, ps.sx, ps.sy, sz, hull_col, self.col_white, self.col_orange);
+            }
+
+            if (self.combat.selected_target == ps.idx) {
                 const bcol = if (ship.hostile_to_player) self.col_red else self.col_yellow;
-                drawTargetBracket(fb, sxi, syi, sz + 5, bcol);
+                drawTargetBracket(fb, ps.sx, ps.sy, bracket_r, bcol);
+
+                // ITTS Predictive Lead Reticle (`I` key) for locked target
+                if (self.itts_enabled and self.view_dir == .front) {
+                    const dist = ship.flight.position.sub(self.flight.position).length();
+                    const gun_spd = @max(120.0, self.combat.primaryGunSpeed());
+                    const t_lead = std.math.clamp(dist / gun_spd, 0.0, 2.2);
+                    const rel_vel = ship.flight.velocity.sub(self.flight.velocity);
+                    const lead_world = ship.flight.position.add(rel_vel.scale(t_lead));
+                    const lead_cam = self.worldToCamera(lead_world.sub(self.flight.position));
+                    if (lead_cam.z > 14.0) {
+                        const lx: i32 = @intFromFloat(cx + (lead_cam.x / lead_cam.z) * focal);
+                        const ly: i32 = @intFromFloat(cy - (lead_cam.y / lead_cam.z) * focal);
+                        drawLeadDiamond(fb, lx, ly, 4, self.col_cyan);
+                    }
+                }
             }
         }
 
@@ -1013,7 +1172,7 @@ pub const SpaceFlight = struct {
             }
         }
 
-        // 2d. Render 3D explosions & spinning debris
+        // 2d. Render 3D explosions (real animated SMLEXPL/MEDEXPL/BIGEXPL sprites with procedural fallback) & debris
         for (self.combat.explosions.explosions) |eslot| {
             const expl = eslot orelse continue;
             const cam = self.worldToCamera(expl.position.sub(self.flight.position));
@@ -1021,11 +1180,28 @@ pub const SpaceFlight = struct {
             const exi: i32 = @intFromFloat(cx + (cam.x / cam.z) * focal);
             const eyi: i32 = @intFromFloat(cy - (cam.y / cam.z) * focal);
             const prog = expl.progress();
-            const scale_r = expl.radius * (0.35 + prog * 1.15);
-            const r: i32 = @intFromFloat(std.math.clamp(scale_r * 90.0 / cam.z, 2.0, 42.0));
-            const core_col = if (prog < 0.35) self.col_white else if (prog < 0.7) self.col_yellow else self.col_orange;
-            drawPlanetDisc(fb, exi, eyi, @max(1, @divTrunc(r, 2)), self.col_orange, core_col);
-            drawCircleOutline(fb, exi, eyi, r, if (prog < 0.5) self.col_yellow else self.col_red);
+            var drawn_expl = false;
+            if (self.sprite_bank) |bank| {
+                if (bank.explosionForSize(expl.size)) |sheet| {
+                    if (sheet.frameForProgress(prog)) |spr| {
+                        const base_mult: f32 = switch (expl.size) {
+                            .small => 110.0,
+                            .medium => 170.0,
+                            .big, .death => 230.0,
+                        };
+                        const scale = std.math.clamp(base_mult / cam.z, 0.14, 1.8);
+                        ship_sprites.blitSpriteScaledClipped(fb, spr, exi, eyi, scale, false, canopy_clip);
+                        drawn_expl = true;
+                    }
+                }
+            }
+            if (!drawn_expl) {
+                const scale_r = expl.radius * (0.35 + prog * 1.15);
+                const r: i32 = @intFromFloat(std.math.clamp(scale_r * 90.0 / cam.z, 2.0, 42.0));
+                const core_col = if (prog < 0.35) self.col_white else if (prog < 0.7) self.col_yellow else self.col_orange;
+                drawPlanetDisc(fb, exi, eyi, @max(1, @divTrunc(r, 2)), self.col_orange, core_col);
+                drawCircleOutline(fb, exi, eyi, r, if (prog < 0.5) self.col_yellow else self.col_red);
+            }
         }
         for (self.combat.debris.particles) |dslot| {
             const dp = dslot orelse continue;
@@ -1199,22 +1375,85 @@ pub const SpaceFlight = struct {
             const shld_pct: u32 = if (max_s > 0) @intFromFloat(@round(cur_s * 100.0 / max_s)) else 100;
             const hull_pct: u32 = if (max_a > 0) @intFromFloat(@round(cur_a * 100.0 / max_a)) else 100;
 
-            // Right MFD speed, shields/hull, weapon energy bar & missile count
-            const set_str = std.fmt.bufPrint(&line, "SET {d}  KPS {d}", .{ set_kps, cur_kps }) catch "";
-            _ = font.drawTextColored(fb, 174, 132, set_str, self.col_cyan);
-            const shld_str = std.fmt.bufPrint(&line, "S:{d}% H:{d}%", .{ shld_pct, hull_pct }) catch "";
-            _ = font.drawTextColored(fb, 174, 142, shld_str, if (shld_pct > 40 and hull_pct > 50) self.col_green else self.col_red);
-            const wpn_str = std.fmt.bufPrint(&line, "MSL:{d}", .{self.combat.loadout.missile_count}) catch "";
-            _ = font.drawTextColored(fb, 174, 152, wpn_str, self.col_yellow);
+            // Right MFD / VDU rendering according to active RightMfdMode (`V`, `R`/`D`, `C`, `O`)
+            switch (self.right_mfd) {
+                .target => {
+                    // Draw rotating 16-angle `TARG` ship sprite on the right side of the Right MFD when locked
+                    if (self.combat.activeTarget()) |tgt| {
+                        if (self.sprite_bank) |bank| {
+                            if (bank.shipForFaction(tgt.faction)) |app| {
+                                const local_dir = shipLocalViewerDir(tgt.flight, self.flight.position);
+                                const tf = ship_sprites.selectTargFrame(local_dir, app.targ_views.len);
+                                if (app.getTargView(tf)) |tspr| {
+                                    const mfd_clip = framebuffer_mod.ClipRect{ .x1 = 244, .y1 = 130, .x2 = 304, .y2 = 186 };
+                                    ship_sprites.blitSpriteScaledClipped(fb, tspr, 274, 158, 0.9, false, mfd_clip);
+                                }
+                            }
+                        }
+                    }
+                    const set_str = std.fmt.bufPrint(&line, "SET {d}  KPS {d}", .{ set_kps, cur_kps }) catch "";
+                    _ = font.drawTextColored(fb, 174, 132, set_str, self.col_cyan);
+                    const shld_str = std.fmt.bufPrint(&line, "S:{d}% H:{d}%", .{ shld_pct, hull_pct }) catch "";
+                    _ = font.drawTextColored(fb, 174, 142, shld_str, if (shld_pct > 40 and hull_pct > 50) self.col_green else self.col_red);
+                    const wpn_str = std.fmt.bufPrint(&line, "MSL:{d}", .{self.combat.loadout.missile_count}) catch "";
+                    _ = font.drawTextColored(fb, 174, 152, wpn_str, self.col_yellow);
 
-            // Compact Weapon Energy capacitor bar next to MSL readout
-            const eng_frac = if (self.combat.loadout.max_energy > 0)
-                std.math.clamp(self.combat.loadout.energy / self.combat.loadout.max_energy, 0.0, 1.0)
-            else
-                1.0;
-            const bar_w: u16 = @intFromFloat(@round(eng_frac * 32.0));
-            fb.fillRect(212, 154, 32, 4, self.col_dark);
-            if (bar_w > 0) fb.fillRect(212, 154, bar_w, 4, if (eng_frac > 0.3) self.col_cyan else self.col_orange);
+                    const eng_frac = if (self.combat.loadout.max_energy > 0)
+                        std.math.clamp(self.combat.loadout.energy / self.combat.loadout.max_energy, 0.0, 1.0)
+                    else
+                        1.0;
+                    const bar_w: u16 = @intFromFloat(@round(eng_frac * 32.0));
+                    fb.fillRect(212, 154, 32, 4, self.col_dark);
+                    if (bar_w > 0) fb.fillRect(212, 154, bar_w, 4, if (eng_frac > 0.3) self.col_cyan else self.col_orange);
+                },
+                .damage => {
+                    _ = font.drawTextColored(fb, 174, 130, "DAMAGE REPORT", self.col_yellow);
+                    const labels = [4][]const u8{ "F", "R", "L", "RT" };
+                    for (0..4) |fi| {
+                        const row_y: u16 = @intCast(140 + fi * 10);
+                        _ = font.drawTextColored(fb, 174, row_y, labels[fi], self.col_gray);
+                        const sf_frac = if (self.health.max_shield[fi] > 0)
+                            std.math.clamp(self.health.shield[fi] / self.health.max_shield[fi], 0.0, 1.0)
+                        else
+                            0.0;
+                        const af_frac = if (self.health.max_armor[fi] > 0)
+                            std.math.clamp(self.health.armor[fi] / self.health.max_armor[fi], 0.0, 1.0)
+                        else
+                            0.0;
+                        const sw: u16 = @intFromFloat(@round(sf_frac * 28.0));
+                        const aw: u16 = @intFromFloat(@round(af_frac * 28.0));
+                        fb.fillRect(190, row_y + 1, 28, 3, self.col_dark);
+                        if (sw > 0) fb.fillRect(190, row_y + 1, sw, 3, if (sf_frac > 0.4) self.col_cyan else self.col_orange);
+                        fb.fillRect(222, row_y + 1, 28, 3, self.col_dark);
+                        if (aw > 0) fb.fillRect(222, row_y + 1, aw, 3, if (af_frac > 0.5) self.col_green else self.col_red);
+                    }
+                },
+                .comms => {
+                    _ = font.drawTextColored(fb, 174, 130, "COMMS CHANNEL", self.col_cyan);
+                    _ = font.drawTextColored(fb, 174, 140, "1: LAND CLEAR", if (self.nearbyBaseId() != null) self.col_green else self.col_gray);
+                    _ = font.drawTextColored(fb, 174, 150, "2: TAUNT TGT", if (self.combat.activeTarget() != null) self.col_yellow else self.col_gray);
+                    _ = font.drawTextColored(fb, 174, 160, "3: HAIL PATROL", self.col_cyan);
+                },
+                .weapons => {
+                    _ = font.drawTextColored(fb, 174, 130, "WEAPONS", self.col_yellow);
+                    const gmode: []const u8 = if (self.combat.gun_fire_mode == .full) "MODE: FULL (G)" else "MODE: ALT (G)";
+                    _ = font.drawTextColored(fb, 174, 140, gmode, self.col_green);
+                    const ord_str = std.fmt.bufPrint(&line, "W:{s} ({d})", .{ self.combat.selectedMissileName(), self.combat.loadout.missile_count }) catch "";
+                    _ = font.drawTextColored(fb, 174, 150, ord_str, self.col_cyan);
+                    const itts_str: []const u8 = if (self.itts_enabled) "ITTS: ON (I)" else "ITTS: OFF (I)";
+                    _ = font.drawTextColored(fb, 174, 160, itts_str, if (self.itts_enabled) self.col_green else self.col_gray);
+                },
+                .off => {},
+            }
+
+            // Centered PAUSED overlay banner
+            if (self.paused) {
+                const ptxt = "PAUSED - PRESS P TO RESUME";
+                const pw = font.measureText(ptxt);
+                const px: u16 = if (pw < 316) (320 - pw) / 2 else 2;
+                fb.fillRect(px -| 4, 86, pw + 8, 12, self.col_dark);
+                _ = font.drawTextColored(fb, px, 88, ptxt, self.col_yellow);
+            }
 
             // Top-center transient status banner
             const status = self.getStatus();
@@ -1226,6 +1465,27 @@ pub const SpaceFlight = struct {
         }
     }
 };
+
+/// Express the vector from a target ship toward the viewer in the ship's local frame (+Z nose, +X right, +Y up).
+fn shipLocalViewerDir(ship_flight: flight_physics.FlightState, viewer_pos: flight_physics.Vec3) flight_physics.Vec3 {
+    const rel = viewer_pos.sub(ship_flight.position);
+    const cy = @cos(-ship_flight.yaw);
+    const sy = @sin(-ship_flight.yaw);
+    const rx = rel.x * cy - rel.z * sy;
+    const rz = rel.x * sy + rel.z * cy;
+    const cp = @cos(-ship_flight.pitch);
+    const sp = @sin(-ship_flight.pitch);
+    const ry = rel.y * cp - rz * sp;
+    const fz = rel.y * sp + rz * cp;
+    return .{ .x = rx, .y = ry, .z = fz };
+}
+
+fn drawLeadDiamond(fb: *framebuffer_mod.Framebuffer, cx: i32, cy: i32, r: i32, color: u8) void {
+    drawLineClamped(fb, cx, cy - r, cx + r, cy, color);
+    drawLineClamped(fb, cx + r, cy, cx, cy + r, color);
+    drawLineClamped(fb, cx, cy + r, cx - r, cy, color);
+    drawLineClamped(fb, cx - r, cy, cx, cy - r, color);
+}
 
 fn drawShipSilhouette(fb: *framebuffer_mod.Framebuffer, cx: i32, cy: i32, sz: i32, hull_col: u8, core_col: u8, engine_col: u8) void {
     // Sleek delta-wing fighter silhouette (wings + fuselage + engine core)
@@ -1558,4 +1818,49 @@ test "SpaceFlight autopilot hostile interrupt inside nav sphere preserves banner
     // Subsequent frame inside the same sphere also must not spuriously fire manual arrival
     sf.update(.{}, 1.0 / 60.0);
     try std.testing.expectEqual(@as(?sectors_mod.NavPoint, null), sf.arrived_nav_this_frame);
+}
+
+test "SpaceFlight handles VDU mode keys (V/R/D/C/O), ITTS (I), weapon cycling (G/W), Shift+T, and Pause (P)" {
+    const test_pal = pal.Palette{
+        .header = .{ 0, 0, 0, 0 },
+        .colors = @splat(.{ .r = 0, .g = 0, .b = 0 }),
+    };
+    var sf = SpaceFlight.init(2, null, test_pal, "Troy", "Achilles");
+    defer sf.deinit();
+
+    // Spawn 2 targets so forward/reverse cycling is testable
+    const s0 = sf.combat.spawnShip(.pirate, .{ .x = 0, .y = 0, .z = 300 }, .{ .x = 0, .y = 0, .z = 300 }, false).?;
+    const s1 = sf.combat.spawnShip(.kilrathi, .{ .x = 80, .y = 0, .z = 400 }, .{ .x = 80, .y = 0, .z = 400 }, false).?;
+    sf.combat.selected_target = s0;
+    _ = sf.handleKeyWithMod(sdl_raw.SDLK_T, 0);
+    try std.testing.expectEqual(@as(?usize, s1), sf.combat.selected_target);
+    _ = sf.handleKeyWithMod(sdl_raw.SDLK_T, sdl_raw.SDL_KMOD_SHIFT);
+    try std.testing.expectEqual(@as(?usize, s0), sf.combat.selected_target);
+
+    // Toggle ITTS (I) and gun fire mode (G)
+    try std.testing.expect(sf.itts_enabled);
+    _ = sf.handleKey(sdl_raw.SDLK_I);
+    try std.testing.expect(!sf.itts_enabled);
+    try std.testing.expectEqual(space_combat.GunFireMode.full, sf.combat.gun_fire_mode);
+    _ = sf.handleKey(sdl_raw.SDLK_G);
+    try std.testing.expectEqual(space_combat.GunFireMode.alternating, sf.combat.gun_fire_mode);
+
+    // Cycle Right MFD modes via direct keys (R/D/C/V) and O
+    _ = sf.handleKey(sdl_raw.SDLK_R);
+    try std.testing.expectEqual(RightMfdMode.damage, sf.right_mfd);
+    _ = sf.handleKey(sdl_raw.SDLK_C);
+    try std.testing.expectEqual(RightMfdMode.comms, sf.right_mfd);
+    _ = sf.handleKey(sdl_raw.SDLK_O);
+    try std.testing.expectEqual(RightMfdMode.weapons, sf.right_mfd);
+    _ = sf.handleKey(sdl_raw.SDLK_V);
+    try std.testing.expectEqual(RightMfdMode.target, sf.right_mfd);
+
+    // Pause (P) freezes flight updates until resumed
+    _ = sf.handleKey(sdl_raw.SDLK_P);
+    try std.testing.expect(sf.paused);
+    const pos_before = sf.flight.position;
+    sf.update(.{ .throttle = 1.0 }, 1.0 / 60.0);
+    try std.testing.expectApproxEqAbs(pos_before.z, sf.flight.position.z, 1e-5);
+    _ = sf.handleKey(sdl_raw.SDLK_P);
+    try std.testing.expect(!sf.paused);
 }

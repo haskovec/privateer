@@ -241,9 +241,16 @@ pub const FrameSummary = struct {
     }
 };
 
+pub const GunFireMode = enum {
+    full,
+    alternating,
+};
+
 /// Live 3D combat controller owned by `SpaceFlight`.
 pub const CombatEngine = struct {
     loadout: WeaponLoadout = WeaponLoadout.defaultStarter(),
+    gun_fire_mode: GunFireMode = .full,
+    next_alt_gun: usize = 0,
     ships: [MAX_COMBAT_SHIPS]?CombatShip = @splat(null),
     ship_count: usize = 0,
     projectiles: [MAX_COMBAT_PROJECTILES]?CombatProjectile = @splat(null),
@@ -432,6 +439,60 @@ pub const CombatEngine = struct {
         return best_idx;
     }
 
+    /// Cycle target selection backward (Shift+T).
+    pub fn cycleTargetReverse(self: *CombatEngine) ?usize {
+        if (self.ship_count == 0) {
+            self.selected_target = null;
+            return null;
+        }
+        const start = self.selected_target orelse 0;
+        for (1..MAX_COMBAT_SHIPS + 1) |step| {
+            const idx = (start + MAX_COMBAT_SHIPS - (step % MAX_COMBAT_SHIPS)) % MAX_COMBAT_SHIPS;
+            if (self.ships[idx] != null) {
+                self.selected_target = idx;
+                return idx;
+            }
+        }
+        self.selected_target = null;
+        return null;
+    }
+
+    /// Toggle gun firing mode between Full Volley and Alternating single-gun fire (`G`).
+    pub fn cycleGunMode(self: *CombatEngine) []const u8 {
+        self.gun_fire_mode = switch (self.gun_fire_mode) {
+            .full => .alternating,
+            .alternating => .full,
+        };
+        return switch (self.gun_fire_mode) {
+            .full => "GUNS: FULL VOLLEY",
+            .alternating => "GUNS: ALTERNATING",
+        };
+    }
+
+    /// Rotate the missile/ordnance bay to select the next loaded weapon (`W`).
+    pub fn cycleMissile(self: *CombatEngine) ?[]const u8 {
+        if (self.loadout.missile_count == 0) return null;
+        if (self.loadout.missile_count > 1) {
+            const first = self.loadout.missiles[0];
+            var i: usize = 0;
+            while (i + 1 < self.loadout.missile_count) : (i += 1) {
+                self.loadout.missiles[i] = self.loadout.missiles[i + 1];
+            }
+            self.loadout.missiles[self.loadout.missile_count - 1] = first;
+        }
+        return self.loadout.missiles[0].name;
+    }
+
+    pub fn selectedMissileName(self: *const CombatEngine) []const u8 {
+        if (self.loadout.missile_count == 0) return "EMPTY";
+        return self.loadout.missiles[0].name;
+    }
+
+    pub fn primaryGunSpeed(self: *const CombatEngine) f32 {
+        if (self.loadout.gun_count == 0) return 520.0;
+        return self.loadout.guns[0].speed;
+    }
+
     pub fn activeTarget(self: *const CombatEngine) ?*const CombatShip {
         const idx = self.selected_target orelse return null;
         if (idx >= MAX_COMBAT_SHIPS) return null;
@@ -466,18 +527,24 @@ pub const CombatEngine = struct {
     pub fn firePlayerGuns(self: *CombatEngine, player_flight: *const FlightState) bool {
         if (self.loadout.gun_count == 0 or self.loadout.gun_cooldown > 0.0) return false;
 
-        // Fire up to 4 forward guns per volley
-        const volley_count = @min(self.loadout.gun_count, 4);
+        const active_guns = @min(self.loadout.gun_count, 4);
+        const start_gi: usize = if (self.gun_fire_mode == .alternating) self.next_alt_gun % active_guns else 0;
+        const end_gi: usize = if (self.gun_fire_mode == .alternating) start_gi + 1 else active_guns;
+
         var total_energy: f32 = 0.0;
-        var max_delay: f32 = 0.22;
-        for (self.loadout.guns[0..volley_count]) |g| {
+        var max_delay: f32 = if (self.gun_fire_mode == .alternating) 0.14 else 0.22;
+        for (self.loadout.guns[start_gi..end_gi]) |g| {
             total_energy += g.energy_cost;
-            max_delay = @max(max_delay, g.refire_delay);
+            const d = if (self.gun_fire_mode == .alternating) g.refire_delay * 0.65 else g.refire_delay;
+            max_delay = @max(max_delay, d);
         }
         if (self.loadout.energy < total_energy) return false;
 
         self.loadout.energy -= total_energy;
         self.loadout.gun_cooldown = max_delay;
+        if (self.gun_fire_mode == .alternating) {
+            self.next_alt_gun = (start_gi + 1) % active_guns;
+        }
 
         const fwd = player_flight.forward();
         // Compute right vector perpendicular to forward in XZ plane for wingtip gun offsets
@@ -496,7 +563,8 @@ pub const CombatEngine = struct {
             }
         }
 
-        for (self.loadout.guns[0..volley_count], 0..) |g, gi| {
+        for (start_gi..end_gi) |gi| {
+            const g = self.loadout.guns[gi];
             const side: f32 = if ((gi & 1) == 0) -1.0 else 1.0;
             const spread: f32 = if (gi >= 2) 10.0 else 5.0;
             const muzzle = player_flight.position
