@@ -102,6 +102,7 @@ pub const rumors = @import("conversations/rumors.zig");
 pub const audio = @import("audio/audio.zig");
 pub const sound_effects = @import("audio/sound_effects.zig");
 pub const music_player = @import("audio/music_player.zig");
+pub const game_audio = @import("audio/game_audio.zig");
 
 // Persistence (save/load)
 pub const save_game = @import("persistence/save_game.zig");

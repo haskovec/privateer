@@ -273,8 +273,9 @@ pub const SoundMixer = struct {
         c.SDL_CloseAudioDevice(self.device);
     }
 
-    /// Play a sound effect. Returns the channel index used, or null if all channels are busy.
+    /// Play a sound effect. Returns the channel index used, or null if muted or all channels are busy.
     pub fn play(self: *SoundMixer, effect: SoundEffect) ?usize {
+        if (self.volume <= 0.0) return null;
         const sample = self.bank.get(effect) orelse return null;
         if (sample.data.len == 0) return null;
 
@@ -309,6 +310,8 @@ pub const SoundMixer = struct {
             return null;
         }
 
+        _ = c.SDL_SetAudioStreamGain(stream, std.math.clamp(self.volume, 0.0, 1.0));
+
         if (!c.SDL_PutAudioStreamData(stream, sample.data.ptr, @intCast(sample.data.len))) {
             c.SDL_DestroyAudioStream(stream);
             return null;
@@ -323,6 +326,16 @@ pub const SoundMixer = struct {
         };
 
         return idx;
+    }
+
+    /// Update master SFX gain (0.0 = mute, 1.0 = full) on all active channels.
+    pub fn setVolume(self: *SoundMixer, vol: f32) void {
+        self.volume = std.math.clamp(vol, 0.0, 1.0);
+        for (&self.channels) |*ch| {
+            if (ch.stream) |s| {
+                _ = c.SDL_SetAudioStreamGain(s, self.volume);
+            }
+        }
     }
 
     /// Stop a specific channel.

@@ -18,6 +18,7 @@ const text_mod = privateer.text;
 const movie_player_mod = privateer.movie_player;
 const opening_mod = privateer.opening;
 const movie_music_mod = privateer.movie_music;
+const game_audio_mod = privateer.game_audio;
 const quine_terminal_mod = privateer.quine_terminal;
 const save_load_ui_mod = privateer.save_load_ui;
 const edition_selector_mod = privateer.edition_selector;
@@ -141,12 +142,17 @@ const GameState = struct {
     // Current save data (populated after registration or load)
     current_save: ?save_game_mod.SaveGameData,
 
+    // Unified in-game XMIDI music & SOUNDFX.PAK VOC sound effects engine
+    game_audio: ?game_audio_mod.GameAudio,
+    prev_afterburner: bool,
+
     frame_count: u64,
 
     /// Number of frames for the title screen fade-in (~1 second at 60fps).
     const TITLE_FADE_FRAMES: u32 = 60;
 
     fn deinit(self: *GameState) void {
+        if (self.game_audio) |*ga| ga.deinit();
         if (self.movie_player) |*mp| mp.deinit();
         if (self.takeoff_seq) |*ts| ts.deinit();
         if (self.jump_seq) |*js| js.deinit();
@@ -515,6 +521,7 @@ fn update(state_ptr: *anyopaque) void {
 
     if (state.save_load_ui != null) {
         updateSaveLoad(state);
+        updateGameAudio(state);
         return;
     }
 
@@ -529,6 +536,56 @@ fn update(state_ptr: *anyopaque) void {
         .conversation => updateConversation(state),
         else => updateDefault(state),
     }
+
+    updateGameAudio(state);
+}
+
+fn playSfx(state: *GameState, effect: game_audio_mod.SoundEffect) void {
+    if (state.game_audio) |*ga| {
+        ga.playSfx(effect);
+    }
+}
+
+fn isBarSceneLoaded(state: *const GameState) bool {
+    if (state.loaded_scene) |ls| {
+        for (ls.click_regions) |reg| {
+            if (reg.action == .bartender_conversation or reg.sprite_id == 216) return true;
+        }
+    }
+    return false;
+}
+
+/// Synchronize dynamic XMIDI music track, conversation ducking, and looping refills with live game state.
+fn updateGameAudio(state: *GameState) void {
+    var ga = &(state.game_audio orelse return);
+
+    // Duck background music during voiced NPC conversations so speech stays clearly audible
+    ga.setDucked(state.state_machine.state == .conversation);
+
+    const desired_track: game_audio_mod.GameMusicTrack = switch (state.state_machine.state) {
+        .intro_movie => .none, // MoviePlayer owns synchronized cinematic soundtrack
+        .edition_select, .title, .registration => .title,
+        .landed, .conversation, .animation => blk: {
+            if (state.exchange_ui != null) break :blk .base_exchange;
+            if (state.ship_dealer_ui != null) break :blk .base_dealer;
+            if (isBarSceneLoaded(state)) break :blk .base_bar;
+            break :blk .base_concourse;
+        },
+        .space_flight => blk: {
+            if (state.space_flight) |*sf| {
+                const cres = sf.last_frame_combat;
+                if (sf.combat.hasHostileNear(sf.flight.position) or cres.player_hit or cres.enemy_hit or cres.fired_gun_id != null) {
+                    ga.combat_hold_ticks = 360; // Keep combat tension active for ~6s between dogfight passes
+                }
+            }
+            break :blk if (ga.combat_hold_ticks > 0) .space_combat else .space_cruise;
+        },
+        .combat => .space_combat,
+        else => .none,
+    };
+
+    ga.setMusicTrack(desired_track, &state.tre_index, state.tre_data);
+    ga.update(&state.tre_index, state.tre_data);
 }
 
 /// Start the active edition's opening movie (from `GFMIDGAM.IFF` -> `OPENING.PAK`)
@@ -555,6 +612,7 @@ fn startOpeningMovie(state: *GameState) void {
             sequence.sceneCount(),
         });
 
+        if (state.game_audio) |*ga| ga.stopMusic();
         state.movie_player = movie_player_mod.MoviePlayer.init(
             state.allocator,
             sequence,
@@ -692,6 +750,9 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
     state.player_credits = chosen.startingCredits();
     state.player_cargo = tractor_cargo_mod.CargoHold.init(chosen.startingCargoCapacity());
     state.active_mission_count = 0;
+    if (state.game_audio) |*ga| {
+        ga.loadFromTre(&state.tre_index, state.tre_data, chosen == .righteous_fire);
+    }
 
     if (state.tre_index.findEntry("PCMAIN.PAL")) |pal_entry| {
         if (tre.extractFileData(state.tre_data, pal_entry.offset, pal_entry.size)) |pd| {
@@ -1550,6 +1611,7 @@ fn startShipPurchaseConversation(state: *GameState, target_ship_id: u16) void {
 }
 
 fn startLaunch(state: *GameState) void {
+    playSfx(state, .afterburner_engage);
     if (state.takeoff_seq) |*ts| {
         ts.deinit();
         state.takeoff_seq = null;
@@ -1653,6 +1715,10 @@ fn processCompletedMissions(state: *GameState, sf_opt: ?*space_flight_mod.SpaceF
         var buf: [48]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "MISSION COMPLETE! +{d} CR", .{total_paid}) catch "MISSION COMPLETE!";
         if (sf_opt) |sf| sf.setStatus(msg);
+        playSfx(state, .comm_beep);
+        if (state.game_audio) |*ga| {
+            ga.playVictoryFanfare(&state.tre_index, state.tre_data);
+        }
         std.debug.print("{s} (credits={d})\n", .{ msg, state.player_credits });
     }
 }
@@ -1919,13 +1985,30 @@ fn updateSpaceFlight(state: *GameState) void {
         return;
     }
 
-    // 3. Normal space flight key handling (F1-F4 views, N nav map, A autopilot, J jump, L/ESC land)
+    // 3. Normal space flight key handling (F1-F4 views, N nav map, A autopilot, J jump, L/ESC land, M audio mute)
     const was_autopilot = sf.autopilot.isEngaged();
     for (state.window.keyEvents()) |ev| {
+        const alt = (ev.mod & privateer.sdl.raw.SDL_KMOD_ALT) != 0;
+        if (ev.key == privateer.sdl.raw.SDLK_M) {
+            if (state.game_audio) |*ga| {
+                if (alt) {
+                    const muted = ga.toggleSfxMute();
+                    sf.setStatus(if (muted) "SFX MUTED" else "SFX ON");
+                } else {
+                    const muted = ga.toggleMusicMute();
+                    sf.setStatus(if (muted) "MUSIC MUTED" else "MUSIC ON");
+                }
+            }
+            continue;
+        }
+        if (ev.key == privateer.sdl.raw.SDLK_T or ev.key == privateer.sdl.raw.SDLK_H) {
+            playSfx(state, .comm_beep);
+        }
         const flight_act = sf.handleKey(ev.key);
         switch (flight_act) {
             .none => {},
             .open_nav_map => {
+                playSfx(state, .button_click);
                 state.nav_map_ui = nav_map_ui_mod.NavMapUI.init(sf.selected_nav, sf.route_dest_system);
                 return;
             },
@@ -1962,6 +2045,7 @@ fn updateSpaceFlight(state: *GameState) void {
 
                 const origin_sys = sf.current_system;
                 sf.disengageAutopilot();
+                playSfx(state, .jump_drive);
                 if (state.tre_index.findEntry(space_flight_mod.JUMP_PAK)) |je| {
                     if (tre.extractFileData(state.tre_data, je.offset, je.size)) |jdata| {
                         if (space_flight_mod.JumpSequence.init(state.allocator, jdata, origin_sys, dest_sys)) |seq| {
@@ -1994,6 +2078,7 @@ fn updateSpaceFlight(state: *GameState) void {
 
                 const landed_health = sf.health;
                 const landed_sys = sf.current_system;
+                playSfx(state, .comm_beep);
                 sf.deinit();
                 state.space_flight = null;
                 state.nav_map_ui = null;
@@ -2025,20 +2110,33 @@ fn updateSpaceFlight(state: *GameState) void {
     }
 
     const dt: f32 = 1.0 / @as(f32, @floatFromInt(privateer.window.TARGET_FPS));
+    if (!was_autopilot and sf.autopilot.isEngaged()) {
+        playSfx(state, .autopilot_engage);
+    }
     if (was_autopilot and !sf.autopilot.isEngaged()) {
         // Zero sticky keyboard throttle immediately if autopilot was cancelled via A/ESC
         state.window.keyboard.setThrottle(0.0);
     }
     const ap_before_update = sf.autopilot.isEngaged();
     const input = state.window.getFlightInput();
+    if (!state.prev_afterburner and input.afterburner and !ap_before_update) {
+        playSfx(state, .afterburner_engage);
+    }
+    state.prev_afterburner = input.afterburner;
+
     sf.update(input, dt);
     if (ap_before_update and !sf.autopilot.isEngaged()) {
         // Zero sticky keyboard throttle on autopilot arrival/interrupt so the ship holds station
         state.window.keyboard.setThrottle(0.0);
+        if (sf.arrived_nav_this_frame == null) {
+            // Hostile contact interrupted autopilot
+            playSfx(state, .missile_lock_warning);
+        }
     }
 
     // Handle nav-point arrival: spawn encounter + advance Patrol mission objectives
     if (sf.arrived_nav_this_frame) |arrived_np| {
+        playSfx(state, .comm_beep);
         const cm = activeCombatMissionInfo(state);
         const seed: u32 = @truncate(state.frame_count ^ (@as(u64, arrived_np.nav_num) * 1664525));
         sf.combat.spawnEncounterAtNav(arrived_np.flightPos(), arrived_np.kind, seed, cm.active, cm.enemy);
@@ -2049,10 +2147,26 @@ fn updateSpaceFlight(state: *GameState) void {
         processCompletedMissions(state, sf);
     }
 
-    // Sync live combat results (missiles fired, bounties, kills, mission completion, player destruction)
+    // Sync live combat results (SFX, missiles fired, bounties, kills, mission completion, player destruction)
     const cres = sf.last_frame_combat;
+    if (cres.fired_gun_id) |gid| {
+        playSfx(state, game_audio_mod.gunEffectForItemId(gid));
+    }
     if (cres.fired_missile_id) |mid| {
+        playSfx(state, game_audio_mod.ordnanceEffectForItemId(mid));
         consumeOneMissileFromSave(ensureCurrentSave(state), mid);
+    }
+    if (cres.player_destroyed) {
+        playSfx(state, .explosion_death);
+    } else if (cres.player_armor_hit) {
+        playSfx(state, .armor_hit);
+    } else if (cres.player_hit) {
+        playSfx(state, .shield_hit);
+    }
+    if (cres.ship_destroyed) {
+        playSfx(state, .explosion_big);
+    } else if (cres.enemy_hit) {
+        playSfx(state, .explosion_small);
     }
     if (cres.bounties_earned > 0) {
         const save = ensureCurrentSave(state);
@@ -2282,6 +2396,7 @@ fn updateLanded(state: *GameState) void {
     // Handle mouse clicks for scene transitions and base facilities
     if (state.window.mouse_clicked) {
         if (hovered) |result| {
+            playSfx(state, .button_click);
             // In Guild scenes (59 Mercenaries' Guild, 61 Merchants' Guild), sprite 225 ("Computer")
             // opens the Mission Computer directly rather than a face-to-face NPC conversation.
             if (result.region.sprite_id == 225) {
@@ -2336,6 +2451,15 @@ fn updateLanded(state: *GameState) void {
         if ((alt and ev.key == privateer.sdl.raw.SDLK_L) or ev.key == privateer.sdl.raw.SDLK_F9) {
             openSaveLoad(state, .load, true);
             return;
+        }
+        if (ev.key == privateer.sdl.raw.SDLK_M) {
+            if (state.game_audio) |*ga| {
+                if (alt) {
+                    _ = ga.toggleSfxMute();
+                } else {
+                    _ = ga.toggleMusicMute();
+                }
+            }
         }
     }
 
@@ -2901,6 +3025,13 @@ fn initGameState(
         .quine_bg = quine_bg,
         .quine_font = quine_font,
         .current_save = null,
+        .game_audio = blk: {
+            var ga = game_audio_mod.GameAudio.init(allocator, true) catch break :blk null;
+            ga.loadFromTre(&tre_index, tre_data, initial_edition == .righteous_fire);
+            std.debug.print("In-game audio initialized ({d} SOUNDFX.PAK VOC clips loaded)\n", .{ga.voc_sfx_loaded});
+            break :blk ga;
+        },
+        .prev_afterburner = false,
         .frame_count = 0,
     };
 

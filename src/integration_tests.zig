@@ -4726,3 +4726,63 @@ test "integration: RF.TRE NEWF portraits load from STATFAC2.PAK and Sandra Goodi
         try std.testing.expectEqualStrings("sandra", first_line.speaker);
     } else |_| {}
 }
+
+test "integration: GameAudio loads real SOUNDFX.PAK VOCs and renders BASETUNE, COMBAT, VICTORY, and RF BASETUN2 XMIDI" {
+    const game_audio = @import("audio/game_audio.zig");
+    const allocator = std.testing.allocator;
+
+    const iso_data = try loadGameDat(allocator) orelse return;
+    defer allocator.free(iso_data);
+
+    const pvd = try iso9660.readPvd(iso_data);
+    const priv_info = try iso9660.findFile(allocator, iso_data, pvd, "PRIV.TRE");
+    const priv_tre = try iso9660.readFileData(iso_data, priv_info.lba, priv_info.size);
+    var tre_index = try tre.TreIndex.build(allocator, priv_tre);
+    defer tre_index.deinit();
+
+    var ga = try game_audio.GameAudio.init(allocator, false);
+    defer ga.deinit();
+    ga.loadFromTre(&tre_index, priv_tre, false);
+
+    // All 24 SoundEffect slots should be populated from real SOUNDFX.PAK VOC clips
+    try std.testing.expectEqual(@as(usize, game_audio.SoundEffect.COUNT), ga.voc_sfx_loaded);
+    const laser = ga.sound_bank.get(.gun_laser).?;
+    try std.testing.expect(laser.data.len > 1000);
+    try std.testing.expect(!laser.owned); // backed by SfxBank VOC data
+
+    // Render and cache real in-game XMIDI tracks (Base Concourse, Bar, Space Cruise, Combat, Victory)
+    for ([_]game_audio.GameMusicTrack{
+        .base_concourse,
+        .base_bar,
+        .space_cruise,
+        .space_combat,
+        .victory,
+    }) |track| {
+        ga.setMusicTrack(track, &tre_index, priv_tre);
+        try std.testing.expectEqual(track, ga.active_track);
+        const pcm = ga.track_cache[@intFromEnum(track)] orelse return error.MissingTrackPcm;
+        try std.testing.expect(pcm.len > 10000);
+        var non_silence: usize = 0;
+        for (pcm) |s| {
+            if (s != 128) non_silence += 1;
+        }
+        try std.testing.expect(non_silence > 1000);
+    }
+
+    // Also verify Righteous Fire BASETUN2.GEN if GAME.bin is present
+    if (app_config.readFileAuto(std.testing.io, allocator, "GAME.bin")) |rf_iso| {
+        defer allocator.free(rf_iso);
+        const rf_pvd = try iso9660.readPvd(rf_iso);
+        if (iso9660.findFile(allocator, rf_iso, rf_pvd, "RF.TRE")) |rf_info| {
+            const rf_tre = try iso9660.readFileData(rf_iso, rf_info.lba, rf_info.size);
+            var rf_index = try tre.TreIndex.build(allocator, rf_tre);
+            defer rf_index.deinit();
+            ga.loadFromTre(&rf_index, rf_tre, true);
+            try std.testing.expectEqual(@as(usize, game_audio.SoundEffect.COUNT), ga.voc_sfx_loaded);
+            ga.setMusicTrack(.base_concourse, &rf_index, rf_tre);
+            try std.testing.expect(ga.track_cache[@intFromEnum(game_audio.GameMusicTrack.base_concourse)] != null);
+            ga.setMusicTrack(.base_bar, &rf_index, rf_tre);
+            try std.testing.expect(ga.track_cache[@intFromEnum(game_audio.GameMusicTrack.base_bar)] != null);
+        } else |_| {}
+    } else |_| {}
+}
