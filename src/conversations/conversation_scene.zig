@@ -305,8 +305,8 @@ pub fn barFixerScriptCandidates(label: []const u8) []const []const u8 {
     if (containsIgnoreCase(label, "Monkhouse")) return &.{"S4MONK"};
     if (containsIgnoreCase(label, "Taryn") or containsIgnoreCase(label, "Cross")) return &.{"S5MAC1"};
     if (containsIgnoreCase(label, "Miggs")) return &.{"MIGGS"};
-    if (containsIgnoreCase(label, "Sociologist")) return &.{ "S8MAC1", "S10MAC1" };
-    if (containsIgnoreCase(label, "Informant")) return &.{ "S9MAC1", "S12MAC1" };
+    if (containsIgnoreCase(label, "Sociologist")) return &.{"S8MAC1"};
+    if (containsIgnoreCase(label, "Informant")) return &.{"S9MAC1"};
     return &.{};
 }
 
@@ -1178,5 +1178,11 @@ test "barFixerScriptCandidates maps Bar NPC hover labels to their exact PFC scri
     try std.testing.expectEqualStrings("S4MONK", barFixerScriptCandidates("Talk to Dr. Monkhouse")[0]);
     try std.testing.expectEqualStrings("S5MAC1", barFixerScriptCandidates("Talk to Taryn Cross")[0]);
     try std.testing.expectEqualStrings("MIGGS", barFixerScriptCandidates("Miggs")[0]);
+    const soc = barFixerScriptCandidates("Talk to Sociologist");
+    try std.testing.expectEqual(@as(usize, 1), soc.len);
+    try std.testing.expectEqualStrings("S8MAC1", soc[0]);
+    const inf = barFixerScriptCandidates("Talk to Informant");
+    try std.testing.expectEqual(@as(usize, 1), inf.len);
+    try std.testing.expectEqualStrings("S9MAC1", inf[0]);
     try std.testing.expectEqual(@as(usize, 0), barFixerScriptCandidates("Talk to Bartender").len);
 }
