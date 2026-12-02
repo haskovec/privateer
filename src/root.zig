@@ -80,6 +80,7 @@ pub const ai = @import("combat/ai.zig");
 pub const spawning = @import("combat/spawning.zig");
 pub const explosions = @import("combat/explosions.zig");
 pub const tractor_cargo = @import("combat/tractor_cargo.zig");
+pub const space_combat = @import("combat/space_combat.zig");
 
 // Cockpit & HUD
 pub const cockpit = @import("cockpit/cockpit.zig");

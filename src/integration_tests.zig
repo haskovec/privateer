@@ -4521,3 +4521,98 @@ test "integration: real SECTORS.IFF, NAVMAP.IFF, multi-jump routing, and JUMP.PA
     }
     try std.testing.expect(max_jump_lit > 10000);
 }
+
+test "integration: real GUNS.IFF/WEAPONS.IFF loadout, live SpaceFlight combat, autopilot interrupt, and mission completion" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const iso_path = app_config.findGameIso(io, allocator, ".") catch return;
+    defer allocator.free(iso_path);
+    const iso_data = app_config.readFileAuto(io, allocator, iso_path) catch return;
+    defer allocator.free(iso_data);
+
+    const pvd = try iso9660.readPvd(iso_data);
+    const priv_info = iso9660.findFile(allocator, iso_data, pvd, "PRIV.TRE") catch return;
+    const priv_tre = try iso9660.readFileData(iso_data, priv_info.lba, priv_info.size);
+
+    var tre_index = try tre.TreIndex.build(allocator, priv_tre);
+    defer tre_index.deinit();
+
+    const weapons_mod = @import("combat/weapons.zig");
+    const space_combat = @import("combat/space_combat.zig");
+    const space_flight = @import("flight/space_flight.zig");
+    const save_game = @import("persistence/save_game.zig");
+    const mission_ui = @import("ui/mission_computer_ui.zig");
+
+    // 1. Parse real GUNS.IFF & WEAPONS.IFF from PRIV.TRE
+    const ge = tre_index.findEntry("GUNS.IFF") orelse return error.MissingGuns;
+    const guns = try weapons_mod.parseGuns(allocator, try tre.extractFileData(priv_tre, ge.offset, ge.size));
+    const we = tre_index.findEntry("WEAPONS.IFF") orelse return error.MissingWeapons;
+    const weaps = try weapons_mod.parseWeapons(allocator, try tre.extractFileData(priv_tre, we.offset, we.size));
+    var wdata = weapons_mod.WeaponData{
+        .gun_types = guns,
+        .missile_types = weaps.missile_types,
+        .launcher_types = weaps.launcher_types,
+        .allocator = allocator,
+    };
+    defer wdata.deinit();
+
+    try std.testing.expect(wdata.gun_types.len >= 8);
+    try std.testing.expect(wdata.missile_types.len >= 4);
+
+    // 2. Build player loadout from SaveGameData using real GUNS.IFF / WEAPONS.IFF stats
+    var save = save_game.SaveGameData{ .current_ship_id = 2 };
+    save.equipment_ids[0] = 0x05; // Tachyon Cannon
+    save.equipment_ids[1] = 0x05; // Tachyon Cannon
+    save.equipment_ids[2] = 0x0D; // IR Missile
+    save.equipment_count = 3;
+
+    const pal_entry = tre_index.findEntry(space_flight.SPACE_PAL) orelse return error.MissingSpacePal;
+    const space_pal = try pal.parse(try tre.extractFileData(priv_tre, pal_entry.offset, pal_entry.size));
+
+    var sf = space_flight.SpaceFlight.init(2, null, space_pal, "Troy", "Achilles");
+    defer sf.deinit();
+    sf.combat.loadout = space_combat.WeaponLoadout.fromSave(&save, &wdata);
+    try std.testing.expectEqual(@as(usize, 2), sf.combat.loadout.gun_count);
+    try std.testing.expectEqual(@as(usize, 1), sf.combat.loadout.missile_count);
+
+    // 3. Verify autopilot is interrupted by a nearby hostile contact
+    const enemy_idx = sf.combat.spawnShip(.pirate, .{ .x = 0, .y = 0, .z = 260.0 }, .{ .x = 0, .y = 0, .z = 260.0 }, true).?;
+    sf.engageAutopilotToSelected();
+    sf.update(.{}, 1.0 / 60.0);
+    try std.testing.expect(!sf.autopilot.isEngaged());
+    try std.testing.expectEqual(@as(?usize, enemy_idx), sf.combat.selected_target);
+
+    // 4. Engage enemy with live guns + guided missile until destroyed and verify Bounty mission completes
+    var bounty = mission_ui.MissionOffer{
+        .kind = .bounty,
+        .reward = 3500,
+        .required_count = 1,
+    };
+    @memcpy(bounty.target_system[0..4], "Troy");
+    bounty.target_system_len = 4;
+
+    var fb = framebuffer_mod.Framebuffer.create();
+    var killed = false;
+    var step: usize = 0;
+    while (step < 240 and !killed) : (step += 1) {
+        sf.update(.{ .fire_guns = true, .fire_missile = (step == 0) }, 1.0 / 60.0);
+        if (sf.last_frame_combat.hostiles_destroyed > 0) {
+            killed = true;
+            try std.testing.expect(bounty.recordHostileKill("Troy"));
+        }
+        if (step == 2 or killed) {
+            sf.render(&fb, null);
+        }
+    }
+    try std.testing.expect(killed);
+    try std.testing.expect(bounty.completed);
+    try std.testing.expectEqual(@as(usize, 0), sf.combat.loadout.missile_count);
+    try std.testing.expect(sf.combat.explosions.count() > 0);
+
+    var lit_pixels: usize = 0;
+    for (fb.pixels) |px| {
+        if (px != 0) lit_pixels += 1;
+    }
+    try std.testing.expect(lit_pixels > 200);
+}

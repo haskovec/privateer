@@ -11,6 +11,7 @@ const autopilot_mod = @import("autopilot.zig");
 const jump_drive_mod = @import("jump_drive.zig");
 const cockpit_mod = @import("../cockpit/cockpit.zig");
 const damage_mod = @import("../combat/damage.zig");
+const space_combat = @import("../combat/space_combat.zig");
 const sectors_mod = @import("../game/sectors.zig");
 const universe_mod = @import("../game/universe.zig");
 const bases_mod = @import("../game/bases.zig");
@@ -33,6 +34,8 @@ pub const JUMP_PAK = "JUMP.PAK";
 pub const MAX_NAV_POINTS: usize = 16;
 /// Proximity radius (flight units) within which `J` can initiate a jump at a Jump Point.
 pub const JUMP_PROXIMITY: f32 = 450.0;
+/// Proximity radius (flight units) within which manual flight counts as arriving at a nav point.
+pub const NAV_ARRIVAL_PROXIMITY: f32 = 450.0;
 /// Proximity radius (flight units) within which `L` can dock/land at a Base nav point.
 pub const DOCK_PROXIMITY: f32 = 650.0;
 /// High-speed autopilot cruise velocity (flight units/sec) for responsive system traversal.
@@ -365,6 +368,12 @@ pub const SpaceFlight = struct {
 
     autopilot: autopilot_mod.Autopilot = autopilot_mod.Autopilot.init(),
     jump_drive: jump_drive_mod.JumpDrive = jump_drive_mod.JumpDrive.init(58, false),
+    combat: space_combat.CombatEngine = space_combat.CombatEngine.init(),
+    last_frame_combat: space_combat.FrameSummary = .{},
+    arrived_nav_this_frame: ?sectors_mod.NavPoint = null,
+    /// Bitmask of nav point indices the player is currently inside (hysteresis for manual nav arrival).
+    inside_nav_mask: u16 = 0,
+    hit_flash_timer: u8 = 0,
     frame_counter: u32 = 0,
 
     status_buf: [48]u8 = @splat(0),
@@ -379,6 +388,7 @@ pub const SpaceFlight = struct {
     col_yellow: u8,
     col_cyan: u8,
     col_orange: u8,
+    col_red: u8,
     col_dark: u8,
 
     pub fn init(
@@ -433,6 +443,7 @@ pub const SpaceFlight = struct {
             .col_yellow = findColorNear(&space_palette, 240, 220, 60),
             .col_cyan = findColorNear(&space_palette, 60, 210, 235),
             .col_orange = findColorNear(&space_palette, 220, 130, 50),
+            .col_red = findColorNear(&space_palette, 235, 35, 35),
             .col_dark = findDarkest(&space_palette),
         };
         const sn = @min(system_name.len, sf.system_name.len);
@@ -494,6 +505,7 @@ pub const SpaceFlight = struct {
         self.current_system = system_id;
         self.jump_drive.current_system = system_id;
         self.autopilot.disengage();
+        self.combat.clearEntities();
 
         const sn = @min(system_name.len, self.system_name.len);
         @memcpy(self.system_name[0..sn], system_name[0..sn]);
@@ -561,6 +573,11 @@ pub const SpaceFlight = struct {
             self.flight.pitch = 0;
         }
 
+        // Seed inside_nav_mask for nav points the ship already spawns inside so takeoff/jump entry
+        // does not fire a duplicate arrival banner on frame 1.
+        self.inside_nav_mask = 0;
+        self.markNearbyNavsInside();
+
         // Select initial nav target:
         // If we have a multi-jump route destination, auto-lock the next hop jump point (or base if we arrived!)
         var target_idx: usize = spawn_idx orelse 0;
@@ -612,11 +629,23 @@ pub const SpaceFlight = struct {
         self.setStatus(std.fmt.bufPrint(&buf, "AUTOPILOT: {s}", .{lbl}) catch "AUTOPILOT ENGAGED");
     }
 
+    fn markNearbyNavsInside(self: *SpaceFlight) void {
+        for (0..self.nav_point_count) |i| {
+            const dist = self.nav_points[i].flightPos().sub(self.flight.position).length();
+            if (dist <= NAV_ARRIVAL_PROXIMITY) {
+                self.inside_nav_mask |= @as(u16, 1) << @intCast(i);
+            }
+        }
+    }
+
     /// Disengage autopilot cleanly and drop out of high-speed autopilot cruise velocity.
     pub fn disengageAutopilot(self: *SpaceFlight) void {
         self.autopilot.disengage();
         self.flight.setThrottle(0.0);
         self.flight.velocity = flight_physics.Vec3.zero;
+        // Mark any nav sphere we are currently inside so hostile interrupt or manual cancel
+        // does not immediately retrigger a synthetic manual nav arrival.
+        self.markNearbyNavsInside();
     }
 
     /// Toggle autopilot on (`A`) or off if currently engaged.
@@ -659,7 +688,7 @@ pub const SpaceFlight = struct {
         return best_base;
     }
 
-    /// Process a discrete key press (view switching F1-F4, Nav Map N, Autopilot A, Jump J, Landing L/ESC).
+    /// Process a discrete key press (view switching F1-F4, Nav Map N, Autopilot A, Target T/H, Jump J, Landing L/ESC).
     pub fn handleKey(self: *SpaceFlight, key: u32) FlightAction {
         if (key == sdl_raw.SDLK_L or key == sdl_raw.SDLK_ESCAPE) {
             return .land_at_base;
@@ -669,6 +698,24 @@ pub const SpaceFlight = struct {
             self.toggleAutopilot();
         } else if (key == sdl_raw.SDLK_J) {
             return .initiate_jump;
+        } else if (key == sdl_raw.SDLK_T) {
+            if (self.combat.cycleTarget() != null) {
+                if (self.combat.activeTarget()) |tgt| {
+                    var buf: [48]u8 = undefined;
+                    self.setStatus(std.fmt.bufPrint(&buf, "TARGET: {s}", .{tgt.ship_name}) catch "TARGET LOCKED");
+                }
+            } else {
+                self.setStatus("NO CONTACTS IN RANGE");
+            }
+        } else if (key == sdl_raw.SDLK_H) {
+            if (self.combat.targetNearestHostile(self.flight.position) != null) {
+                if (self.combat.activeTarget()) |tgt| {
+                    var buf: [48]u8 = undefined;
+                    self.setStatus(std.fmt.bufPrint(&buf, "HOSTILE: {s}", .{tgt.ship_name}) catch "HOSTILE LOCKED");
+                }
+            } else {
+                self.setStatus("NO HOSTILES DETECTED");
+            }
         } else if (key == sdl_raw.SDLK_F1) {
             self.view_dir = .front;
         } else if (key == sdl_raw.SDLK_F2) {
@@ -681,20 +728,31 @@ pub const SpaceFlight = struct {
         return .none;
     }
 
-    /// Advance flight physics, autopilot cruise, jump cooldown, and wrap the 3D starfield around the ship.
+    /// Advance flight physics, autopilot cruise, live space combat, jump cooldown, and starfield.
     pub fn update(self: *SpaceFlight, input: joystick_mod.FlightInput, dt: f32) void {
         self.frame_counter +%= 1;
         if (self.status_timer > 0) self.status_timer -= 1;
+        if (self.hit_flash_timer > 0) self.hit_flash_timer -= 1;
+        self.arrived_nav_this_frame = null;
         self.jump_drive.update(dt);
+        const ap_was_engaged = self.autopilot.isEngaged();
 
-        if (self.autopilot.isEngaged()) {
-            const ap_state = self.autopilot.update(&self.flight, dt, false);
-            if (ap_state == .arrived) {
+        if (ap_was_engaged) {
+            const hostile_near = self.combat.hasHostileNear(self.flight.position);
+            const ap_state = self.autopilot.update(&self.flight, dt, hostile_near);
+            if (ap_state == .interrupted) {
+                self.disengageAutopilot();
+                _ = self.combat.targetNearestHostile(self.flight.position);
+                self.setStatus("HOSTILE CONTACT! AUTOPILOT OFF");
+            } else if (ap_state == .arrived) {
                 self.flight.velocity = flight_physics.Vec3.zero;
                 var buf: [48]u8 = undefined;
                 if (self.nav_point_count > 0) {
-                    const sel = self.nav_points[@min(self.selected_nav, self.nav_point_count - 1)];
-                    const lbl = self.navLabel(self.selected_nav);
+                    const sel_idx = @min(self.selected_nav, self.nav_point_count - 1);
+                    const sel = self.nav_points[sel_idx];
+                    self.arrived_nav_this_frame = sel;
+                    self.inside_nav_mask |= @as(u16, 1) << @intCast(sel_idx);
+                    const lbl = self.navLabel(sel_idx);
                     const suffix: []const u8 = switch (sel.kind) {
                         .base => " (L:LAND)",
                         .jump_point => " (J:JUMP)",
@@ -734,6 +792,46 @@ pub const SpaceFlight = struct {
                 .z = self.flight.velocity.z + (desired_vel.z - self.flight.velocity.z) * blend,
             };
             self.flight.position = self.flight.position.add(self.flight.velocity.scale(dt));
+        }
+
+        // Track nav-point sphere entry/exit so manual flight also advances Patrol missions and spawns encounters
+        for (0..self.nav_point_count) |i| {
+            const bit: u16 = @as(u16, 1) << @intCast(i);
+            const dist = self.nav_points[i].flightPos().sub(self.flight.position).length();
+            if (dist <= NAV_ARRIVAL_PROXIMITY) {
+                if (!ap_was_engaged and !self.autopilot.isEngaged() and (self.inside_nav_mask & bit) == 0 and self.arrived_nav_this_frame == null) {
+                    self.inside_nav_mask |= bit;
+                    const np = self.nav_points[i];
+                    self.arrived_nav_this_frame = np;
+                    var buf: [48]u8 = undefined;
+                    const lbl = self.navLabel(i);
+                    const suffix: []const u8 = switch (np.kind) {
+                        .base => " (L:LAND)",
+                        .jump_point => " (J:JUMP)",
+                        .nav_beacon => "",
+                    };
+                    self.setStatus(std.fmt.bufPrint(&buf, "ARRIVED: {s}{s}", .{ lbl, suffix }) catch "ARRIVED");
+                }
+            } else if (dist > NAV_ARRIVAL_PROXIMITY + 100.0) {
+                self.inside_nav_mask &= ~bit;
+            }
+        }
+
+        // Advance live 3D space combat (weapons, AI ships, projectiles, shield/armor hits, explosions)
+        const allow_fire = !self.autopilot.isEngaged();
+        self.last_frame_combat = self.combat.update(
+            &self.flight,
+            &self.health,
+            allow_fire and input.fire_guns,
+            allow_fire and input.fire_missile,
+            dt,
+        );
+        if (self.last_frame_combat.player_hit) {
+            self.hit_flash_timer = 10;
+        }
+        const cmsg = self.last_frame_combat.statusSlice();
+        if (cmsg.len > 0) {
+            self.setStatus(cmsg);
         }
 
         // Wrap stars inside [-STAR_BOX, +STAR_BOX] around the ship
@@ -862,14 +960,91 @@ pub const SpaceFlight = struct {
             }
         }
 
+        // 2b. Render 3D AI ships (silhouettes colored by IFF + target brackets)
+        for (self.combat.ships, 0..) |slot, si| {
+            const ship = slot orelse continue;
+            const cam = self.worldToCamera(ship.flight.position.sub(self.flight.position));
+            if (cam.z <= 14.0) continue;
+            const sx_f = cx + (cam.x / cam.z) * focal;
+            const sy_f = cy - (cam.y / cam.z) * focal;
+            if (sx_f < -30 or sx_f > 350 or sy_f < -30 or sy_f > 230) continue;
+            const sxi: i32 = @intFromFloat(sx_f);
+            const syi: i32 = @intFromFloat(sy_f);
+            const sz: i32 = @intFromFloat(std.math.clamp(2200.0 / cam.z, 2.0, 22.0));
+
+            const hull_col = if (ship.hostile_to_player)
+                self.col_red
+            else if (ship.faction.toRadarFaction() == .friendly)
+                self.col_cyan
+            else
+                self.col_yellow;
+            drawShipSilhouette(fb, sxi, syi, sz, hull_col, self.col_white, self.col_orange);
+
+            if (self.combat.selected_target == si) {
+                const bcol = if (ship.hostile_to_player) self.col_red else self.col_yellow;
+                drawTargetBracket(fb, sxi, syi, sz + 5, bcol);
+            }
+        }
+
+        // 2c. Render 3D laser/plasma bolts & missiles
+        for (self.combat.projectiles) |pslot| {
+            const cp = pslot orelse continue;
+            const cam = self.worldToCamera(cp.proj.position.sub(self.flight.position));
+            if (cam.z <= 6.0) continue;
+            const px_f = cx + (cam.x / cam.z) * focal;
+            const py_f = cy - (cam.y / cam.z) * focal;
+            if (px_f < -10 or px_f > 330 or py_f < -10 or py_f > 210) continue;
+            const pxi: i32 = @intFromFloat(px_f);
+            const pyi: i32 = @intFromFloat(py_f);
+            const col = self.resolveBoltColor(cp.color);
+
+            // Project tail point slightly behind bolt for a glowing laser streak
+            const tail_world = cp.proj.position.sub(cp.proj.velocity.scale(0.025));
+            const tail_cam = self.worldToCamera(tail_world.sub(self.flight.position));
+            if (tail_cam.z > 6.0) {
+                const txi: i32 = @intFromFloat(cx + (tail_cam.x / tail_cam.z) * focal);
+                const tyi: i32 = @intFromFloat(cy - (tail_cam.y / tail_cam.z) * focal);
+                drawLineClamped(fb, pxi, pyi, txi, tyi, col);
+            }
+            setClamped(fb, pxi, pyi, self.col_white);
+            if (cp.proj.is_missile) {
+                setClamped(fb, pxi + 1, pyi, self.col_orange);
+                setClamped(fb, pxi, pyi + 1, self.col_orange);
+            }
+        }
+
+        // 2d. Render 3D explosions & spinning debris
+        for (self.combat.explosions.explosions) |eslot| {
+            const expl = eslot orelse continue;
+            const cam = self.worldToCamera(expl.position.sub(self.flight.position));
+            if (cam.z <= 8.0) continue;
+            const exi: i32 = @intFromFloat(cx + (cam.x / cam.z) * focal);
+            const eyi: i32 = @intFromFloat(cy - (cam.y / cam.z) * focal);
+            const prog = expl.progress();
+            const scale_r = expl.radius * (0.35 + prog * 1.15);
+            const r: i32 = @intFromFloat(std.math.clamp(scale_r * 90.0 / cam.z, 2.0, 42.0));
+            const core_col = if (prog < 0.35) self.col_white else if (prog < 0.7) self.col_yellow else self.col_orange;
+            drawPlanetDisc(fb, exi, eyi, @max(1, @divTrunc(r, 2)), self.col_orange, core_col);
+            drawCircleOutline(fb, exi, eyi, r, if (prog < 0.5) self.col_yellow else self.col_red);
+        }
+        for (self.combat.debris.particles) |dslot| {
+            const dp = dslot orelse continue;
+            const cam = self.worldToCamera(dp.position.sub(self.flight.position));
+            if (cam.z <= 8.0) continue;
+            const dxi: i32 = @intFromFloat(cx + (cam.x / cam.z) * focal);
+            const dyi: i32 = @intFromFloat(cy - (cam.y / cam.z) * focal);
+            setClamped(fb, dxi, dyi, if (dp.remainingFraction() > 0.5) self.col_yellow else self.col_orange);
+        }
+
         // 3. Center gunsight crosshair (front view only)
         if (self.view_dir == .front) {
             const hx: u16 = 160;
             const hy: u16 = 90;
-            fb.fillRect(hx - 6, hy, 4, 1, self.col_green);
-            fb.fillRect(hx + 3, hy, 4, 1, self.col_green);
-            fb.fillRect(hx, hy - 6, 1, 4, self.col_green);
-            fb.fillRect(hx, hy + 3, 1, 4, self.col_green);
+            const xhair_col = if (self.combat.activeTarget() != null) self.col_yellow else self.col_green;
+            fb.fillRect(hx - 6, hy, 4, 1, xhair_col);
+            fb.fillRect(hx + 3, hy, 4, 1, xhair_col);
+            fb.fillRect(hx, hy - 6, 1, 4, xhair_col);
+            fb.fillRect(hx, hy + 3, 1, 4, xhair_col);
         }
 
         // 4. Composite authentic ship cockpit frame over space viewport
@@ -881,10 +1056,29 @@ pub const SpaceFlight = struct {
             }
         }
 
+        // Brief red hit flash along screen edge when taking enemy fire
+        if (self.hit_flash_timer > 0) {
+            fb.fillRect(0, 0, 320, 2, self.col_red);
+            fb.fillRect(0, 198, 320, 2, self.col_red);
+            fb.fillRect(0, 0, 2, 200, self.col_red);
+            fb.fillRect(318, 0, 2, 200, self.col_red);
+        }
+
         // 5. Render live cockpit dials & MFD readouts (front view)
         if (self.view_dir == .front) {
             self.renderCockpitHud(fb, hud_font);
         }
+    }
+
+    fn resolveBoltColor(self: *const SpaceFlight, c: space_combat.BoltColor) u8 {
+        return switch (c) {
+            .green => self.col_green,
+            .yellow => self.col_yellow,
+            .cyan => self.col_cyan,
+            .orange => self.col_orange,
+            .red => self.col_red,
+            .white => self.col_white,
+        };
     }
 
     fn renderCockpitHud(self: *const SpaceFlight, fb: *framebuffer_mod.Framebuffer, hud_font: ?*const text_mod.Font) void {
@@ -927,54 +1121,102 @@ pub const SpaceFlight = struct {
             }
         }
 
+        // Plot live AI ships on the 3D radar (red = hostile, cyan = friendly, yellow = neutral)
+        for (self.combat.ships, 0..) |slot, si| {
+            const ship = slot orelse continue;
+            const cam = self.worldToCamera(ship.flight.position.sub(self.flight.position));
+            const rx = std.math.clamp(cam.x / 1800.0, -0.85, 0.85);
+            const ry = std.math.clamp(-cam.z / 1800.0, -0.85, 0.85);
+            const blip_x: i32 = rad_cx + @as(i32, @intFromFloat(rx * @as(f32, @floatFromInt(rad_r))));
+            const blip_y: i32 = rad_cy + @as(i32, @intFromFloat(ry * @as(f32, @floatFromInt(rad_r))));
+            if (blip_x >= 1 and blip_x < 319 and blip_y >= 1 and blip_y < 199) {
+                const col = if (ship.hostile_to_player)
+                    self.col_red
+                else if (ship.faction.toRadarFaction() == .friendly)
+                    self.col_green
+                else
+                    self.col_yellow;
+                fb.fillRect(@intCast(blip_x - 1), @intCast(blip_y - 1), 2, 2, col);
+                if (self.combat.selected_target == si and ((self.frame_counter / 8) & 1) == 0) {
+                    setClamped(fb, blip_x, blip_y, self.col_white);
+                }
+            }
+        }
+
         // Right MFD & Upper-left CRT readouts
         if (hud_font) |font| {
             var line: [48]u8 = undefined;
             const set_kps: u32 = @intFromFloat(self.flight.stats.max_speed * self.flight.throttle);
             const cur_kps: u32 = @intFromFloat(self.flight.speed());
-            const target_pos = if (self.nav_point_count > 0)
-                self.nav_points[@min(self.selected_nav, self.nav_point_count - 1)].flightPos()
-            else
-                self.base_pos;
-            const dist: u32 = @intFromFloat(target_pos.sub(self.flight.position).length());
 
-            // Upper-left CRT (x=34..122, y=10..70)
+            // Upper-left CRT: show locked ship combat telemetry if targeting a ship, else nav target
             const sys_str = self.system_name[0..self.system_name_len];
             _ = font.drawTextColored(fb, 38, 14, sys_str, self.col_cyan);
-            const tgt_str = std.fmt.bufPrint(&line, "TGT:{s}", .{self.navLabel(self.selected_nav)}) catch "";
-            _ = font.drawTextColored(fb, 38, 24, tgt_str, self.col_green);
-            const dst_str = std.fmt.bufPrint(&line, "RNG:{d}", .{dist}) catch "";
-            _ = font.drawTextColored(fb, 38, 34, dst_str, self.col_yellow);
+            if (self.combat.activeTarget()) |tgt| {
+                const tdist: u32 = @intFromFloat(tgt.flight.position.sub(self.flight.position).length());
+                const tcol = if (tgt.hostile_to_player) self.col_red else self.col_yellow;
+                const lock_str = std.fmt.bufPrint(&line, "LCK:{s}", .{tgt.ship_name}) catch "";
+                _ = font.drawTextColored(fb, 38, 24, lock_str, tcol);
+                const sh_str = std.fmt.bufPrint(&line, "S:{d}% H:{d}%", .{ tgt.shieldPercent(), tgt.hullPercent() }) catch "";
+                _ = font.drawTextColored(fb, 38, 34, sh_str, self.col_yellow);
+                const rng_str = std.fmt.bufPrint(&line, "RNG:{d}", .{tdist}) catch "";
+                _ = font.drawTextColored(fb, 38, 45, rng_str, self.col_green);
+                _ = font.drawTextColored(fb, 38, 56, "SPC:GUN F:MSL", self.col_gray);
+            } else {
+                const target_pos = if (self.nav_point_count > 0)
+                    self.nav_points[@min(self.selected_nav, self.nav_point_count - 1)].flightPos()
+                else
+                    self.base_pos;
+                const dist: u32 = @intFromFloat(target_pos.sub(self.flight.position).length());
+                const tgt_str = std.fmt.bufPrint(&line, "TGT:{s}", .{self.navLabel(self.selected_nav)}) catch "";
+                _ = font.drawTextColored(fb, 38, 24, tgt_str, self.col_green);
+                const dst_str = std.fmt.bufPrint(&line, "RNG:{d}", .{dist}) catch "";
+                _ = font.drawTextColored(fb, 38, 34, dst_str, self.col_yellow);
 
-            if (self.autopilot.isEngaged()) {
-                _ = font.drawTextColored(fb, 38, 45, "AUTOPILOT", self.col_green);
-            } else if (self.nearbyJumpDestination() != null) {
-                _ = font.drawTextColored(fb, 38, 45, "J: JUMP", self.col_cyan);
-            } else if (self.nearbyBaseId() != null) {
-                _ = font.drawTextColored(fb, 38, 45, "L: LAND", self.col_yellow);
-            } else if (self.flight.afterburner_active) {
-                _ = font.drawTextColored(fb, 38, 45, "AFTERBURNER", self.col_orange);
+                if (self.autopilot.isEngaged()) {
+                    _ = font.drawTextColored(fb, 38, 45, "AUTOPILOT", self.col_green);
+                } else if (self.nearbyJumpDestination() != null) {
+                    _ = font.drawTextColored(fb, 38, 45, "J: JUMP", self.col_cyan);
+                } else if (self.nearbyBaseId() != null) {
+                    _ = font.drawTextColored(fb, 38, 45, "L: LAND", self.col_yellow);
+                } else if (self.flight.afterburner_active) {
+                    _ = font.drawTextColored(fb, 38, 45, "AFTERBURNER", self.col_orange);
+                }
+                _ = font.drawTextColored(fb, 38, 56, "N:NAV A:AUTO T:TGT", self.col_gray);
             }
-            _ = font.drawTextColored(fb, 38, 56, "N:NAV A:AUTO", self.col_gray);
 
-            // Live Shield % computed from `self.health`
+            // Live Shield & Hull % computed from `self.health`
             var cur_s: f32 = 0;
             var max_s: f32 = 0;
+            var cur_a: f32 = 0;
+            var max_a: f32 = 0;
             for (0..4) |i| {
                 cur_s += self.health.shield[i];
                 max_s += self.health.max_shield[i];
+                cur_a += self.health.armor[i];
+                max_a += self.health.max_armor[i];
             }
             const shld_pct: u32 = if (max_s > 0) @intFromFloat(@round(cur_s * 100.0 / max_s)) else 100;
+            const hull_pct: u32 = if (max_a > 0) @intFromFloat(@round(cur_a * 100.0 / max_a)) else 100;
 
-            // Right MFD speed & shield readout (x=172..222, y=132..166)
-            const set_str = std.fmt.bufPrint(&line, "SET {d}", .{set_kps}) catch "";
-            _ = font.drawTextColored(fb, 174, 134, set_str, self.col_cyan);
-            const kps_str = std.fmt.bufPrint(&line, "KPS {d}", .{cur_kps}) catch "";
-            _ = font.drawTextColored(fb, 174, 144, kps_str, self.col_green);
-            const shld_str = std.fmt.bufPrint(&line, "SHLD {d}%", .{shld_pct}) catch "SHLD 100%";
-            _ = font.drawTextColored(fb, 174, 156, shld_str, if (shld_pct > 50) self.col_green else self.col_orange);
+            // Right MFD speed, shields/hull, weapon energy bar & missile count
+            const set_str = std.fmt.bufPrint(&line, "SET {d}  KPS {d}", .{ set_kps, cur_kps }) catch "";
+            _ = font.drawTextColored(fb, 174, 132, set_str, self.col_cyan);
+            const shld_str = std.fmt.bufPrint(&line, "S:{d}% H:{d}%", .{ shld_pct, hull_pct }) catch "";
+            _ = font.drawTextColored(fb, 174, 142, shld_str, if (shld_pct > 40 and hull_pct > 50) self.col_green else self.col_red);
+            const wpn_str = std.fmt.bufPrint(&line, "MSL:{d}", .{self.combat.loadout.missile_count}) catch "";
+            _ = font.drawTextColored(fb, 174, 152, wpn_str, self.col_yellow);
 
-            // Top-center transient status banner (e.g. "AUTOPILOT: JMP:REGALLIS", "NO JUMP DRIVE")
+            // Compact Weapon Energy capacitor bar next to MSL readout
+            const eng_frac = if (self.combat.loadout.max_energy > 0)
+                std.math.clamp(self.combat.loadout.energy / self.combat.loadout.max_energy, 0.0, 1.0)
+            else
+                1.0;
+            const bar_w: u16 = @intFromFloat(@round(eng_frac * 32.0));
+            fb.fillRect(212, 154, 32, 4, self.col_dark);
+            if (bar_w > 0) fb.fillRect(212, 154, bar_w, 4, if (eng_frac > 0.3) self.col_cyan else self.col_orange);
+
+            // Top-center transient status banner
             const status = self.getStatus();
             if (status.len > 0) {
                 const tw = font.measureText(status);
@@ -984,6 +1226,45 @@ pub const SpaceFlight = struct {
         }
     }
 };
+
+fn drawShipSilhouette(fb: *framebuffer_mod.Framebuffer, cx: i32, cy: i32, sz: i32, hull_col: u8, core_col: u8, engine_col: u8) void {
+    // Sleek delta-wing fighter silhouette (wings + fuselage + engine core)
+    drawLineClamped(fb, cx - sz, cy + @divTrunc(sz, 3), cx, cy - @divTrunc(sz, 2), hull_col);
+    drawLineClamped(fb, cx + sz, cy + @divTrunc(sz, 3), cx, cy - @divTrunc(sz, 2), hull_col);
+    drawLineClamped(fb, cx - sz, cy + @divTrunc(sz, 3), cx + sz, cy + @divTrunc(sz, 3), hull_col);
+    if (sz >= 4) {
+        drawLineClamped(fb, cx - @divTrunc(sz, 2), cy, cx + @divTrunc(sz, 2), cy, core_col);
+        setClamped(fb, cx, cy + @divTrunc(sz, 3), engine_col);
+        setClamped(fb, cx - 1, cy + @divTrunc(sz, 3), engine_col);
+        setClamped(fb, cx + 1, cy + @divTrunc(sz, 3), engine_col);
+    } else {
+        setClamped(fb, cx, cy, core_col);
+    }
+}
+
+fn drawLineClamped(fb: *framebuffer_mod.Framebuffer, x0_in: i32, y0_in: i32, x1: i32, y1: i32, color: u8) void {
+    var x0 = x0_in;
+    var y0 = y0_in;
+    const dx: i32 = @intCast(@abs(x1 - x0));
+    const dy: i32 = -@as(i32, @intCast(@abs(y1 - y0)));
+    const sx: i32 = if (x0 < x1) 1 else -1;
+    const sy: i32 = if (y0 < y1) 1 else -1;
+    var err: i32 = dx + dy;
+    var steps: usize = 0;
+    while (steps < 400) : (steps += 1) {
+        setClamped(fb, x0, y0, color);
+        if (x0 == x1 and y0 == y1) break;
+        const e2 = 2 * err;
+        if (e2 >= dy) {
+            err += dy;
+            x0 += sx;
+        }
+        if (e2 <= dx) {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
 
 fn drawPlanetDisc(fb: *framebuffer_mod.Framebuffer, cx: i32, cy: i32, r: i32, body_col: u8, lit_col: u8) void {
     const r2 = r * r;
@@ -1212,4 +1493,69 @@ test "SpaceFlight autopilot navigates from base nav point to jump point and reac
     try std.testing.expect(!sf.autopilot.isEngaged());
     try std.testing.expectEqual(@as(?u8, 49), sf.nearbyJumpDestination());
     try std.testing.expectEqual(@as(?u8, null), sf.nearbyBaseId());
+}
+
+test "SpaceFlight manual flight into nav sphere triggers arrived_nav_this_frame once per entry" {
+    const test_pal = pal.Palette{
+        .header = .{ 0, 0, 0, 0 },
+        .colors = @splat(.{ .r = 0, .g = 0, .b = 0 }),
+    };
+    var sf = SpaceFlight.init(0, null, test_pal, "Troy", "Achilles");
+    defer sf.deinit();
+
+    const navs = [_]sectors_mod.NavPoint{
+        .{ .nav_num = 1, .kind = .base, .target_id = 0, .orig_x = 0, .orig_y = 0, .orig_z = 0, .radius = 2000 },
+        .{ .nav_num = 2, .kind = .nav_beacon, .target_id = 0, .orig_x = 0, .orig_y = 0, .orig_z = 12_000, .radius = 2000 },
+    };
+    sf.loadSystemNavPoints(58, "Troy", &navs, null, null, null, .{ .base = 0 });
+
+    // Frame 1 right after launch near base should not spuriously re-trigger base arrival
+    sf.update(.{ .throttle = 1.0 }, 1.0 / 60.0);
+    try std.testing.expectEqual(@as(?sectors_mod.NavPoint, null), sf.arrived_nav_this_frame);
+
+    // Fly manually along +Z into Nav 2's arrival sphere without engaging autopilot
+    var arrived_count: usize = 0;
+    var arrived_nav_num: u8 = 0;
+    for (0..300) |_| {
+        sf.update(.{ .throttle = 1.0 }, 1.0 / 60.0);
+        if (sf.arrived_nav_this_frame) |np| {
+            arrived_count += 1;
+            arrived_nav_num = np.nav_num;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), arrived_count);
+    try std.testing.expectEqual(@as(u8, 2), arrived_nav_num);
+}
+
+test "SpaceFlight autopilot hostile interrupt inside nav sphere preserves banner and does not retrigger arrival" {
+    const test_pal = pal.Palette{
+        .header = .{ 0, 0, 0, 0 },
+        .colors = @splat(.{ .r = 0, .g = 0, .b = 0 }),
+    };
+    var sf = SpaceFlight.init(0, null, test_pal, "Troy", "Achilles");
+    defer sf.deinit();
+
+    const navs = [_]sectors_mod.NavPoint{
+        .{ .nav_num = 1, .kind = .base, .target_id = 0, .orig_x = 0, .orig_y = 0, .orig_z = 0, .radius = 2000 },
+        .{ .nav_num = 2, .kind = .nav_beacon, .target_id = 0, .orig_x = 0, .orig_y = 0, .orig_z = 40_000, .radius = 2000 },
+    };
+    sf.loadSystemNavPoints(58, "Troy", &navs, null, null, null, .{ .base = 0 });
+
+    // Place ship inside Nav 2's proximity sphere (outside autopilot's 180-unit arrival radius)
+    // with a hostile pirate nearby, then engage autopilot toward Nav 2 -> hostile interrupt!
+    const nav2_pos = navs[1].flightPos();
+    sf.flight.position = .{ .x = nav2_pos.x, .y = nav2_pos.y, .z = nav2_pos.z - 300.0 };
+    _ = sf.combat.spawnShip(.pirate, .{ .x = nav2_pos.x, .y = nav2_pos.y, .z = nav2_pos.z - 100.0 }, nav2_pos, false);
+    sf.selectNav(1);
+    sf.engageAutopilotToSelected();
+
+    // Update frame: hostile interrupts autopilot; must NOT trigger arrived_nav_this_frame or overwrite banner
+    sf.update(.{}, 1.0 / 60.0);
+    try std.testing.expect(!sf.autopilot.isEngaged());
+    try std.testing.expectEqual(@as(?sectors_mod.NavPoint, null), sf.arrived_nav_this_frame);
+    try std.testing.expectEqualStrings("HOSTILE CONTACT! AUTOPILOT OFF", sf.getStatus());
+
+    // Subsequent frame inside the same sphere also must not spuriously fire manual arrival
+    sf.update(.{}, 1.0 / 60.0);
+    try std.testing.expectEqual(@as(?sectors_mod.NavPoint, null), sf.arrived_nav_this_frame);
 }
