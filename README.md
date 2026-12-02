@@ -26,6 +26,7 @@ star systems. This project faithfully recreates that experience with enhanced gr
    - **Landing Pad:** Click your ship (**Launch**) to take off into space, or enter the **Main Concourse**.
    - **Main Concourse:** Central hub leading to the **Commodity Exchange** (buy low, sell high across different base types), **Mission Computer** (accept patrol, cargo, scout, and bounty contracts for credits), **Bar** (rumors and plot fixers), **Ship Dealer** (repair hull/armor, upgrade gear, or buy a new ship), and guild terminals.
 4. **Fly, Trade, and Fight in Space:** Once launched, open the **Nav Map** (`N`) to pick a destination (base, nav point, or jump point), engage **Autopilot** (`A`) to travel between nav points, and activate your **Jump Drive** (`J`) inside jump points to reach neighboring systems. Hail bases via **Comms** (`C`) to request landing clearance and dock.
+5. **Follow the Story Campaign:** Both the 23-mission **Original Privateer** storyline (`S0`–`S7`: Sandoval → Tayla → Roman Lynch → Masterson → Lynn Murphy & Dr. Monkhouse → Taryn Cross → Sandra Goodin & Admiral Terrell, including the **Steltek Gun** milestone in Delta Prime) and the 26-mission **Righteous Fire** storyline (`S8`–`S14`: Tayla → Lynn Murphy → Sandra Goodin → Masterson → Sociologist Monte → Admiral Terrell → Mordecai Jones in Eden, including the **Boosted Steltek Gun**) are playable end-to-end. Open the **Quine 4000 PDA** (`Q` while landed) and select the **Missions** (`M`) tab at any time to see your next story fixer and base, or track active `[PLOT]` objectives and briefings loaded directly from `MISSIONS/S*.IFF`. Campaign progress persists automatically in `PSVG` save files.
 
 ### Controls & Keyboard Bindings
 
@@ -201,7 +202,8 @@ privateer/
 │   │   ├── mission_computer.zig   # Mission computer UI (browse/accept missions, active mission tracking, completion/abandonment)
 │   │   ├── mission_tracker.zig    # Mission objective tracker (patrol/cargo/bounty/attack/defend/scout objectives, completion & failure detection)
 │   │   ├── plot_missions.zig      # Plot mission scripting engine (FORM:MSSN parser: CAST/FLAG/PROG/PART/SCEN chunks, mission list)
-│   │   └── plot_series.zig        # Plot mission series catalog & validation (series S0-S7 grouping, structural verification)
+│   │   ├── plot_series.zig        # Plot mission series catalog & validation (series S0-S7 grouping, structural verification)
+│   │   └── campaign.zig           # Campaign story progression (Original S0-S7 & RF S8-S14 fixer scripts, IFF briefings, Steltek milestones, save sync)
 │   │
 │   ├── conversations/             # Conversation & dialogue system
 │   │   ├── conversations.zig      # Conversation data loader (RUMR/INFO tables, PFC scripts, COMPTEXT, COMMTXT)

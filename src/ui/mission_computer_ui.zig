@@ -49,6 +49,8 @@ pub const MissionOffer = struct {
     briefing_len: usize = 0,
     reward: i32 = 1500,
     accepted: bool = false,
+    /// True when this mission belongs to the main storyline (Original S0-S7 or RF S8-S14).
+    is_plot: bool = false,
 
     // Live objective tracking metadata
     kind: MissionKind = .patrol,

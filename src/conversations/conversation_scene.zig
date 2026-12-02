@@ -705,6 +705,15 @@ pub const ConversationScene = struct {
         return self.phase == .done;
     }
 
+    /// True if the player accepted an interactive YES/NO mission offer, or completed
+    /// a linear briefing script that has no YES/NO branch.
+    pub fn didAcceptMissionOffer(self: *const ConversationScene) bool {
+        const has_branching_choice = self.script.has_choice and
+            (self.findFirstLineInBranch(.yes) != null or self.findFirstLineInBranch(.no) != null);
+        if (has_branching_choice) return self.accepted_choice;
+        return true;
+    }
+
     pub fn currentDialogue(self: *const ConversationScene) ?conversations.DialogueLine {
         if (self.phase == .done or self.current_line >= self.script.lines.len) return null;
         return self.script.lines[self.current_line];
