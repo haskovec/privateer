@@ -25,6 +25,7 @@ const save_load_ui_mod = privateer.save_load_ui;
 const edition_selector_mod = privateer.edition_selector;
 const commodity_exchange_ui_mod = privateer.commodity_exchange_ui;
 const mission_computer_ui_mod = privateer.mission_computer_ui;
+const campaign_mod = privateer.campaign;
 const ship_dealer_ui_mod = privateer.ship_dealer_ui;
 const nav_map_ui_mod = privateer.nav_map_ui;
 const conversation_scene_mod = privateer.conversation_scene;
@@ -94,6 +95,10 @@ const GameState = struct {
     ship_dealer_ui: ?ship_dealer_ui_mod.ShipDealerUI,
     active_conversation: ?conversation_scene_mod.ConversationScene,
     pending_ship_purchase: ?PendingShipPurchase,
+    pending_plot_mission: bool,
+    base_status_msg: [64]u8,
+    base_status_len: usize,
+    base_status_timer: u32,
     conversation_count: u64,
     active_missions: [mission_computer_ui_mod.MAX_ACTIVE_MISSIONS]mission_computer_ui_mod.MissionOffer,
     active_mission_count: usize,
@@ -758,6 +763,9 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
     state.player_credits = chosen.startingCredits();
     state.player_cargo = tractor_cargo_mod.CargoHold.init(chosen.startingCargoCapacity());
     state.active_mission_count = 0;
+    state.pending_plot_mission = false;
+    state.base_status_timer = 0;
+    state.base_status_len = 0;
     if (state.game_audio) |*ga| {
         ga.loadFromTre(&state.tre_index, state.tre_data, chosen == .righteous_fire);
     }
@@ -1050,6 +1058,7 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
     ship_dealer_ui_mod.initShipHealthOnSave(&save, save.current_ship_id);
     save.current_base = state.edition.startingBase();
     save.current_system = resolveSystemForBase(state, save.current_base);
+    campaign_mod.initForEdition(&save, state.edition == .righteous_fire);
     if (state.edition == .righteous_fire) {
         // Righteous Fire starter Centurion comes equipped with a Jump Drive (`0x43`)
         save.equipment_ids[0] = 0x43;
@@ -1164,6 +1173,7 @@ fn applyLoadedSave(state: *GameState, loaded: save_game_mod.SaveGameData) void {
 
     state.current_save = loaded;
     ship_dealer_ui_mod.ensureShipHealthInitialized(&state.current_save.?);
+    campaign_mod.normalizeForEdition(&state.current_save.?, state.edition == .righteous_fire);
     state.player_credits = loaded.credits;
     const cap = if (loaded.cargo_capacity > 0) loaded.cargo_capacity else state.edition.startingCargoCapacity();
     var hold = tractor_cargo_mod.CargoHold.init(cap);
@@ -1175,6 +1185,10 @@ fn applyLoadedSave(state: *GameState, loaded: save_game_mod.SaveGameData) void {
     }
     state.player_cargo = hold;
     state.active_mission_count = 0;
+    state.pending_plot_mission = false;
+    state.base_status_timer = 0;
+    state.base_status_len = 0;
+    restoreActivePlotMissionFromSave(state);
 
     // Transition cleanly to landed state
     if (state.state_machine.state == .title) {
@@ -1355,6 +1369,12 @@ fn updateSaveLoad(state: *GameState) void {
         "Unknown";
     const ship_id: u16 = if (state.current_save) |sv| sv.current_ship_id else state.edition.startingShipId();
 
+    var hint_buf: [96]u8 = undefined;
+    const campaign_hint: []const u8 = if (state.current_save) |*sv|
+        campaign_mod.formatPdaHint(&hint_buf, sv, state.edition == .righteous_fire)
+    else
+        "";
+
     const ctx = save_load_ui_mod.RenderContext{
         .pilot_name = if (state.current_save) |*sv| sv.getPlayerName() else "",
         .pilot_callsign = if (state.current_save) |*sv| sv.getPlayerCallsign() else "",
@@ -1365,6 +1385,7 @@ fn updateSaveLoad(state: *GameState) void {
         .cargo = &state.player_cargo,
         .active_missions = state.active_missions[0..state.active_mission_count],
         .base_registry = if (state.base_registry) |*reg| reg else null,
+        .campaign_hint = campaign_hint,
     };
 
     const font_ptr: ?*const text_mod.Font = if (state.quine_font) |*f| f else if (state.title_font) |*f| f else null;
@@ -1703,14 +1724,71 @@ fn activeCombatMissionInfo(state: *const GameState) struct { active: bool, enemy
     return .{ .active = false, .enemy = "" };
 }
 
-/// Pay out rewards for any newly completed missions and remove them from `state.active_missions`.
+fn setBaseStatus(state: *GameState, msg: []const u8) void {
+    const n = @min(msg.len, state.base_status_msg.len);
+    @memcpy(state.base_status_msg[0..n], msg[0..n]);
+    state.base_status_len = n;
+    state.base_status_timer = 240; // ~4 seconds at 60 FPS
+}
+
+fn insertPlotMissionOffer(state: *GameState, offer: mission_computer_ui_mod.MissionOffer) void {
+    // Replace any existing plot mission slot first to avoid duplicates
+    for (state.active_missions[0..state.active_mission_count]) |*m| {
+        if (m.is_plot) {
+            m.* = offer;
+            return;
+        }
+    }
+    if (state.active_mission_count < mission_computer_ui_mod.MAX_ACTIVE_MISSIONS) {
+        state.active_missions[state.active_mission_count] = offer;
+        state.active_mission_count += 1;
+    } else {
+        // Reserve the final slot for the main storyline mission
+        state.active_missions[mission_computer_ui_mod.MAX_ACTIVE_MISSIONS - 1] = offer;
+    }
+}
+
+fn restoreActivePlotMissionFromSave(state: *GameState) void {
+    const save = if (state.current_save) |*sv| sv else return;
+    const is_rf = state.edition == .righteous_fire;
+    if (!campaign_mod.isMissionActive(save)) return;
+    const ch = campaign_mod.currentChapter(save, is_rf) orelse return;
+    const offer = campaign_mod.buildPlotMissionOffer(state.allocator, &state.tre_index, state.tre_data, ch);
+    insertPlotMissionOffer(state, offer);
+}
+
+fn activateCurrentPlotMission(state: *GameState) void {
+    const save = ensureCurrentSave(state);
+    const is_rf = state.edition == .righteous_fire;
+    const ch = campaign_mod.currentChapter(save, is_rf) orelse return;
+    const offer = campaign_mod.buildPlotMissionOffer(state.allocator, &state.tre_index, state.tre_data, ch);
+    insertPlotMissionOffer(state, offer);
+    campaign_mod.markMissionActive(save);
+    playSfx(state, .comm_beep);
+    var msg_buf: [64]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, "ACCEPTED: {s}", .{offer.titleSlice()}) catch offer.titleSlice();
+    setBaseStatus(state, msg);
+    performAutoSaveNow(state);
+    std.debug.print("Plot mission accepted: {s} ({s}) -> {s}\n", .{
+        ch.iff_name,
+        offer.titleSlice(),
+        offer.targetSystemSlice(),
+    });
+}
+
+/// Pay out rewards for any newly completed missions, advance campaign plot chapters,
+/// and remove completed entries from `state.active_missions`.
 fn processCompletedMissions(state: *GameState, sf_opt: ?*space_flight_mod.SpaceFlight) void {
     var total_paid: i32 = 0;
+    var completed_any = false;
+    var completed_plot = false;
     var write_idx: usize = 0;
     for (0..state.active_mission_count) |i| {
         const m = state.active_missions[i];
         if (m.completed) {
+            completed_any = true;
             total_paid +|= m.reward;
+            if (m.is_plot) completed_plot = true;
         } else {
             state.active_missions[write_idx] = m;
             write_idx += 1;
@@ -1718,19 +1796,50 @@ fn processCompletedMissions(state: *GameState, sf_opt: ?*space_flight_mod.SpaceF
     }
     state.active_mission_count = write_idx;
 
+    if (!completed_any) return;
+
+    const save = ensureCurrentSave(state);
     if (total_paid > 0) {
-        const save = ensureCurrentSave(state);
         state.player_credits +|= total_paid;
         save.credits = state.player_credits;
-        var buf: [48]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "MISSION COMPLETE! +{d} CR", .{total_paid}) catch "MISSION COMPLETE!";
-        if (sf_opt) |sf| sf.setStatus(msg);
-        playSfx(state, .comm_beep);
-        if (state.game_audio) |*ga| {
-            ga.playVictoryFanfare(&state.tre_index, state.tre_data);
-        }
-        std.debug.print("{s} (credits={d})\n", .{ msg, state.player_credits });
     }
+
+    var msg_buf: [64]u8 = undefined;
+    var msg: []const u8 = if (total_paid > 0)
+        std.fmt.bufPrint(&msg_buf, "MISSION COMPLETE! +{d} CR", .{total_paid}) catch "MISSION COMPLETE!"
+    else
+        "MISSION COMPLETE!";
+
+    if (completed_plot) {
+        const is_rf = state.edition == .righteous_fire;
+        if (campaign_mod.completeCurrentChapter(save, is_rf)) |outcome| {
+            var banner_buf: [64]u8 = undefined;
+            const banner = campaign_mod.formatCompletionBanner(&banner_buf, outcome);
+            msg = if (total_paid > 0)
+                std.fmt.bufPrint(&msg_buf, "{s} (+{d} CR)", .{ banner, total_paid }) catch banner
+            else
+                std.fmt.bufPrint(&msg_buf, "{s}", .{banner}) catch "PLOT COMPLETE!";
+
+            // Immediately refresh live ship weapons if a Steltek Gun milestone was awarded in space
+            if (outcome.granted_equipment_id != null) {
+                if (sf_opt) |sf| {
+                    const wptr: ?*const weapons_mod.WeaponData = if (state.weapon_data) |*wd| wd else null;
+                    sf.combat.loadout = space_combat_mod.WeaponLoadout.fromSave(save, wptr);
+                }
+            }
+        }
+    }
+
+    if (sf_opt) |sf| {
+        sf.setStatus(msg);
+    } else {
+        setBaseStatus(state, msg);
+    }
+    playSfx(state, .comm_beep);
+    if (state.game_audio) |*ga| {
+        ga.playVictoryFanfare(&state.tre_index, state.tre_data);
+    }
+    std.debug.print("{s} (credits={d})\n", .{ msg, state.player_credits });
 }
 
 /// Load `SECTORS.IFF` nav points for `system_id` into `sf`, positioning the ship at `anchor`.
@@ -2393,6 +2502,26 @@ fn updateLanded(state: *GameState) void {
         }
     }
 
+    // Render transient base notification banner (e.g. plot mission accepted / completed)
+    if (state.base_status_timer > 0) {
+        state.base_status_timer -= 1;
+        if (state.base_status_len > 0) {
+            const msg = state.base_status_msg[0..state.base_status_len];
+            const banner_font: ?*const text_mod.Font = if (state.conv_font) |*f| f else if (state.hud_font) |*f| f else null;
+            if (banner_font) |bf| {
+                const dark = options_scene_mod.findDarkestColor(&state.palette);
+                const bright = options_scene_mod.findBrightestColor(&state.palette);
+                const tw = bf.measureText(msg);
+                const bar_w: u16 = @min(@as(u16, 312), tw + 12);
+                const bar_x: u16 = (framebuffer_mod.WIDTH - bar_w) / 2;
+                state.fb.fillRect(bar_x, 4, bar_w, 13, dark);
+                state.fb.fillRect(bar_x, 4, bar_w, 1, bright);
+                state.fb.fillRect(bar_x, 16, bar_w, 1, bright);
+                _ = bf.drawTextColored(&state.fb, bar_x + 6, 7, msg, bright);
+            }
+        }
+    }
+
     // Draw in-game crosshair cursor (PNT.SHP) when mouse is over the 320x200 viewport
     if (fb_pos.x >= 0 and fb_pos.x < framebuffer_mod.WIDTH and fb_pos.y >= 0 and fb_pos.y < framebuffer_mod.HEIGHT) {
         const maybe_cursor = if (hovered != null) state.cursor_hover orelse state.cursor_idle else state.cursor_idle orelse state.cursor_hover;
@@ -2503,6 +2632,7 @@ fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
         cv.deinit();
         state.active_conversation = null;
     }
+    state.pending_plot_mission = false;
 
     state.conversation_count +%= 1;
 
@@ -2521,8 +2651,8 @@ fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
 
     const script_stem: []const u8 = blk: {
         // Guild NPCs (Scene 59 Mercenaries' Guild Receptionist, Scene 61 Merchants' Guild Master)
-        if (region.sprite_id == 223) {
-            const scene_id = state.state_machine.current_scene orelse 0;
+        const scene_id = state.state_machine.current_scene orelse 0;
+        if (region.sprite_id == 223 and (scene_id == 59 or scene_id == 61)) {
             const variant = state.conversation_count % 3;
             if (scene_id == 59) {
                 fallback_speaker = "Mercenaries' Guild";
@@ -2535,7 +2665,7 @@ fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
             }
         }
 
-        // Named bar fixers (matched by sprite ID / OPTIONS.IFF LABL)
+        // Named bar / office fixers (matched against active campaign chapter first)
         if (region.sprite_id != 216) {
             if (region.label.len > 8 and std.ascii.startsWithIgnoreCase(region.label, "Talk to ")) {
                 fallback_speaker = region.label[8..];
@@ -2543,6 +2673,13 @@ fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
                 fallback_speaker = region.label;
             } else {
                 fallback_speaker = "Patron";
+            }
+
+            const save = ensureCurrentSave(state);
+            const is_rf = state.edition == .righteous_fire;
+            if (campaign_mod.resolveActiveFixerScript(save, is_rf, &state.tre_index, region.label)) |choice| {
+                state.pending_plot_mission = choice.offers_plot_mission;
+                break :blk choice.stem;
             }
 
             if (conversation_scene_mod.resolveBarFixerScript(&state.tre_index, region.label)) |cand| {
@@ -2578,6 +2715,7 @@ fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
         true,
     ) catch |err| {
         std.debug.print("Warning: failed to open conversation '{s}': {}\n", .{ script_stem, err });
+        state.pending_plot_mission = false;
         state.state_machine.transition(.landed) catch {};
         return;
     };
@@ -2590,6 +2728,10 @@ fn finishConversation(state: *GameState) void {
         cv.accepted_choice
     else
         false;
+    const accepted_plot = if (state.active_conversation) |*cv|
+        cv.didAcceptMissionOffer()
+    else
+        false;
 
     if (state.active_conversation) |*cv| {
         cv.deinit();
@@ -2598,8 +2740,14 @@ fn finishConversation(state: *GameState) void {
 
     const pending = state.pending_ship_purchase;
     state.pending_ship_purchase = null;
+    const offer_plot = state.pending_plot_mission;
+    state.pending_plot_mission = false;
 
     state.state_machine.transition(.landed) catch return;
+
+    if (offer_plot and accepted_plot) {
+        activateCurrentPlotMission(state);
+    }
 
     var completed_ship_purchase = false;
     if (accepted_ship) {
@@ -3013,6 +3161,10 @@ fn initGameState(
         .ship_dealer_ui = null,
         .active_conversation = null,
         .pending_ship_purchase = null,
+        .pending_plot_mission = false,
+        .base_status_msg = @splat(0),
+        .base_status_len = 0,
+        .base_status_timer = 0,
         .conversation_count = 0,
         .active_missions = undefined,
         .active_mission_count = 0,

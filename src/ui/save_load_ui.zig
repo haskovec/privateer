@@ -86,6 +86,7 @@ pub const RenderContext = struct {
     cargo: ?*const tractor_cargo.CargoHold = null,
     active_missions: []const mission_computer_ui.MissionOffer = &.{},
     base_registry: ?*const bases.BaseRegistry = null,
+    campaign_hint: []const u8 = "",
 };
 
 /// Map a numeric ship ID to its display name.
@@ -454,7 +455,7 @@ pub const SaveLoadUI = struct {
             switch (self.mode) {
                 .load => self.renderSlotList(fb, f, border_idx, true, ctx.base_registry),
                 .save => self.renderSlotList(fb, f, border_idx, false, ctx.base_registry),
-                .missions => self.renderMissions(fb, f, ctx.active_missions),
+                .missions => self.renderMissions(fb, f, ctx.active_missions, ctx.campaign_hint),
                 .fin => self.renderFinancial(fb, f, ctx),
                 .man => self.renderManifest(fb, f, ctx.cargo),
             }
@@ -521,37 +522,14 @@ pub const SaveLoadUI = struct {
         }
     }
 
-    fn renderMissions(
-        self: *const SaveLoadUI,
-        fb: *framebuffer_mod.Framebuffer,
+    fn renderWrapped(
         f: *const text_mod.Font,
-        active_missions: []const mission_computer_ui.MissionOffer,
-    ) void {
-        drawTrimmed(f, fb, LCD.x, LCD.header_y, "=== MISSIONS ===");
-        if (active_missions.len == 0) {
-            drawTrimmed(f, fb, LCD.x, LCD.list_y + 10, "No active missions.");
-            drawTrimmed(f, fb, LCD.x, LCD.list_y + 24, "Visit a base Mission");
-            drawTrimmed(f, fb, LCD.x, LCD.list_y + 34, "Computer to accept");
-            drawTrimmed(f, fb, LCD.x, LCD.list_y + 44, "new contracts.");
-            return;
-        }
-
-        const idx = self.mission_idx % active_missions.len;
-        const m = &active_missions[idx];
-        var buf: [48]u8 = undefined;
-
-        const hdr = std.fmt.bufPrint(&buf, "Contract {d} of {d}", .{ idx + 1, active_missions.len }) catch "Contract";
-        drawTrimmed(f, fb, LCD.x, LCD.sub_y, hdr);
-
-        drawTrimmed(f, fb, LCD.x, LCD.list_y + 2, m.titleSlice());
-
-        const pay = std.fmt.bufPrint(&buf, "Pay: {d} cr", .{m.reward}) catch "Pay: -";
-        drawTrimmed(f, fb, LCD.x, LCD.list_y + 14, pay);
-
-        // Word-wrap briefing text cleanly inside the olive LCD
-        const desc = m.briefingSlice();
+        fb: *framebuffer_mod.Framebuffer,
+        start_y: u16,
+        desc: []const u8,
+    ) u16 {
         var pos: usize = 0;
-        var line_y: u16 = LCD.list_y + 28;
+        var line_y: u16 = start_y;
         while (pos < desc.len and line_y + 8 < LCD.status_y) {
             while (pos < desc.len and (desc[pos] == ' ' or desc[pos] == '\n' or desc[pos] == '\r')) pos += 1;
             if (pos >= desc.len) break;
@@ -569,6 +547,54 @@ pub const SaveLoadUI = struct {
             pos += take;
             line_y += 10;
         }
+        return line_y;
+    }
+
+    fn renderMissions(
+        self: *const SaveLoadUI,
+        fb: *framebuffer_mod.Framebuffer,
+        f: *const text_mod.Font,
+        active_missions: []const mission_computer_ui.MissionOffer,
+        campaign_hint: []const u8,
+    ) void {
+        drawTrimmed(f, fb, LCD.x, LCD.header_y, "=== MISSIONS ===");
+        if (active_missions.len == 0) {
+            if (campaign_hint.len > 0) {
+                drawTrimmed(f, fb, LCD.x, LCD.sub_y, "Campaign Log:");
+                const next_y = renderWrapped(f, fb, LCD.list_y + 2, campaign_hint);
+                if (next_y + 20 < LCD.status_y) {
+                    drawTrimmed(f, fb, LCD.x, next_y + 6, "Or visit a Mission");
+                    drawTrimmed(f, fb, LCD.x, next_y + 16, "Computer for work.");
+                }
+            } else {
+                drawTrimmed(f, fb, LCD.x, LCD.list_y + 10, "No active missions.");
+                drawTrimmed(f, fb, LCD.x, LCD.list_y + 24, "Visit a base Mission");
+                drawTrimmed(f, fb, LCD.x, LCD.list_y + 34, "Computer to accept");
+                drawTrimmed(f, fb, LCD.x, LCD.list_y + 44, "new contracts.");
+            }
+            return;
+        }
+
+        const idx = self.mission_idx % active_missions.len;
+        const m = &active_missions[idx];
+        var buf: [48]u8 = undefined;
+
+        const hdr = if (m.is_plot)
+            std.fmt.bufPrint(&buf, "[PLOT] {d} of {d}", .{ idx + 1, active_missions.len }) catch "[PLOT]"
+        else
+            std.fmt.bufPrint(&buf, "Contract {d} of {d}", .{ idx + 1, active_missions.len }) catch "Contract";
+        drawTrimmed(f, fb, LCD.x, LCD.sub_y, hdr);
+
+        drawTrimmed(f, fb, LCD.x, LCD.list_y + 2, m.titleSlice());
+
+        const pay = if (m.reward > 0)
+            std.fmt.bufPrint(&buf, "Pay:{d}cr ({d}/{d})", .{ m.reward, m.progress, @max(@as(u8, 1), m.required_count) }) catch "Pay: -"
+        else
+            std.fmt.bufPrint(&buf, "Story ({d}/{d})", .{ m.progress, @max(@as(u8, 1), m.required_count) }) catch "Story";
+        drawTrimmed(f, fb, LCD.x, LCD.list_y + 14, pay);
+
+        // Word-wrap briefing text cleanly inside the olive LCD
+        _ = renderWrapped(f, fb, LCD.list_y + 28, m.briefingSlice());
     }
 
     fn renderFinancial(

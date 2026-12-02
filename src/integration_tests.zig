@@ -4838,3 +4838,107 @@ test "integration: SpaceSpriteBank decodes all 6 APPEARNC 37-angle BM3D ships, 1
     // Real 3D Dralthi sprite + BIGEXPL explosion + Target VDU TARG sprite light thousands of pixels
     try std.testing.expect(lit_pixels > 1000);
 }
+
+test "integration: Campaign plot chapters (Original S0-S7 & RF S8-S14) parse real IFF briefings and PFC scripts" {
+    const campaign = @import("missions/campaign.zig");
+    const save_game = @import("persistence/save_game.zig");
+    const space_combat = @import("combat/space_combat.zig");
+    const allocator = std.testing.allocator;
+
+    const iso_data = try loadGameDat(allocator) orelse return;
+    defer allocator.free(iso_data);
+
+    const pvd = try iso9660.readPvd(iso_data);
+    const priv_info = try iso9660.findFile(allocator, iso_data, pvd, "PRIV.TRE");
+    const priv_tre = try iso9660.readFileData(iso_data, priv_info.lba, priv_info.size);
+    var tre_index = try tre.TreIndex.build(allocator, priv_tre);
+    defer tre_index.deinit();
+
+    // 1. Verify all 23 Original Privateer chapters against real PRIV.TRE assets
+    var save = save_game.SaveGameData{};
+    campaign.initForEdition(&save, false);
+
+    for (campaign.ORIGINAL_CHAPTERS) |ch| {
+        try std.testing.expectEqual(ch.series, save.plot_series);
+        try std.testing.expectEqual(ch.mission, save.plot_mission);
+
+        // Real MISSIONS/S*.IFF file must exist and produce a populated plot MissionOffer
+        try std.testing.expect(tre_index.findEntry(ch.iff_name) != null);
+        var offer = campaign.buildPlotMissionOffer(allocator, &tre_index, priv_tre, ch);
+        try std.testing.expect(offer.is_plot);
+        try std.testing.expect(offer.briefingSlice().len > 20);
+        try std.testing.expect(offer.targetSystemSlice().len > 0);
+
+        // Active fixer script must resolve cleanly to the chapter's briefing PFC in PRIV.TRE
+        const resolved = campaign.resolveActiveFixerScript(&save, false, &tre_index, ch.fixer_label_keyword) orelse return error.MissingFixerScript;
+        try std.testing.expectEqualStrings(ch.briefing_pfc, resolved.stem);
+        try std.testing.expect(resolved.offers_plot_mission);
+
+        // Accepting switches fixer script to reminder (and never re-offers duplicate)
+        campaign.markMissionActive(&save);
+        const reminder = campaign.resolveActiveFixerScript(&save, false, &tre_index, ch.fixer_label_keyword) orelse return error.MissingReminderScript;
+        try std.testing.expect(!reminder.offers_plot_mission);
+
+        // Simulate completing the chapter's live objective
+        switch (offer.kind) {
+            .cargo => try std.testing.expect(offer.recordBaseLanding(offer.targetBaseSlice())),
+            .patrol => {
+                var nav: u8 = 1;
+                while (!offer.completed and nav <= 8) : (nav += 1) {
+                    _ = offer.recordNavVisit(offer.targetSystemSlice(), nav);
+                }
+                try std.testing.expect(offer.completed);
+            },
+            .attack, .bounty => {
+                var k: u8 = 0;
+                while (!offer.completed and k < 8) : (k += 1) {
+                    _ = offer.recordHostileKill(offer.targetSystemSlice());
+                }
+                try std.testing.expect(offer.completed);
+            },
+        }
+
+        const outcome = campaign.completeCurrentChapter(&save, false) orelse return error.AdvanceFailed;
+        try std.testing.expectEqualStrings(ch.iff_name, outcome.completed_chapter.iff_name);
+    }
+
+    try std.testing.expect(save.plot_completed);
+    // Steltek Gun (0x09) awarded in S5MD must load into live SpaceCombat WeaponLoadout
+    const loadout = space_combat.WeaponLoadout.fromSave(&save, null);
+    try std.testing.expectEqual(@as(usize, 1), loadout.gun_count);
+    try std.testing.expectEqual(@as(u8, 0x09), loadout.guns[0].item_id);
+    try std.testing.expectEqualStrings("Steltek", loadout.guns[0].name);
+
+    // 2. Verify all 26 Righteous Fire chapters against real RF.TRE if GAME.bin is present
+    if (app_config.readFileAuto(std.testing.io, allocator, "GAME.bin")) |rf_iso| {
+        defer allocator.free(rf_iso);
+        const rf_pvd = try iso9660.readPvd(rf_iso);
+        if (iso9660.findFile(allocator, rf_iso, rf_pvd, "RF.TRE")) |rf_info| {
+            const rf_tre = try iso9660.readFileData(rf_iso, rf_info.lba, rf_info.size);
+            var rf_index = try tre.TreIndex.build(allocator, rf_tre);
+            defer rf_index.deinit();
+
+            var rf_save = save_game.SaveGameData{};
+            campaign.initForEdition(&rf_save, true);
+
+            for (campaign.RF_CHAPTERS) |ch| {
+                try std.testing.expect(rf_index.findEntry(ch.iff_name) != null);
+                const offer = campaign.buildPlotMissionOffer(allocator, &rf_index, rf_tre, ch);
+                try std.testing.expect(offer.is_plot);
+                try std.testing.expect(offer.briefingSlice().len > 15);
+
+                const resolved = campaign.resolveActiveFixerScript(&rf_save, true, &rf_index, ch.fixer_label_keyword) orelse return error.MissingRfFixerScript;
+                try std.testing.expectEqualStrings(ch.briefing_pfc, resolved.stem);
+                try std.testing.expect(resolved.offers_plot_mission);
+
+                campaign.markMissionActive(&rf_save);
+                _ = campaign.completeCurrentChapter(&rf_save, true) orelse return error.RfAdvanceFailed;
+            }
+            try std.testing.expect(rf_save.plot_completed);
+            const rf_loadout = space_combat.WeaponLoadout.fromSave(&rf_save, null);
+            try std.testing.expectEqual(@as(usize, 1), rf_loadout.gun_count);
+            try std.testing.expectEqual(@as(u8, 0x0A), rf_loadout.guns[0].item_id);
+            try std.testing.expectEqualStrings("Steltek+", rf_loadout.guns[0].name);
+        } else |_| {}
+    } else |_| {}
+}

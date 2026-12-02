@@ -75,6 +75,8 @@ pub fn gunSpecForItem(item_id: u8, weapon_data: ?*const weapons_mod.WeaponData) 
         0x06 => .{ .item_id = 0x06, .name = "Ionic Pulse", .damage = 46, .speed = 980.0, .energy_cost = 14.0, .refire_delay = 0.32, .color = .cyan },
         0x07 => .{ .item_id = 0x07, .name = "Plasma", .damage = 58, .speed = 850.0, .energy_cost = 18.0, .refire_delay = 0.36, .color = .orange },
         0x08 => .{ .item_id = 0x08, .name = "Fusion", .damage = 72, .speed = 920.0, .energy_cost = 20.0, .refire_delay = 0.38, .color = .white },
+        0x09 => .{ .item_id = 0x09, .name = "Steltek", .damage = 85, .speed = 1150.0, .energy_cost = 16.0, .refire_delay = 0.24, .color = .cyan },
+        0x0A => .{ .item_id = 0x0A, .name = "Steltek+", .damage = 115, .speed = 1250.0, .energy_cost = 18.0, .refire_delay = 0.22, .color = .white },
         else => .{ .item_id = 0x00, .name = "Laser", .damage = 12, .speed = 900.0, .energy_cost = 4.0, .refire_delay = 0.22, .color = .green },
     };
 
@@ -136,7 +138,7 @@ pub const WeaponLoadout = struct {
         var lo = WeaponLoadout{};
         const eq_count = @min(@as(usize, save.equipment_count), save_game.MAX_EQUIPMENT);
         for (save.equipment_ids[0..eq_count]) |raw_id| {
-            if (raw_id <= 0x08) {
+            if (raw_id <= 0x0A) {
                 if (lo.gun_count < MAX_GUNS) {
                     lo.guns[lo.gun_count] = gunSpecForItem(@intCast(raw_id), weapon_data);
                     lo.gun_count += 1;
