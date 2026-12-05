@@ -372,7 +372,24 @@ pub const GameAudio = struct {
         self.applyVolumes();
     }
 
-    /// Toggle music mute (`M` key). Returns the new muted state.
+    /// Update music and SFX volume sliders (`0.0..1.0`, from Options screen / `privateer.json`).
+    pub fn setVolumes(self: *GameAudio, sfx_volume: f32, music_volume: f32) void {
+        self.sfx_volume = std.math.clamp(sfx_volume, 0.0, 1.0);
+        self.music_volume = std.math.clamp(music_volume, 0.0, 1.0);
+        self.applyVolumes();
+    }
+
+    /// Toggle both music and sound effects mute (`Shift+S` classic 1993 Toggle Sound).
+    /// Returns true if audio is now muted.
+    pub fn toggleAllMute(self: *GameAudio) bool {
+        const mute = !(self.music_muted and self.sfx_muted);
+        self.music_muted = mute;
+        self.sfx_muted = mute;
+        self.applyVolumes();
+        return mute;
+    }
+
+    /// Toggle music mute (`M` key while landed / `Ctrl+M` in space). Returns the new muted state.
     pub fn toggleMusicMute(self: *GameAudio) bool {
         self.music_muted = !self.music_muted;
         self.applyVolumes();

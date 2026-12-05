@@ -104,8 +104,23 @@ pub const Window = struct {
 
     /// Toggle between windowed and fullscreen mode.
     pub fn toggleFullscreen(self: *Window) void {
-        self.fullscreen = !self.fullscreen;
+        self.setFullscreen(!self.fullscreen);
+    }
+
+    /// Explicitly enable or disable fullscreen mode.
+    pub fn setFullscreen(self: *Window, enabled: bool) void {
+        if (self.fullscreen == enabled) return;
+        self.fullscreen = enabled;
         _ = c.SDL_SetWindowFullscreen(self.sdl_window, self.fullscreen);
+    }
+
+    /// Resize the window (effective when not in fullscreen).
+    pub fn setSize(self: *Window, width: c_int, height: c_int) void {
+        self.width = width;
+        self.height = height;
+        if (!self.fullscreen) {
+            _ = c.SDL_SetWindowSize(self.sdl_window, width, height);
+        }
     }
 
     /// Process all pending SDL events. Returns false if quit was requested.

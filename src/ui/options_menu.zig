@@ -5,9 +5,14 @@
 
 const std = @import("std");
 const framebuffer_mod = @import("../render/framebuffer.zig");
+const pal = @import("../formats/pal.zig");
+const sprite_mod = @import("../formats/sprite.zig");
+const text_mod = @import("../render/text.zig");
+const options_scene = @import("../game/options_scene.zig");
 const settings_mod = @import("../settings.zig");
 const viewport = @import("../render/viewport.zig");
 const upscale_mod = @import("../render/upscale.zig");
+const sdl_raw = @import("../sdl.zig").raw;
 
 /// Color palette indices used in the options menu.
 const COLOR = struct {
@@ -169,6 +174,149 @@ pub const OptionsMenu = struct {
         };
     }
 
+    /// Process a keyboard press (Up/Down navigate, Left/Right adjust, Enter/Space activate, Esc cancel).
+    pub fn handleKey(self: *OptionsMenu, key: u32) ClickResult {
+        if (key == sdl_raw.SDLK_ESCAPE) return .cancel;
+        if (key == sdl_raw.SDLK_UP or key == sdl_raw.SDLK_W) {
+            self.moveUp();
+            return .none;
+        }
+        if (key == sdl_raw.SDLK_DOWN or key == sdl_raw.SDLK_S) {
+            self.moveDown();
+            return .none;
+        }
+        if (key == sdl_raw.SDLK_LEFT or key == sdl_raw.SDLK_A) {
+            if (self.selected == .cancel) {
+                self.selected = .accept;
+            } else {
+                self.adjustLeft();
+            }
+            return .none;
+        }
+        if (key == sdl_raw.SDLK_RIGHT or key == sdl_raw.SDLK_D) {
+            if (self.selected == .accept) {
+                self.selected = .cancel;
+            } else {
+                self.adjustRight();
+            }
+            return .none;
+        }
+        if (key == sdl_raw.SDLK_RETURN or key == sdl_raw.SDLK_KP_ENTER or key == sdl_raw.SDLK_SPACE) {
+            if (self.selected == .accept) return .accept;
+            if (self.selected == .cancel) return .cancel;
+            if (self.selected == .fullscreen or self.selected == .viewport_mode or self.selected == .scale_factor) {
+                self.adjustRight();
+            } else {
+                self.moveDown();
+            }
+            return .none;
+        }
+        return .none;
+    }
+
+    /// True if framebuffer coordinates hover over an interactive row or Accept/Cancel button.
+    pub fn isHoveringInteractive(x: i16, y: i16) bool {
+        if (y >= LAYOUT.button_y and y < LAYOUT.button_y + 18) {
+            if ((x >= LAYOUT.accept_x and x < LAYOUT.accept_x + 56) or
+                (x >= LAYOUT.cancel_x and x < LAYOUT.cancel_x + 56))
+            {
+                return true;
+            }
+        }
+        if (x >= LAYOUT.label_x and x < LAYOUT.border_x + LAYOUT.border_w - 10) {
+            if (y >= LAYOUT.first_item_y and y < LAYOUT.first_item_y + 5 * LAYOUT.item_height) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Render the interactive Options Menu with authentic palette matching, SHP font text,
+    /// volume bars, and crosshair cursor.
+    pub fn renderWithFont(
+        self: *const OptionsMenu,
+        fb: *framebuffer_mod.Framebuffer,
+        palette: *const pal.Palette,
+        font: ?*const text_mod.Font,
+        cursor: ?sprite_mod.Sprite,
+        mx: i16,
+        my: i16,
+    ) void {
+        const bg_col = options_scene.findDarkestColor(palette);
+        const border_col = findColorNear(palette, 95, 115, 145);
+        const title_col = findColorNear(palette, 240, 210, 65);
+        const text_col = options_scene.findBrightestColor(palette);
+        const val_col = findColorNear(palette, 70, 225, 110);
+        const sel_col = findColorNear(palette, 24, 52, 96);
+        const dim_col = findColorNear(palette, 55, 65, 80);
+
+        fb.clear(bg_col);
+        drawRect(fb, LAYOUT.border_x, LAYOUT.border_y, LAYOUT.border_w, LAYOUT.border_h, border_col);
+        drawRect(fb, LAYOUT.border_x + 2, LAYOUT.border_y + 2, LAYOUT.border_w - 4, LAYOUT.border_h - 4, dim_col);
+
+        if (font) |f| {
+            const title = "PRIVATEER OPTIONS";
+            const tw = f.measureText(title);
+            const tx: u16 = if (tw < 320) (320 - tw) / 2 else 16;
+            _ = f.drawTextColored(fb, tx, LAYOUT.title_y, title, title_col);
+            _ = f.drawTextColored(fb, 28, 25, "Arrows/Click:Adjust  Enter:OK  Esc:Cancel", border_col);
+        }
+
+        const items = [_]MenuItem{ .scale_factor, .fullscreen, .viewport_mode, .sfx_volume, .music_volume };
+        for (items) |item| {
+            const y = itemY(item);
+            const is_sel = self.selected == item;
+            if (is_sel) {
+                fillRect(fb, LAYOUT.label_x - 6, y - 1, LAYOUT.border_w - 32, LAYOUT.item_height - 2, sel_col);
+                drawRect(fb, LAYOUT.label_x - 6, y - 1, LAYOUT.border_w - 32, LAYOUT.item_height - 2, border_col);
+            }
+
+            if (font) |f| {
+                _ = f.drawTextColored(fb, LAYOUT.label_x, y + 5, MenuItemLabel(item), if (is_sel) title_col else text_col);
+            }
+
+            if (item == .sfx_volume or item == .music_volume) {
+                const vol = if (item == .sfx_volume) self.editing.sfx_volume else self.editing.music_volume;
+                const bar_w: u16 = 70;
+                const filled: u16 = @intFromFloat(@round(std.math.clamp(vol, 0.0, 1.0) * @as(f32, @floatFromInt(bar_w))));
+                fillRect(fb, LAYOUT.value_x - 16, y + 7, bar_w, 5, dim_col);
+                if (filled > 0) fillRect(fb, LAYOUT.value_x - 16, y + 7, filled, 5, val_col);
+                if (font) |f| {
+                    var pbuf: [12]u8 = undefined;
+                    const pct: u32 = @intFromFloat(@round(std.math.clamp(vol, 0.0, 1.0) * 100.0));
+                    const pstr = std.fmt.bufPrint(&pbuf, "{d}%", .{pct}) catch "";
+                    _ = f.drawTextColored(fb, LAYOUT.value_x + 58, y + 5, pstr, val_col);
+                }
+            } else if (font) |f| {
+                var vbuf: [32]u8 = undefined;
+                const vstr = std.fmt.bufPrint(&vbuf, "< {s} >", .{self.valueString(item)}) catch self.valueString(item);
+                _ = f.drawTextColored(fb, LAYOUT.value_x - 16, y + 5, vstr, val_col);
+            }
+        }
+
+        // Accept / Cancel buttons
+        const accept_sel = self.selected == .accept;
+        const cancel_sel = self.selected == .cancel;
+        fillRect(fb, LAYOUT.accept_x - 4, LAYOUT.button_y - 1, 60, 17, if (accept_sel) sel_col else dim_col);
+        drawRect(fb, LAYOUT.accept_x - 4, LAYOUT.button_y - 1, 60, 17, if (accept_sel) title_col else border_col);
+        fillRect(fb, LAYOUT.cancel_x - 4, LAYOUT.button_y - 1, 60, 17, if (cancel_sel) sel_col else dim_col);
+        drawRect(fb, LAYOUT.cancel_x - 4, LAYOUT.button_y - 1, 60, 17, if (cancel_sel) title_col else border_col);
+        if (font) |f| {
+            _ = f.drawTextColored(fb, LAYOUT.accept_x + 4, LAYOUT.button_y + 4, "ACCEPT", if (accept_sel) title_col else text_col);
+            _ = f.drawTextColored(fb, LAYOUT.cancel_x + 4, LAYOUT.button_y + 4, "CANCEL", if (cancel_sel) title_col else text_col);
+        }
+
+        if (mx >= 0 and mx < framebuffer_mod.WIDTH and my >= 0 and my < framebuffer_mod.HEIGHT) {
+            if (cursor) |c| {
+                options_scene.renderCrosshair(fb, c, palette, mx, my);
+            }
+        }
+    }
+
+    fn MenuItemLabel(item: MenuItem) []const u8 {
+        return OptionsMenu.labelString(item);
+    }
+
     /// Process a mouse click at framebuffer coordinates (x, y).
     /// Returns the result of the click action.
     pub fn handleClick(self: *OptionsMenu, x: u16, y: u16) ClickResult {
@@ -306,6 +454,22 @@ fn fillRect(fb: *framebuffer_mod.Framebuffer, x: u16, y: u16, w: u16, h: u16, co
             fb.setPixel(x + i, y + j, color);
         }
     }
+}
+
+fn findColorNear(palette: *const pal.Palette, r: u8, g: u8, b: u8) u8 {
+    var best: u8 = 0;
+    var best_dist: u32 = std.math.maxInt(u32);
+    for (palette.colors, 0..) |c, i| {
+        const dr: i32 = @as(i32, c.r) - @as(i32, r);
+        const dg: i32 = @as(i32, c.g) - @as(i32, g);
+        const db: i32 = @as(i32, c.b) - @as(i32, b);
+        const d: u32 = @intCast(dr * dr + dg * dg + db * db);
+        if (d < best_dist) {
+            best_dist = d;
+            best = @intCast(i);
+        }
+    }
+    return best;
 }
 
 // --- Tests ---

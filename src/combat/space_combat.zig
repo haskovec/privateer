@@ -277,6 +277,8 @@ pub const CombatEngine = struct {
     faction_hostile: [reputation_mod.FACTION_COUNT]bool = .{ false, false, false, true, true, true },
 
     selected_target: ?usize = null,
+    /// Shield power allocation level (`0` = OFF, `1` = 25%, `2` = 50%, `3` = 75%, `4` = 100%).
+    shield_level: u8 = 4,
     shield_regen_timer: f32 = 0.0,
     rng_state: u32 = 0xC0BA_7711,
 
@@ -323,6 +325,19 @@ pub const CombatEngine = struct {
         if (!self.tractor.installed) return "NO TRACTOR BEAM INSTALLED";
         self.tractor.toggle();
         return if (self.tractor.active) "TRACTOR BEAM: ACTIVE" else "TRACTOR BEAM: OFF";
+    }
+
+    /// Cycle shield power allocation (`S` key: 100% -> 75% -> 50% -> 25% -> OFF -> 100%).
+    /// Lowering shields diverts extra energy to gun capacitor regeneration.
+    pub fn cycleShieldLevel(self: *CombatEngine) []const u8 {
+        self.shield_level = if (self.shield_level == 0) 4 else self.shield_level - 1;
+        return switch (self.shield_level) {
+            4 => "SHIELDS: 100% (FULL)",
+            3 => "SHIELDS: 75% (+10% WPN)",
+            2 => "SHIELDS: 50% (+20% WPN)",
+            1 => "SHIELDS: 25% (+30% WPN)",
+            else => "SHIELDS: OFF (+40% WPN)",
+        };
     }
 
     fn nextRand(self: *CombatEngine) u32 {
@@ -684,18 +699,22 @@ pub const CombatEngine = struct {
     ) FrameSummary {
         var summary = FrameSummary{};
 
-        // 1. Cooldowns, capacitor recharge, and player shield recharge
+        // 1. Cooldowns, capacitor recharge (boosted when shields lowered), and player shield recharge
         if (self.loadout.gun_cooldown > 0.0) self.loadout.gun_cooldown = @max(0.0, self.loadout.gun_cooldown - dt);
         if (self.loadout.missile_cooldown > 0.0) self.loadout.missile_cooldown = @max(0.0, self.loadout.missile_cooldown - dt);
-        self.loadout.energy = @min(self.loadout.max_energy, self.loadout.energy + self.loadout.energy_regen * dt);
+        const wpn_boost: f32 = 1.0 + @as(f32, @floatFromInt(4 -| self.shield_level)) * 0.10;
+        self.loadout.energy = @min(self.loadout.max_energy, self.loadout.energy + self.loadout.energy_regen * wpn_boost * dt);
 
+        const shield_frac: f32 = @as(f32, @floatFromInt(@min(self.shield_level, 4))) * 0.25;
         if (self.shield_regen_timer > 0.0) {
             self.shield_regen_timer = @max(0.0, self.shield_regen_timer - dt);
-        } else {
-            for (0..4) |fi| {
-                if (player_health.shield[fi] < player_health.max_shield[fi]) {
-                    player_health.shield[fi] = @min(player_health.max_shield[fi], player_health.shield[fi] + SHIELD_REGEN_RATE * dt);
-                }
+        }
+        for (0..4) |fi| {
+            const target_cap = player_health.max_shield[fi] * shield_frac;
+            if (player_health.shield[fi] > target_cap) {
+                player_health.shield[fi] = @max(target_cap, player_health.shield[fi] - SHIELD_REGEN_RATE * 3.0 * dt);
+            } else if (self.shield_regen_timer <= 0.0 and player_health.shield[fi] < target_cap) {
+                player_health.shield[fi] = @min(target_cap, player_health.shield[fi] + SHIELD_REGEN_RATE * dt);
             }
         }
 

@@ -412,15 +412,39 @@ pub fn parseJson(allocator: std.mem.Allocator, json_str: []const u8) !Config {
 
 /// Serialize a Config to a JSON string.
 /// Caller owns the returned slice.
+fn writeJsonString(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try w.print("\\u{x:0>4}", .{c});
+                } else {
+                    try w.writeByte(c);
+                }
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
 pub fn toJson(allocator: std.mem.Allocator, cfg: Config) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;
 
-    try w.writeAll("{\n");
-    try w.print("  \"data_dir\": \"{s}\",\n", .{cfg.data_dir});
-    try w.print("  \"mod_dir\": \"{s}\",\n", .{cfg.mod_dir});
-    try w.print("  \"output_dir\": \"{s}\",\n", .{cfg.output_dir});
+    try w.writeAll("{\n  \"data_dir\": ");
+    try writeJsonString(w, cfg.data_dir);
+    try w.writeAll(",\n  \"mod_dir\": ");
+    try writeJsonString(w, cfg.mod_dir);
+    try w.writeAll(",\n  \"output_dir\": ");
+    try writeJsonString(w, cfg.output_dir);
+    try w.writeAll(",\n");
 
     // Graphics section
     try w.writeAll("  \"graphics\": {\n");
@@ -894,4 +918,25 @@ test "applyArgs supports --edition and --rf flags" {
     const priv_args = [_][]const u8{ "--edition", "privateer" };
     try applyArgs(&cfg, &priv_args);
     try testing.expectEqual(@as(?GameEdition, .privateer), cfg.edition);
+}
+
+test "toJson properly escapes Windows backslashes and quotes in paths" {
+    const allocator = testing.allocator;
+    const cfg = Config{
+        .data_dir = "C:\\Program Files\\EA Games\\Wing Commander \"Privateer\"\\DATA",
+        .mod_dir = "D:\\mods\\my_mod",
+        .output_dir = "Z:\\work\\privateer\\output",
+        .settings = Settings.defaults(),
+        .allocator = allocator,
+    };
+
+    const json = try toJson(allocator, cfg);
+    defer allocator.free(json);
+
+    var restored = try parseJson(allocator, json);
+    defer restored.deinit();
+
+    try testing.expectEqualStrings(cfg.data_dir, restored.data_dir);
+    try testing.expectEqualStrings(cfg.mod_dir, restored.mod_dir);
+    try testing.expectEqualStrings(cfg.output_dir, restored.output_dir);
 }
