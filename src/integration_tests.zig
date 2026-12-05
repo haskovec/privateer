@@ -5108,3 +5108,92 @@ test "integration: Live Tractor Beam cargo scoop, Faction Reputation, Landing Fe
     _ = pda.handleKey(@import("sdl.zig").raw.SDLK_RIGHT, 0);
     try std.testing.expectEqual(@as(u8, 1), pda.fin_page);
 }
+
+test "integration: Options Menu, Manifest MFD, F5-F8 cameras, Target Lock, Shield Level, and Self-Destruct" {
+    const options_menu = @import("ui/options_menu.zig");
+    const space_flight = @import("flight/space_flight.zig");
+    const game_audio = @import("audio/game_audio.zig");
+    const sdl_raw = @import("sdl.zig").raw;
+    const allocator = std.testing.allocator;
+
+    // 1. OptionsMenu keyboard navigation, volume adjustments, and Accept/Cancel
+    var om = options_menu.OptionsMenu.init(app_config.Settings.defaults());
+    try std.testing.expectEqual(options_menu.MenuItem.scale_factor, om.selected);
+    try std.testing.expectEqual(options_menu.ClickResult.none, om.handleKey(sdl_raw.SDLK_LEFT));
+    try std.testing.expectEqual(@import("render/upscale.zig").ScaleFactor.x3, om.editing.scale_factor);
+    _ = om.handleKey(sdl_raw.SDLK_DOWN); // fullscreen
+    _ = om.handleKey(sdl_raw.SDLK_RIGHT);
+    try std.testing.expect(om.editing.fullscreen);
+    _ = om.handleKey(sdl_raw.SDLK_DOWN); // viewport
+    _ = om.handleKey(sdl_raw.SDLK_DOWN); // sfx_volume
+    _ = om.handleKey(sdl_raw.SDLK_LEFT);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), om.editing.sfx_volume, 0.01);
+    _ = om.handleKey(sdl_raw.SDLK_DOWN); // music_volume
+    _ = om.handleKey(sdl_raw.SDLK_DOWN); // accept
+    try std.testing.expectEqual(options_menu.ClickResult.accept, om.handleKey(sdl_raw.SDLK_RETURN));
+
+    // GameAudio setVolumes & Shift+S toggleAllMute
+    var ga = try game_audio.GameAudio.init(allocator, false);
+    defer ga.deinit();
+    ga.setVolumes(0.6, 0.4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), ga.effectiveSfxVolume(), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), ga.effectiveMusicVolume(), 0.01);
+    try std.testing.expect(ga.toggleAllMute());
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), ga.effectiveSfxVolume(), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), ga.effectiveMusicVolume(), 0.01);
+    try std.testing.expect(!ga.toggleAllMute());
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), ga.effectiveSfxVolume(), 0.01);
+
+    // 2. SpaceFlight 1993 classic controls: Manifest MFD (M), Shield Level (S), Target Lock (L),
+    //    External Cameras (F5-F8), and 2-step Self-Destruct (Alt+D)
+    const space_pal = pal.Palette{ .header = .{ 0, 0, 0, 0 }, .colors = @splat(.{ .r = 200, .g = 200, .b = 220 }) };
+    var sf = space_flight.SpaceFlight.init(2, null, space_pal, "Troy", "Achilles");
+    defer sf.deinit();
+
+    // Manifest MFD (`M`) + syncManifest
+    sf.syncManifest(4, 20, "PLOT: SANDOVAL", "Newcastle", 0, 1, true);
+    _ = sf.handleKey(sdl_raw.SDLK_M);
+    try std.testing.expectEqual(space_flight.RightMfdMode.manifest, sf.right_mfd);
+    try std.testing.expect(sf.manifest_has_mission);
+
+    // Shield level (`S`) cycles 4 -> 3 -> 2 -> 1 -> 0 -> 4
+    try std.testing.expectEqual(@as(u8, 4), sf.combat.shield_level);
+    _ = sf.handleKey(sdl_raw.SDLK_S);
+    try std.testing.expectEqual(@as(u8, 3), sf.combat.shield_level);
+    _ = sf.handleKey(sdl_raw.SDLK_S);
+    _ = sf.handleKey(sdl_raw.SDLK_S);
+    _ = sf.handleKey(sdl_raw.SDLK_S);
+    try std.testing.expectEqual(@as(u8, 0), sf.combat.shield_level);
+    _ = sf.handleKey(sdl_raw.SDLK_S);
+    try std.testing.expectEqual(@as(u8, 4), sf.combat.shield_level);
+
+    // Target Lock (`L` when no base in landing range)
+    _ = sf.combat.spawnShip(.pirate, .{ .x = 0, .y = 0, .z = 250 }, .{ .x = 0, .y = 0, .z = 250 }, false);
+    try std.testing.expectEqual(space_flight.FlightAction.none, sf.handleKey(sdl_raw.SDLK_L));
+    try std.testing.expect(sf.target_locked);
+    try std.testing.expect(sf.combat.activeTarget() != null);
+    try std.testing.expectEqual(space_flight.FlightAction.none, sf.handleKey(sdl_raw.SDLK_L));
+    try std.testing.expect(!sf.target_locked);
+
+    // External cameras (`F5`-`F8`) & return to Cockpit (`F1`)
+    var fb = framebuffer_mod.Framebuffer.create();
+    _ = sf.handleKey(sdl_raw.SDLK_F5);
+    try std.testing.expectEqual(space_flight.CameraMode.chase, sf.camera_mode);
+    sf.render(&fb, null);
+    _ = sf.handleKey(sdl_raw.SDLK_F6);
+    try std.testing.expectEqual(space_flight.CameraMode.tactical, sf.camera_mode);
+    sf.render(&fb, null);
+    _ = sf.handleKey(sdl_raw.SDLK_F7);
+    try std.testing.expectEqual(space_flight.CameraMode.target_cam, sf.camera_mode);
+    sf.render(&fb, null);
+    _ = sf.handleKey(sdl_raw.SDLK_F8);
+    try std.testing.expectEqual(space_flight.CameraMode.theater, sf.camera_mode);
+    sf.render(&fb, null);
+    _ = sf.handleKey(sdl_raw.SDLK_F1);
+    try std.testing.expectEqual(space_flight.CameraMode.cockpit, sf.camera_mode);
+
+    // 2-step Self-Destruct (`Alt + D` arms, second `Alt + D` confirms)
+    try std.testing.expectEqual(space_flight.FlightAction.none, sf.handleKeyWithMod(sdl_raw.SDLK_D, sdl_raw.SDL_KMOD_ALT));
+    try std.testing.expect(sf.self_destruct_timer > 0);
+    try std.testing.expectEqual(space_flight.FlightAction.self_destruct, sf.handleKeyWithMod(sdl_raw.SDLK_D, sdl_raw.SDL_KMOD_ALT));
+}

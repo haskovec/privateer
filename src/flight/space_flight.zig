@@ -323,6 +323,21 @@ pub const FlightAction = enum {
     open_nav_map,
     /// Player pressed `J` to initiate a hyperspace jump at a Jump Point.
     initiate_jump,
+    /// Player confirmed self-destruct (`Alt + D` twice).
+    self_destruct,
+};
+
+/// Active camera view (`F1`-`F4` cockpit, `F5`-`F8` external cameras).
+pub const CameraMode = enum {
+    cockpit,
+    /// `F5` — Chase camera behind player ship.
+    chase,
+    /// `F6` — Elevated tactical overview camera.
+    tactical,
+    /// `F7` — Close camera tracking the selected target ship.
+    target_cam,
+    /// `F8` — Orbiting external theater camera.
+    theater,
 };
 
 /// Active display mode for the cockpit Right MFD / VDU screen.
@@ -335,6 +350,8 @@ pub const RightMfdMode = enum {
     comms,
     /// Weapons & Ordnance VDU (`O` cycle): gun group mode, selected missile, capacitor energy.
     weapons,
+    /// In-flight Cargo Manifest & Mission Objectives VDU (`M`).
+    manifest,
     /// MFD blanked (`O` cycle).
     off,
 
@@ -343,7 +360,8 @@ pub const RightMfdMode = enum {
             .target => .damage,
             .damage => .comms,
             .comms => .weapons,
-            .weapons => .off,
+            .weapons => .manifest,
+            .manifest => .off,
             .off => .target,
         };
     }
@@ -397,8 +415,22 @@ pub const SpaceFlight = struct {
     /// Borrowed bank of decoded `APPEARNC/*.IFF` 3D ship & explosion sprites (optional; falls back to procedural).
     sprite_bank: ?*const ship_sprites.SpaceSpriteBank = null,
     right_mfd: RightMfdMode = .target,
+    camera_mode: CameraMode = .cockpit,
     itts_enabled: bool = true,
+    target_locked: bool = false,
+    self_destruct_timer: u32 = 0,
     paused: bool = false,
+    /// Lightweight snapshot synced from `GameState` for the in-flight Manifest & Objectives MFD (`M`).
+    manifest_cargo_used: u16 = 0,
+    manifest_cargo_cap: u16 = 20,
+    manifest_mission_title: [28]u8 = @splat(0),
+    manifest_mission_len: usize = 0,
+    manifest_mission_sys: [20]u8 = @splat(0),
+    manifest_mission_sys_len: usize = 0,
+    manifest_mission_prog: u8 = 0,
+    manifest_mission_req: u8 = 1,
+    manifest_has_mission: bool = false,
+    manifest_is_plot: bool = false,
     last_frame_combat: space_combat.FrameSummary = .{},
     arrived_nav_this_frame: ?sectors_mod.NavPoint = null,
     /// Bitmask of nav point indices the player is currently inside (hysteresis for manual nav arrival).
@@ -718,15 +750,42 @@ pub const SpaceFlight = struct {
         return best_base;
     }
 
+    /// Sync cargo capacity and primary active mission summary for the in-flight Manifest MFD (`M`).
+    pub fn syncManifest(
+        self: *SpaceFlight,
+        cargo_used: u16,
+        cargo_cap: u16,
+        mission_title: []const u8,
+        mission_sys: []const u8,
+        progress: u8,
+        required: u8,
+        is_plot: bool,
+    ) void {
+        self.manifest_cargo_used = cargo_used;
+        self.manifest_cargo_cap = cargo_cap;
+        self.manifest_has_mission = mission_title.len > 0;
+        self.manifest_is_plot = is_plot;
+        const tl = @min(mission_title.len, self.manifest_mission_title.len);
+        @memcpy(self.manifest_mission_title[0..tl], mission_title[0..tl]);
+        self.manifest_mission_len = tl;
+        const sl = @min(mission_sys.len, self.manifest_mission_sys.len);
+        @memcpy(self.manifest_mission_sys[0..sl], mission_sys[0..sl]);
+        self.manifest_mission_sys_len = sl;
+        self.manifest_mission_prog = progress;
+        self.manifest_mission_req = @max(@as(u8, 1), required);
+    }
+
     /// Process a discrete key press without modifiers (convenience wrapper around `handleKeyWithMod`).
     pub fn handleKey(self: *SpaceFlight, key: u32) FlightAction {
         return self.handleKeyWithMod(key, 0);
     }
 
     /// Process a discrete key press with SDL modifier flags (Shift+T reverse target, G/W weapons,
-    /// I ITTS, V/R/D/C/O VDU modes, 1-3 Comms actions, P pause, F1-F4 views, N/A/J/L).
+    /// I ITTS, B tractor, S shield level, L land/target-lock, V/R/D/C/M/O VDU modes,
+    /// 1-3 Comms actions, Alt+D self-destruct, P pause, F1-F4 cockpit, F5-F8 cameras, N/A/J).
     pub fn handleKeyWithMod(self: *SpaceFlight, key: u32, mod: u16) FlightAction {
         const shift = (mod & sdl_raw.SDL_KMOD_SHIFT) != 0;
+        const alt = (mod & sdl_raw.SDL_KMOD_ALT) != 0;
 
         if (key == sdl_raw.SDLK_P) {
             self.paused = !self.paused;
@@ -741,8 +800,40 @@ pub const SpaceFlight = struct {
             return .none;
         }
 
-        if (key == sdl_raw.SDLK_L or key == sdl_raw.SDLK_ESCAPE) {
+        // Alt+D: 2-step armed Self-Destruct (classic 1993 binding)
+        if (alt and key == sdl_raw.SDLK_D) {
+            if (self.self_destruct_timer > 0) {
+                self.self_destruct_timer = 0;
+                self.setStatus("SELF-DESTRUCT DETONATED!");
+                return .self_destruct;
+            }
+            self.self_destruct_timer = 300; // 5-second confirmation window at 60Hz
+            self.setStatus("SELF-DESTRUCT ARMED! ALT+D TO CONFIRM");
+            return .none;
+        }
+
+        if (key == sdl_raw.SDLK_ESCAPE) {
             return .land_at_base;
+        } else if (key == sdl_raw.SDLK_L) {
+            // Land directly when near a base (or in fallback single-base mode with no ships);
+            // otherwise toggle/acquire Target Lock (`L`)
+            if (self.nearbyBaseId() != null or (self.nav_point_count == 0 and self.combat.ship_count == 0)) {
+                return .land_at_base;
+            }
+            if (self.combat.activeTarget() == null) {
+                _ = self.combat.targetNearestHostile(self.flight.position) orelse self.combat.cycleTarget();
+            }
+            if (self.combat.activeTarget()) |tgt| {
+                self.target_locked = !self.target_locked;
+                var buf: [48]u8 = undefined;
+                self.setStatus(if (self.target_locked)
+                    (std.fmt.bufPrint(&buf, "LOCKED: {s}", .{tgt.ship_name}) catch "TARGET LOCKED")
+                else
+                    "TARGET LOCK RELEASED");
+            } else {
+                self.target_locked = false;
+                self.setStatus("NO BASE OR TARGET TO LOCK");
+            }
         } else if (key == sdl_raw.SDLK_N) {
             return .open_nav_map;
         } else if (key == sdl_raw.SDLK_A) {
@@ -750,6 +841,7 @@ pub const SpaceFlight = struct {
         } else if (key == sdl_raw.SDLK_J) {
             return .initiate_jump;
         } else if (key == sdl_raw.SDLK_T) {
+            self.target_locked = false;
             const next_tgt = if (shift) self.combat.cycleTargetReverse() else self.combat.cycleTarget();
             if (next_tgt != null) {
                 if (self.combat.activeTarget()) |tgt| {
@@ -760,6 +852,7 @@ pub const SpaceFlight = struct {
                 self.setStatus("NO CONTACTS IN RANGE");
             }
         } else if (key == sdl_raw.SDLK_H) {
+            self.target_locked = false;
             if (self.combat.targetNearestHostile(self.flight.position) != null) {
                 if (self.combat.activeTarget()) |tgt| {
                     var buf: [48]u8 = undefined;
@@ -773,6 +866,8 @@ pub const SpaceFlight = struct {
             self.setStatus(if (self.itts_enabled) "ITTS LEAD: ON" else "ITTS LEAD: OFF");
         } else if (key == sdl_raw.SDLK_B) {
             self.setStatus(self.combat.toggleTractorBeam());
+        } else if (key == sdl_raw.SDLK_S and !shift and !alt) {
+            self.setStatus(self.combat.cycleShieldLevel());
         } else if (key == sdl_raw.SDLK_G) {
             self.setStatus(self.combat.cycleGunMode());
         } else if (key == sdl_raw.SDLK_W) {
@@ -785,19 +880,23 @@ pub const SpaceFlight = struct {
         } else if (key == sdl_raw.SDLK_V) {
             self.right_mfd = .target;
             self.setStatus("VDU: TARGET");
-        } else if (key == sdl_raw.SDLK_R or key == sdl_raw.SDLK_D) {
+        } else if (key == sdl_raw.SDLK_R or (key == sdl_raw.SDLK_D and !alt)) {
             self.right_mfd = .damage;
             self.setStatus("VDU: DAMAGE REPORT");
         } else if (key == sdl_raw.SDLK_C) {
             self.right_mfd = .comms;
             self.setStatus("VDU: COMMS (1:LAND 2:TAUNT 3:HAIL)");
-        } else if (key == sdl_raw.SDLK_O) {
+        } else if (key == sdl_raw.SDLK_M and !alt) {
+            self.right_mfd = .manifest;
+            self.setStatus("VDU: MANIFEST & MISSIONS");
+        } else if (key == sdl_raw.SDLK_O and !alt) {
             self.right_mfd = self.right_mfd.next();
             const label: []const u8 = switch (self.right_mfd) {
                 .target => "VDU: TARGET",
                 .damage => "VDU: DAMAGE REPORT",
                 .comms => "VDU: COMMS",
                 .weapons => "VDU: WEAPONS",
+                .manifest => "VDU: MANIFEST & MISSIONS",
                 .off => "VDU: OFF",
             };
             self.setStatus(label);
@@ -817,13 +916,29 @@ pub const SpaceFlight = struct {
         } else if (self.right_mfd == .comms and (key == sdl_raw.SDLK_3 or key == sdl_raw.SDLK_KP_3)) {
             self.setStatus("COMM: ALL LANES CLEAR, PILOT.");
         } else if (key == sdl_raw.SDLK_F1) {
+            self.camera_mode = .cockpit;
             self.view_dir = .front;
         } else if (key == sdl_raw.SDLK_F2) {
+            self.camera_mode = .cockpit;
             self.view_dir = .left;
         } else if (key == sdl_raw.SDLK_F3) {
+            self.camera_mode = .cockpit;
             self.view_dir = .right;
         } else if (key == sdl_raw.SDLK_F4) {
+            self.camera_mode = .cockpit;
             self.view_dir = .back;
+        } else if (key == sdl_raw.SDLK_F5) {
+            self.camera_mode = .chase;
+            self.setStatus("CAMERA: CHASE (F1:COCKPIT)");
+        } else if (key == sdl_raw.SDLK_F6) {
+            self.camera_mode = .tactical;
+            self.setStatus("CAMERA: TACTICAL (F1:COCKPIT)");
+        } else if (key == sdl_raw.SDLK_F7) {
+            self.camera_mode = .target_cam;
+            self.setStatus("CAMERA: TARGET (F1:COCKPIT)");
+        } else if (key == sdl_raw.SDLK_F8) {
+            self.camera_mode = .theater;
+            self.setStatus("CAMERA: THEATER (F1:COCKPIT)");
         }
         return .none;
     }
@@ -838,6 +953,8 @@ pub const SpaceFlight = struct {
         self.frame_counter +%= 1;
         if (self.status_timer > 0) self.status_timer -= 1;
         if (self.hit_flash_timer > 0) self.hit_flash_timer -= 1;
+        if (self.self_destruct_timer > 0) self.self_destruct_timer -= 1;
+        if (self.combat.activeTarget() == null) self.target_locked = false;
         self.arrived_nav_this_frame = null;
         self.jump_drive.update(dt);
         const ap_was_engaged = self.autopilot.isEngaged();
@@ -952,32 +1069,118 @@ pub const SpaceFlight = struct {
         }
     }
 
-    /// Transform world-space delta into camera-local coordinates for the active cockpit view.
-    fn worldToCamera(self: *const SpaceFlight, rel: flight_physics.Vec3) flight_physics.Vec3 {
-        const view_yaw_offset: f32 = switch (self.view_dir) {
-            .front => 0.0,
-            .right => std.math.pi / 2.0,
-            .back => std.math.pi,
-            .left => -std.math.pi / 2.0,
-        };
-        const yaw = self.flight.yaw + view_yaw_offset;
-        const pitch = if (self.view_dir == .front) self.flight.pitch else 0.0;
+    const CameraPose = struct {
+        pos: flight_physics.Vec3,
+        yaw: f32,
+        pitch: f32,
+    };
 
-        // Rotate by -yaw around Y
-        const cy = @cos(-yaw);
-        const sy = @sin(-yaw);
+    /// Resolve active camera world position & orientation for cockpit (`F1`-`F4`) or external (`F5`-`F8`) views.
+    fn activeCameraPose(self: *const SpaceFlight) CameraPose {
+        const fwd = self.flight.forward();
+        switch (self.camera_mode) {
+            .cockpit => {
+                const view_yaw_offset: f32 = switch (self.view_dir) {
+                    .front => 0.0,
+                    .right => std.math.pi / 2.0,
+                    .back => std.math.pi,
+                    .left => -std.math.pi / 2.0,
+                };
+                return .{
+                    .pos = self.flight.position,
+                    .yaw = self.flight.yaw + view_yaw_offset,
+                    .pitch = if (self.view_dir == .front) self.flight.pitch else 0.0,
+                };
+            },
+            .chase => {
+                return .{
+                    .pos = .{
+                        .x = self.flight.position.x - fwd.x * 65.0,
+                        .y = self.flight.position.y - fwd.y * 65.0 + 16.0,
+                        .z = self.flight.position.z - fwd.z * 65.0,
+                    },
+                    .yaw = self.flight.yaw,
+                    .pitch = self.flight.pitch - 0.14,
+                };
+            },
+            .tactical => {
+                return .{
+                    .pos = .{
+                        .x = self.flight.position.x - fwd.x * 120.0,
+                        .y = self.flight.position.y + 80.0,
+                        .z = self.flight.position.z - fwd.z * 120.0,
+                    },
+                    .yaw = self.flight.yaw,
+                    .pitch = -0.52,
+                };
+            },
+            .target_cam => {
+                if (self.combat.activeTarget()) |tgt| {
+                    const rel = tgt.flight.position.sub(self.flight.position);
+                    const dist = @max(1.0, rel.length());
+                    const dir = rel.scale(1.0 / dist);
+                    const cam_pos = flight_physics.Vec3{
+                        .x = tgt.flight.position.x - dir.x * 75.0,
+                        .y = tgt.flight.position.y - dir.y * 75.0 + 14.0,
+                        .z = tgt.flight.position.z - dir.z * 75.0,
+                    };
+                    const look = tgt.flight.position.sub(cam_pos);
+                    const horiz = @max(0.001, @sqrt(look.x * look.x + look.z * look.z));
+                    return .{
+                        .pos = cam_pos,
+                        .yaw = std.math.atan2(look.x, look.z),
+                        .pitch = std.math.atan2(look.y, horiz),
+                    };
+                }
+                return .{
+                    .pos = .{
+                        .x = self.flight.position.x - fwd.x * 65.0,
+                        .y = self.flight.position.y - fwd.y * 65.0 + 16.0,
+                        .z = self.flight.position.z - fwd.z * 65.0,
+                    },
+                    .yaw = self.flight.yaw,
+                    .pitch = self.flight.pitch - 0.14,
+                };
+            },
+            .theater => {
+                const orbit = @as(f32, @floatFromInt(self.frame_counter)) * 0.012;
+                const cam_pos = flight_physics.Vec3{
+                    .x = self.flight.position.x + @sin(orbit) * 145.0,
+                    .y = self.flight.position.y + 38.0,
+                    .z = self.flight.position.z + @cos(orbit) * 145.0,
+                };
+                const look = self.flight.position.sub(cam_pos);
+                const horiz = @max(0.001, @sqrt(look.x * look.x + look.z * look.z));
+                return .{
+                    .pos = cam_pos,
+                    .yaw = std.math.atan2(look.x, look.z),
+                    .pitch = std.math.atan2(look.y, horiz),
+                };
+            },
+        }
+    }
+
+    /// Transform a world-space delta from the active camera into camera-local coordinates.
+    fn worldDeltaToCamera(pose: CameraPose, rel: flight_physics.Vec3) flight_physics.Vec3 {
+        const cy = @cos(-pose.yaw);
+        const sy = @sin(-pose.yaw);
         const rx = rel.x * cy + rel.z * sy;
         const rz = -rel.x * sy + rel.z * cy;
         const ry = rel.y;
 
-        // Undo nose-up pitch (FlightState.forward has y = sin(pitch), z = cos(pitch))
-        const cp = @cos(pitch);
-        const sp = @sin(pitch);
+        const cp = @cos(pose.pitch);
+        const sp = @sin(pose.pitch);
         return .{
             .x = rx,
             .y = ry * cp - rz * sp,
             .z = ry * sp + rz * cp,
         };
+    }
+
+    /// Transform world-space delta from ship position into camera-local coordinates (for radar/cockpit).
+    fn worldToCamera(self: *const SpaceFlight, rel: flight_physics.Vec3) flight_physics.Vec3 {
+        const pose = self.activeCameraPose();
+        return worldDeltaToCamera(pose, rel.add(self.flight.position.sub(pose.pos)));
     }
 
     /// Render the space scene, nav points/bases/jump wormholes, cockpit overlay, and live HUD dials.
@@ -1129,6 +1332,10 @@ pub const SpaceFlight = struct {
             if (self.combat.selected_target == ps.idx) {
                 const bcol = if (ship.hostile_to_player) self.col_red else self.col_yellow;
                 drawTargetBracket(fb, ps.sx, ps.sy, bracket_r, bcol);
+                if (self.target_locked) {
+                    const lcol = if (((self.frame_counter / 6) & 1) == 0) self.col_white else self.col_red;
+                    drawTargetBracket(fb, ps.sx, ps.sy, bracket_r + 3, lcol);
+                }
 
                 // ITTS Predictive Lead Reticle (`I` key) for locked target
                 if (self.itts_enabled and self.view_dir == .front) {
@@ -1240,8 +1447,19 @@ pub const SpaceFlight = struct {
             drawCircleOutline(fb, pxi, pyi, r + 1, self.col_cyan);
         }
 
-        // 3. Center gunsight crosshair (front view only)
-        if (self.view_dir == .front) {
+        // 2f. Render player's own ship when viewing from external cameras (`F5`-`F8`)
+        if (self.camera_mode != .cockpit) {
+            const pcam = self.worldToCamera(flight_physics.Vec3.zero);
+            if (pcam.z > 10.0) {
+                const px_i: i32 = @intFromFloat(cx + (pcam.x / pcam.z) * focal);
+                const py_i: i32 = @intFromFloat(cy - (pcam.y / pcam.z) * focal);
+                const psz: i32 = @intFromFloat(std.math.clamp(2200.0 / pcam.z, 5.0, 26.0));
+                drawShipSilhouette(fb, px_i, py_i, psz, self.col_cyan, self.col_white, if (self.flight.afterburner_active) self.col_yellow else self.col_orange);
+            }
+        }
+
+        // 3. Center gunsight crosshair (cockpit front view only)
+        if (self.camera_mode == .cockpit and self.view_dir == .front) {
             const hx: u16 = 160;
             const hy: u16 = 90;
             const xhair_col = if (self.combat.activeTarget() != null) self.col_yellow else self.col_green;
@@ -1251,12 +1469,14 @@ pub const SpaceFlight = struct {
             fb.fillRect(hx, hy + 3, 1, 4, xhair_col);
         }
 
-        // 4. Composite authentic ship cockpit frame over space viewport
-        if (self.cockpit) |*ck| {
-            if (ck.getView(self.view_dir)) |view| {
-                fb.blitSprite(view.sprite, 0, 0);
-            } else if (ck.frontSprite()) |front| {
-                fb.blitSprite(front, 0, 0);
+        // 4. Composite authentic ship cockpit frame over space viewport (cockpit views only)
+        if (self.camera_mode == .cockpit) {
+            if (self.cockpit) |*ck| {
+                if (ck.getView(self.view_dir)) |view| {
+                    fb.blitSprite(view.sprite, 0, 0);
+                } else if (ck.frontSprite()) |front| {
+                    fb.blitSprite(front, 0, 0);
+                }
             }
         }
 
@@ -1268,9 +1488,26 @@ pub const SpaceFlight = struct {
             fb.fillRect(318, 0, 2, 200, self.col_red);
         }
 
-        // 5. Render live cockpit dials & MFD readouts (front view)
-        if (self.view_dir == .front) {
+        // 5. Render live cockpit dials & MFD readouts (front view) or external camera HUD
+        if (self.camera_mode == .cockpit and self.view_dir == .front) {
             self.renderCockpitHud(fb, hud_font);
+        } else if (self.camera_mode != .cockpit) {
+            if (hud_font) |font| {
+                const cam_lbl: []const u8 = switch (self.camera_mode) {
+                    .chase => "CAM: CHASE (F1:COCKPIT)",
+                    .tactical => "CAM: TACTICAL (F1:COCKPIT)",
+                    .target_cam => "CAM: TARGET (F1:COCKPIT)",
+                    .theater => "CAM: THEATER (F1:COCKPIT)",
+                    .cockpit => "",
+                };
+                _ = font.drawTextColored(fb, 6, 188, cam_lbl, self.col_cyan);
+                const status = self.getStatus();
+                if (status.len > 0) {
+                    const tw = font.measureText(status);
+                    const sx: u16 = if (tw < 316) (320 - tw) / 2 else 2;
+                    _ = font.drawTextColored(fb, sx, 4, status, self.col_yellow);
+                }
+            }
         }
     }
 
@@ -1487,8 +1724,23 @@ pub const SpaceFlight = struct {
                     _ = font.drawTextColored(fb, 174, 140, gmode, self.col_green);
                     const ord_str = std.fmt.bufPrint(&line, "W:{s} ({d})", .{ self.combat.selectedMissileName(), self.combat.loadout.missile_count }) catch "";
                     _ = font.drawTextColored(fb, 174, 150, ord_str, self.col_cyan);
-                    const itts_str: []const u8 = if (self.itts_enabled) "ITTS: ON (I)" else "ITTS: OFF (I)";
-                    _ = font.drawTextColored(fb, 174, 160, itts_str, if (self.itts_enabled) self.col_green else self.col_gray);
+                    const sh_pct_lvl: u32 = @as(u32, self.combat.shield_level) * 25;
+                    const sh_str = std.fmt.bufPrint(&line, "SHLD:{d}% (S) I:{s}", .{ sh_pct_lvl, if (self.itts_enabled) "ON" else "OFF" }) catch "";
+                    _ = font.drawTextColored(fb, 174, 160, sh_str, if (self.combat.shield_level >= 2) self.col_green else self.col_orange);
+                },
+                .manifest => {
+                    _ = font.drawTextColored(fb, 174, 130, "MANIFEST / MSN", self.col_cyan);
+                    const hold_str = std.fmt.bufPrint(&line, "HOLD:{d}/{d} T", .{ self.manifest_cargo_used, self.manifest_cargo_cap }) catch "";
+                    _ = font.drawTextColored(fb, 174, 140, hold_str, self.col_green);
+                    if (self.manifest_has_mission) {
+                        const tslice = self.manifest_mission_title[0..@min(self.manifest_mission_len, 16)];
+                        _ = font.drawTextColored(fb, 174, 150, tslice, if (self.manifest_is_plot) self.col_yellow else self.col_white);
+                        const sslice = self.manifest_mission_sys[0..@min(self.manifest_mission_sys_len, 10)];
+                        const prog_str = std.fmt.bufPrint(&line, "{s} {d}/{d}", .{ sslice, self.manifest_mission_prog, self.manifest_mission_req }) catch "";
+                        _ = font.drawTextColored(fb, 174, 160, prog_str, self.col_cyan);
+                    } else {
+                        _ = font.drawTextColored(fb, 174, 152, "NO ACTIVE MSN", self.col_gray);
+                    }
                 },
                 .off => {},
             }

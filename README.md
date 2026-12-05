@@ -40,9 +40,12 @@ star systems. This project faithfully recreates that experience with enhanced gr
 | `1` / `2` / `3` / `W` / `S` / `Up` / `Down` | **Edition Selector:** quick-select Privateer (`1`), Righteous Fire (`2`), or Exit (`3`/`Q`/`Esc`); `Enter`/`Space` to confirm |
 | `N` / `L` / `O` / `Q` | **Title Screen:** **N**ew Game (`Enter`/`Space`), **L**oad Game (Quine 4000), **O**ptions, **Q**uit (`Esc`) |
 | `Tab` / `Up` / `Down` / `Enter` | **Registration Terminal:** switch Name/Callsign fields, `Backspace` to edit, `Enter` to confirm, `Esc` to cancel |
+| `Alt + O` | Open **in-game Options screen** (resolution scale, fullscreen, aspect ratio, SFX & Music volume sliders, saved to `privateer.json`) |
+| `Alt + X` | **Quit game** (with confirmation dialog: `Y`/`Enter` confirm, `N`/`Esc` cancel) |
 | `Q` / `Alt + S` / `F5` | Open **Quine 4000** PDA while landed (**Save**, **Load**, **Missions**, **Fin**, **Man**) |
 | `Alt + L` / `F9` | Open **Quine 4000** directly in **Load Game** mode while landed |
-| `M` | Toggle **in-game music** mute (landed or in space flight) |
+| `Shift + S` | Toggle **all sound & music** mute (classic 1993 Toggle Sound) |
+| `M` (landed) / `Ctrl + M` (flight) | Toggle **in-game music** mute |
 | `Alt + M` | Toggle **sound effects (SFX)** mute (landed or in space flight) |
 | `Esc` / `Space` / `Enter` | Skip intro movie, takeoff, or hyperspace jump animation; `Esc` closes current terminal/menu or returns to title |
 | `Alt + Enter` | Toggle fullscreen |
@@ -71,7 +74,7 @@ star systems. This project faithfully recreates that experience with enhanced gr
 | `N` | Open / close **Navigation Map** (inside Nav Map: `Q`/`S`/`Tab` toggle Quadrant/System view, `Space`/Arrows cycle targets, `A`/`Enter` engage Autopilot, `Esc`/`N` close) |
 | `A` | Engage / disengage **Autopilot** toward the selected Nav point (automatically interrupts if hostiles are nearby) |
 | `J` | Activate **Jump Drive** (within range of a Jump Point when Jump Drive is installed) |
-| `L` | **Land / Dock** at a nearby Base nav point (`Esc` cancels active autopilot or docks when in range) |
+| `L` | **Land / Dock** when near a Base nav point, or toggle/acquire **Target Lock** in open space (`Esc` cancels autopilot or docks in range) |
 
 #### Weapons & Targeting
 
@@ -91,10 +94,14 @@ star systems. This project faithfully recreates that experience with enhanced gr
 | Key | Action |
 |---|---|
 | `F1` / `F2` / `F3` / `F4` | Front / Left / Right / Rear cockpit views |
+| `F5` / `F6` / `F7` / `F8` | External cameras: **Chase** (`F5`), **Tactical** (`F6`), **Target** (`F7`), and **Theater** (`F8`) |
 | `V` | Right MFD: **Target VDU** (rotating 3D target view, shields/hull, speed & weapon bar) |
 | `R` / `D` | Right MFD: **Damage Report VDU** (per-facing Front/Rear/Left/Right shield & armor bars) |
 | `C` | Right MFD: **Comms VDU** (`1`: Request Landing Clearance, `2`: Taunt target, `3`: Hail patrol) |
-| `O` | Cycle Right MFD modes (`Target` → `Damage` → `Comms` → `Weapons` → `Off`) |
+| `M` | Right MFD (in flight): **Cargo Manifest & Mission Objectives VDU** |
+| `O` | Cycle Right MFD modes (`Target` → `Damage` → `Comms` → `Weapons` → `Manifest` → `Off`) |
+| `S` | Adjust **Shield Power Level** (`100%` → `75%` → `50%` → `25%` → `OFF`; lower shields boost weapon energy recharge) |
+| `Alt + D` | **Self-Destruct** (press twice within 5 seconds to confirm detonation & rescue ejection) |
 | `P` | Pause / resume space flight |
 
 #### Gamepad / Joystick

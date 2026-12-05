@@ -22,6 +22,7 @@ const movie_music_mod = privateer.movie_music;
 const game_audio_mod = privateer.game_audio;
 const quine_terminal_mod = privateer.quine_terminal;
 const save_load_ui_mod = privateer.save_load_ui;
+const options_menu_mod = privateer.options_menu;
 const edition_selector_mod = privateer.edition_selector;
 const commodity_exchange_ui_mod = privateer.commodity_exchange_ui;
 const mission_computer_ui_mod = privateer.mission_computer_ui;
@@ -56,7 +57,12 @@ const PendingShipPurchase = struct {
 const GameState = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    data_dir: []const u8,
+    mod_dir: []const u8,
     output_dir: []const u8,
+    current_settings: config_mod.Settings,
+    options_menu: ?options_menu_mod.OptionsMenu,
+    quit_confirm_open: bool,
 
     // Raw game data (owned ISO: GAME.bin or GAME.DAT)
     game_dat: []const u8,
@@ -228,6 +234,8 @@ const GameState = struct {
         self.allocator.free(self.click_regions);
         self.gameflow.deinit();
         self.tre_index.deinit();
+        self.allocator.free(self.data_dir);
+        self.allocator.free(self.mod_dir);
         self.allocator.free(self.output_dir);
         self.allocator.free(self.game_dat);
     }
@@ -518,11 +526,12 @@ fn update(state_ptr: *anyopaque) void {
     const state: *GameState = @ptrCast(@alignCast(state_ptr));
     state.frame_count += 1;
 
-    // Hide OS cursor while landed, in conversation, in the edition launcher, or in the Quine 4000 PDA
+    // Hide OS cursor while landed, in conversation, in the edition launcher, in Quine 4000 PDA, or in Options
     if (state.state_machine.state == .landed or
         state.state_machine.state == .conversation or
         state.state_machine.state == .edition_select or
-        state.save_load_ui != null)
+        state.save_load_ui != null or
+        state.options_menu != null)
     {
         if (privateer.sdl.raw.SDL_CursorVisible()) {
             _ = privateer.sdl.raw.SDL_HideCursor();
@@ -530,6 +539,53 @@ fn update(state_ptr: *anyopaque) void {
     } else {
         if (!privateer.sdl.raw.SDL_CursorVisible()) {
             _ = privateer.sdl.raw.SDL_ShowCursor();
+        }
+    }
+
+    // Active Quit Confirmation modal (`Alt + X`)
+    if (state.quit_confirm_open) {
+        updateQuitConfirm(state);
+        updateGameAudio(state);
+        return;
+    }
+
+    // Active Options Menu overlay (`Alt + O` or Title Screen Options)
+    if (state.options_menu != null) {
+        updateOptionsMenu(state);
+        updateGameAudio(state);
+        return;
+    }
+
+    // Global 1993 hotkeys (outside registration text entry):
+    //   Alt+X -> Quit confirmation dialog
+    //   Alt+O -> In-game Options menu (resolution, fullscreen, viewport, SFX/Music volume)
+    //   Shift+S -> Toggle all sound/music mute
+    if (state.state_machine.state != .registration) {
+        for (state.window.keyEvents()) |ev| {
+            const alt = (ev.mod & privateer.sdl.raw.SDL_KMOD_ALT) != 0;
+            const shift = (ev.mod & privateer.sdl.raw.SDL_KMOD_SHIFT) != 0;
+            if (alt and ev.key == privateer.sdl.raw.SDLK_X) {
+                state.quit_confirm_open = true;
+                updateQuitConfirm(state);
+                updateGameAudio(state);
+                return;
+            }
+            if (alt and ev.key == privateer.sdl.raw.SDLK_O) {
+                openOptionsMenu(state);
+                updateOptionsMenu(state);
+                updateGameAudio(state);
+                return;
+            }
+            if (shift and !alt and ev.key == privateer.sdl.raw.SDLK_S) {
+                if (state.game_audio) |*ga| {
+                    const muted = ga.toggleAllMute();
+                    if (state.space_flight) |*sf| {
+                        sf.setStatus(if (muted) "SOUND: OFF (SHIFT+S)" else "SOUND: ON (SHIFT+S)");
+                    } else {
+                        setBaseStatus(state, if (muted) "SOUND: OFF (SHIFT+S)" else "SOUND: ON (SHIFT+S)");
+                    }
+                }
+            }
         }
     }
 
@@ -558,6 +614,134 @@ fn playSfx(state: *GameState, effect: game_audio_mod.SoundEffect) void {
     if (state.game_audio) |*ga| {
         ga.playSfx(effect);
     }
+}
+
+fn openOptionsMenu(state: *GameState) void {
+    state.current_settings.fullscreen = state.window.fullscreen;
+    state.current_settings.viewport_mode = state.viewport_mode;
+    state.options_menu = options_menu_mod.OptionsMenu.init(state.current_settings);
+    state.palette = state.main_palette;
+}
+
+fn closeOptionsMenu(state: *GameState) void {
+    state.options_menu = null;
+    if (state.state_machine.state == .landed) {
+        if (state.loaded_scene) |ls| {
+            if (ls.palette) |p| state.palette = p;
+        }
+    } else if (state.state_machine.state == .title) {
+        state.title_fade_frame = GameState.TITLE_FADE_FRAMES;
+    }
+}
+
+fn applyOptionsSettings(state: *GameState, new_settings: config_mod.Settings) void {
+    var sanitized = new_settings;
+    sanitized.sanitize();
+    state.current_settings = sanitized;
+    state.viewport_mode = sanitized.viewport_mode;
+    state.window.setFullscreen(sanitized.fullscreen);
+    if (!sanitized.fullscreen) {
+        state.window.setSize(@intCast(sanitized.windowWidth()), @intCast(sanitized.windowHeight()));
+    }
+    if (state.game_audio) |*ga| {
+        ga.setVolumes(sanitized.sfx_volume, sanitized.music_volume);
+    }
+    const cfg_to_save = config_mod.Config{
+        .data_dir = state.data_dir,
+        .mod_dir = state.mod_dir,
+        .output_dir = state.output_dir,
+        .settings = sanitized,
+        .allocator = state.allocator,
+    };
+    config_mod.save(state.io, state.allocator, cfg_to_save, config_mod.CONFIG_FILE) catch |err| {
+        std.debug.print("Warning: failed to save {s}: {}\n", .{ config_mod.CONFIG_FILE, err });
+    };
+}
+
+fn updateOptionsMenu(state: *GameState) void {
+    const om = if (state.options_menu) |*m| m else return;
+    const fb_pos = windowToFb(state.window, state.window.mouse_x, state.window.mouse_y, state.viewport_mode);
+
+    var result: options_menu_mod.ClickResult = .none;
+    for (state.window.keyEvents()) |ev| {
+        result = om.handleKey(ev.key);
+        if (result != .none) break;
+    }
+    if (result == .none and state.window.mouse_clicked and fb_pos.x >= 0 and fb_pos.y >= 0) {
+        result = om.handleClick(@intCast(fb_pos.x), @intCast(fb_pos.y));
+    }
+
+    switch (result) {
+        .accept => {
+            const accepted = om.editing;
+            applyOptionsSettings(state, accepted);
+            playSfx(state, .comm_beep);
+            closeOptionsMenu(state);
+            if (state.space_flight) |*sf| {
+                sf.setStatus("OPTIONS SAVED");
+            } else {
+                setBaseStatus(state, "OPTIONS SAVED");
+            }
+            return;
+        },
+        .cancel => {
+            playSfx(state, .button_click);
+            closeOptionsMenu(state);
+            return;
+        },
+        .none => {},
+    }
+
+    const font_ptr: ?*const text_mod.Font = if (state.conv_font) |*f| f else if (state.quine_font) |*f| f else if (state.title_font) |*f| f else null;
+    const is_hover = options_menu_mod.OptionsMenu.isHoveringInteractive(fb_pos.x, fb_pos.y);
+    const cursor = if (is_hover) state.cursor_hover orelse state.cursor_idle else state.cursor_idle orelse state.cursor_hover;
+    om.renderWithFont(&state.fb, &state.main_palette, font_ptr, cursor, fb_pos.x, fb_pos.y);
+    state.fb.applyPalette(&state.main_palette);
+    state.fb.presentWithMode(
+        state.renderer,
+        @intCast(state.window.width),
+        @intCast(state.window.height),
+        state.viewport_mode,
+    );
+}
+
+fn updateQuitConfirm(state: *GameState) void {
+    for (state.window.keyEvents()) |ev| {
+        if (ev.key == privateer.sdl.raw.SDLK_Y or ev.key == privateer.sdl.raw.SDLK_RETURN or ev.key == privateer.sdl.raw.SDLK_KP_ENTER) {
+            state.window.quit_requested = true;
+            state.quit_confirm_open = false;
+            return;
+        }
+        if (ev.key == privateer.sdl.raw.SDLK_N or ev.key == privateer.sdl.raw.SDLK_ESCAPE) {
+            state.quit_confirm_open = false;
+            return;
+        }
+    }
+
+    const pal_ref: *const pal.Palette = if (state.space_flight) |*sf| &sf.palette else &state.palette;
+    const bg_col = options_scene_mod.findDarkestColor(pal_ref);
+    const bright = options_scene_mod.findBrightestColor(pal_ref);
+    state.fb.fillRect(60, 72, 200, 56, bg_col);
+    state.fb.fillRect(60, 72, 200, 1, bright);
+    state.fb.fillRect(60, 127, 200, 1, bright);
+    state.fb.fillRect(60, 72, 1, 56, bright);
+    state.fb.fillRect(259, 72, 1, 56, bright);
+    const font_ptr: ?*const text_mod.Font = if (state.conv_font) |*f| f else if (state.quine_font) |*f| f else if (state.title_font) |*f| f else null;
+    if (font_ptr) |f| {
+        const q1 = "QUIT PRIVATEER?";
+        const q2 = "[Y / ENTER] YES   [N / ESC] NO";
+        const w1 = f.measureText(q1);
+        const w2 = f.measureText(q2);
+        _ = f.drawTextColored(&state.fb, if (w1 < 320) (320 - w1) / 2 else 72, 86, q1, bright);
+        _ = f.drawTextColored(&state.fb, if (w2 < 320) (320 - w2) / 2 else 72, 106, q2, bright);
+    }
+    state.fb.applyPalette(pal_ref);
+    state.fb.presentWithMode(
+        state.renderer,
+        @intCast(state.window.width),
+        @intCast(state.window.height),
+        state.viewport_mode,
+    );
 }
 
 fn isBarSceneLoaded(state: *const GameState) bool {
@@ -983,7 +1167,7 @@ fn updateTitle(state: *GameState) void {
             openSaveLoad(state, .load, false);
         },
         .options => {
-            state.state_machine.transition(.options) catch return;
+            openOptionsMenu(state);
         },
         .quit => {
             state.window.quit_requested = true;
@@ -2185,11 +2369,14 @@ fn updateSpaceFlight(state: *GameState) void {
         return;
     }
 
-    // 3. Normal space flight key handling (F1-F4 views, N nav map, A autopilot, J jump, L/ESC land, M audio mute)
+    // 3. Normal space flight key handling (F1-F4 cockpit, F5-F8 cameras, N nav map, A autopilot,
+    //    J jump, L land/target-lock, M Manifest MFD, S shield level, Alt+D self-destruct,
+    //    Ctrl+M music mute, Alt+M SFX mute, Shift+S toggle sound)
     const was_autopilot = sf.autopilot.isEngaged();
     for (state.window.keyEvents()) |ev| {
         const alt = (ev.mod & privateer.sdl.raw.SDL_KMOD_ALT) != 0;
-        if (ev.key == privateer.sdl.raw.SDLK_M) {
+        const ctrl = (ev.mod & privateer.sdl.raw.SDL_KMOD_CTRL) != 0;
+        if (ev.key == privateer.sdl.raw.SDLK_M and (alt or ctrl)) {
             if (state.game_audio) |*ga| {
                 if (alt) {
                     const muted = ga.toggleSfxMute();
@@ -2204,14 +2391,21 @@ fn updateSpaceFlight(state: *GameState) void {
         if (ev.key == privateer.sdl.raw.SDLK_T or ev.key == privateer.sdl.raw.SDLK_H or
             ev.key == privateer.sdl.raw.SDLK_V or ev.key == privateer.sdl.raw.SDLK_R or
             ev.key == privateer.sdl.raw.SDLK_D or ev.key == privateer.sdl.raw.SDLK_C or
-            ev.key == privateer.sdl.raw.SDLK_O or ev.key == privateer.sdl.raw.SDLK_I or
-            ev.key == privateer.sdl.raw.SDLK_G or ev.key == privateer.sdl.raw.SDLK_W)
+            ev.key == privateer.sdl.raw.SDLK_M or ev.key == privateer.sdl.raw.SDLK_O or
+            ev.key == privateer.sdl.raw.SDLK_I or ev.key == privateer.sdl.raw.SDLK_B or
+            ev.key == privateer.sdl.raw.SDLK_S or ev.key == privateer.sdl.raw.SDLK_G or
+            ev.key == privateer.sdl.raw.SDLK_W)
         {
             playSfx(state, .comm_beep);
         }
         const flight_act = sf.handleKeyWithMod(ev.key, ev.mod);
         switch (flight_act) {
             .none => {},
+            .self_destruct => {
+                playSfx(state, .explosion_death);
+                ejectPilotToSafeBase(state, sf);
+                return;
+            },
             .open_nav_map => {
                 playSfx(state, .button_click);
                 state.nav_map_ui = nav_map_ui_mod.NavMapUI.init(sf.selected_nav, sf.route_dest_system);
@@ -2440,27 +2634,24 @@ fn updateSpaceFlight(state: *GameState) void {
         processCompletedMissions(state, sf);
     }
     if (cres.player_destroyed) {
-        // Eject & rescue player back to last safe base with 25% hull so Repair Hangar shows damage
-        const save = ensureCurrentSave(state);
-        var rescue_health = sf.health;
-        for (0..4) |fi| {
-            rescue_health.shield[fi] = 0;
-            rescue_health.armor[fi] = @max(10.0, rescue_health.max_armor[fi] * 0.25);
-        }
-        ship_dealer_ui_mod.syncHealthToSave(save, rescue_health);
-        sf.deinit();
-        state.space_flight = null;
-        state.nav_map_ui = null;
-        state.state_machine.transition(.landed) catch return;
-        const rescue_base: u8 = if (save.current_base != 0xFF) save.current_base else state.edition.startingBase();
-        if (state.gameflow.findRoom(rescue_base) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
-            if (room.initialSceneId()) |entry_scene| {
-                loadLandingScene(state, room.info, entry_scene);
-            }
-        }
-        performAutoSaveNow(state);
-        std.debug.print("Ship destroyed — pilot ejected and rescued to base {d}\n", .{rescue_base});
+        ejectPilotToSafeBase(state, sf);
         return;
+    }
+
+    // Sync live Cargo Hold + primary active mission into the in-flight Manifest MFD (`M`)
+    if (state.active_mission_count > 0) {
+        const m0 = &state.active_missions[0];
+        sf.syncManifest(
+            state.player_cargo.used,
+            state.player_cargo.capacity,
+            m0.titleSlice(),
+            m0.targetSystemSlice(),
+            m0.progress,
+            m0.required_count,
+            m0.is_plot,
+        );
+    } else {
+        sf.syncManifest(state.player_cargo.used, state.player_cargo.capacity, "", "", 0, 1, false);
     }
 
     const font_ptr: ?*const text_mod.Font = if (state.hud_font) |*f| f else if (state.quine_font) |*f| f else null;
@@ -2472,6 +2663,29 @@ fn updateSpaceFlight(state: *GameState) void {
         @intCast(state.window.height),
         state.viewport_mode,
     );
+}
+
+fn ejectPilotToSafeBase(state: *GameState, sf: *space_flight_mod.SpaceFlight) void {
+    // Eject & rescue player back to last safe base with 25% hull so Repair Hangar shows damage
+    const save = ensureCurrentSave(state);
+    var rescue_health = sf.health;
+    for (0..4) |fi| {
+        rescue_health.shield[fi] = 0;
+        rescue_health.armor[fi] = @max(10.0, rescue_health.max_armor[fi] * 0.25);
+    }
+    ship_dealer_ui_mod.syncHealthToSave(save, rescue_health);
+    sf.deinit();
+    state.space_flight = null;
+    state.nav_map_ui = null;
+    state.state_machine.transition(.landed) catch return;
+    const rescue_base: u8 = if (save.current_base != 0xFF) save.current_base else state.edition.startingBase();
+    if (state.gameflow.findRoom(rescue_base) orelse (if (state.gameflow.rooms.len > 0) &state.gameflow.rooms[0] else null)) |room| {
+        if (room.initialSceneId()) |entry_scene| {
+            loadLandingScene(state, room.info, entry_scene);
+        }
+    }
+    performAutoSaveNow(state);
+    std.debug.print("Ship destroyed — pilot ejected and rescued to base {d}\n", .{rescue_base});
 }
 
 fn updateLanded(state: *GameState) void {
@@ -3287,6 +3501,10 @@ fn initGameState(
         }
     }
 
+    const data_dir_copy = try allocator.dupe(u8, cfg.data_dir);
+    errdefer allocator.free(data_dir_copy);
+    const mod_dir_copy = try allocator.dupe(u8, cfg.mod_dir);
+    errdefer allocator.free(mod_dir_copy);
     const output_dir_copy = try allocator.dupe(u8, cfg.output_dir);
     errdefer allocator.free(output_dir_copy);
 
@@ -3296,7 +3514,12 @@ fn initGameState(
     state.* = .{
         .allocator = allocator,
         .io = io,
+        .data_dir = data_dir_copy,
+        .mod_dir = mod_dir_copy,
         .output_dir = output_dir_copy,
+        .current_settings = cfg.settings,
+        .options_menu = null,
+        .quit_confirm_open = false,
         .game_dat = game_dat,
         .pvd = pvd,
         .available_editions = available,
@@ -3362,6 +3585,7 @@ fn initGameState(
         .current_save = null,
         .game_audio = blk: {
             var ga = game_audio_mod.GameAudio.init(allocator, true) catch break :blk null;
+            ga.setVolumes(cfg.settings.sfx_volume, cfg.settings.music_volume);
             ga.loadFromTre(&tre_index, tre_data, initial_edition == .righteous_fire);
             std.debug.print("In-game audio initialized ({d} SOUNDFX.PAK VOC clips loaded)\n", .{ga.voc_sfx_loaded});
             break :blk ga;
