@@ -310,7 +310,7 @@ pub const CombatEngine = struct {
                 const fidx = @intFromEnum(reputation_mod.factionFromSpawn(ship.faction));
                 ship.hostile_to_player = ship.mission_target or ship.provoked_by_player or self.faction_hostile[fidx];
                 ship.ai.faction = aiFactionForShip(ship.faction, ship.hostile_to_player);
-                if (!ship.hostile_to_player and ship.ai.state == .attack) {
+                if (!ship.hostile_to_player and (ship.ai.state == .attack or ship.ai.state == .flee)) {
                     ship.ai.state = .patrol;
                     ship.ai.target_index = null;
                 }
@@ -728,7 +728,7 @@ pub const CombatEngine = struct {
 
                 // Sync AI faction to live player hostility and drop attack lock if stood down
                 ship.ai.faction = aiFactionForShip(ship.faction, ship.hostile_to_player);
-                if (!ship.hostile_to_player and ship.ai.state == .attack) {
+                if (!ship.hostile_to_player and (ship.ai.state == .attack or ship.ai.state == .flee)) {
                     ship.ai.state = .patrol;
                     ship.ai.target_index = null;
                 }

@@ -5017,6 +5017,11 @@ test "integration: Live Tractor Beam cargo scoop, Faction Reputation, Landing Fe
     _ = combat.update(&rep_flight, &rep_health, false, false, 0.016);
     try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[c_idx].?.ai.state);
 
+    // Damaged non-hostile ship (shields below flee_threshold) must also stay in .patrol instead of stuck in .flee
+    combat.ships[p_idx].?.health.shield = .{ 0, 0, 0, 0 };
+    _ = combat.update(&rep_flight, &rep_health, false, false, 0.016);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[p_idx].?.ai.state);
+
     // Provoked ship remains hostile even when faction standing is friendly
     combat.ships[c_idx].?.provoked_by_player = true;
     combat.syncReputation(&rep);
