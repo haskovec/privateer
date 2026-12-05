@@ -4942,3 +4942,169 @@ test "integration: Campaign plot chapters (Original S0-S7 & RF S8-S14) parse rea
         } else |_| {}
     } else |_| {}
 }
+
+test "integration: Live Tractor Beam cargo scoop, Faction Reputation, Landing Fees, and Guilds" {
+    const reputation = @import("economy/reputation.zig");
+    const landing_fees = @import("economy/landing_fees.zig");
+    const space_combat = @import("combat/space_combat.zig");
+    const tractor_cargo = @import("combat/tractor_cargo.zig");
+    const mission_computer_ui = @import("ui/mission_computer_ui.zig");
+    const save_game = @import("persistence/save_game.zig");
+    const save_load_ui = @import("ui/save_load_ui.zig");
+    const flight_physics = @import("flight/flight_physics.zig");
+    const damage = @import("combat/damage.zig");
+    const allocator = std.testing.allocator;
+
+    const iso_data = try loadGameDat(allocator) orelse return;
+    defer allocator.free(iso_data);
+
+    const pvd = try iso9660.readPvd(iso_data);
+    const priv_info = try iso9660.findFile(allocator, iso_data, pvd, "PRIV.TRE");
+    const priv_tre = try iso9660.readFileData(iso_data, priv_info.lba, priv_info.size);
+    var tre_index = try tre.TreIndex.build(allocator, priv_tre);
+    defer tre_index.deinit();
+
+    // 1. Real LANDFEE.IFF parses to 50 cr and adjusts cleanly for faction standings
+    const lfee_entry = tre_index.findEntry(landing_fees.LANDFEE_IFF) orelse return error.MissingLandFee;
+    const lfee_raw = try tre.extractFileData(priv_tre, lfee_entry.offset, lfee_entry.size);
+    const fees = try landing_fees.parseLandingFees(allocator, lfee_raw);
+    try std.testing.expectEqual(@as(i32, 50), fees.fee);
+    try std.testing.expectEqual(@as(i32, 25), fees.feeForStanding(60)); // Allied discount
+    try std.testing.expectEqual(@as(i32, 50), fees.feeForStanding(10)); // Neutral
+    try std.testing.expectEqual(@as(i32, 200), fees.feeForStanding(-50)); // Hostile surcharge
+    var broke_credits: i32 = 10;
+    try std.testing.expectEqual(@as(i32, 0), fees.deductAdjustedFee(&broke_credits, 0)); // Never soft-locks
+
+    // 2. Real ATTITUDE.IFF + PlayerReputation kill shifts drive CombatEngine hostility
+    const att_entry = tre_index.findEntry(reputation.ATTITUDE_IFF) orelse return error.MissingAttitude;
+    const att_raw = try tre.extractFileData(priv_tre, att_entry.offset, att_entry.size);
+    var rep = reputation.PlayerReputation.init(reputation.parseAttitudeAuto(allocator, att_raw));
+    try std.testing.expect(!rep.isHostile(.confed));
+    try std.testing.expect(rep.isHostile(.pirate));
+
+    var combat = space_combat.CombatEngine.init();
+    combat.syncReputation(&rep);
+    const c_idx = combat.spawnShip(.confed, .{ .x = 0, .y = 0, .z = 200 }, .{ .x = 0, .y = 0, .z = 200 }, false).?;
+    const p_idx = combat.spawnShip(.pirate, .{ .x = 0, .y = 0, .z = 220 }, .{ .x = 0, .y = 0, .z = 220 }, false).?;
+    try std.testing.expect(!combat.ships[c_idx].?.hostile_to_player);
+    try std.testing.expect(combat.ships[p_idx].?.hostile_to_player);
+
+    var rep_flight = flight_physics.FlightState.init(flight_physics.ship_stats.tarsus);
+    var rep_health = damage.ShipHealth.init(damage.ship_health_specs.tarsus);
+    _ = combat.update(&rep_flight, &rep_health, false, false, 0.016);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[c_idx].?.ai.state);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.attack, combat.ships[p_idx].?.ai.state);
+
+    // Tank Confed reputation via 6 kills -> Confed turns hostile (.attack), while Pirates rise from -50 to -26 and stand down (.patrol)!
+    for (0..6) |_| rep.applyKill(.confed);
+    try std.testing.expect(rep.isHostile(.confed));
+    try std.testing.expect(!rep.isHostile(.pirate));
+    combat.syncReputation(&rep);
+    try std.testing.expect(combat.ships[c_idx].?.hostile_to_player);
+    try std.testing.expect(!combat.ships[p_idx].?.hostile_to_player);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[p_idx].?.ai.state);
+
+    _ = combat.update(&rep_flight, &rep_health, false, false, 0.016);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.attack, combat.ships[c_idx].?.ai.state);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[p_idx].?.ai.state);
+
+    // Recover Confed reputation above threshold -> unprovoked Confed ship also stands down to .patrol and stays peaceful
+    rep.modifyStanding(.confed, 80);
+    try std.testing.expect(!rep.isHostile(.confed));
+    combat.syncReputation(&rep);
+    try std.testing.expect(!combat.ships[c_idx].?.hostile_to_player);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[c_idx].?.ai.state);
+    _ = combat.update(&rep_flight, &rep_health, false, false, 0.016);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[c_idx].?.ai.state);
+
+    // Damaged non-hostile ship (shields below flee_threshold) must also stay in .patrol instead of stuck in .flee
+    combat.ships[p_idx].?.health.shield = .{ 0, 0, 0, 0 };
+    _ = combat.update(&rep_flight, &rep_health, false, false, 0.016);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[p_idx].?.ai.state);
+
+    // Provoked ship remains hostile even when faction standing is friendly
+    combat.ships[c_idx].?.provoked_by_player = true;
+    combat.syncReputation(&rep);
+    try std.testing.expect(combat.ships[c_idx].?.hostile_to_player);
+
+    // 3. Tractor Beam requires installation AND activation to scoop floating cargo pods, and respects full CargoHold
+    try std.testing.expect(combat.floating_cargo.spawn(.{
+        .position = .{ .x = 0, .y = 0, .z = 12.0 },
+        .velocity = flight_physics.Vec3.zero,
+        .commodity_id = 7,
+        .quantity = 1,
+        .elapsed = 0,
+        .lifetime = 30.0,
+        .rotation = 0,
+        .spin_rate = 0.5,
+    }));
+    var pflight = flight_physics.FlightState.init(flight_physics.ship_stats.tarsus);
+    var phealth = damage.ShipHealth.init(damage.ship_health_specs.tarsus);
+    var hold = tractor_cargo.CargoHold.init(10);
+    combat.cargo_free_space = hold.freeSpace();
+    // Uninstalled beam must NOT scoop pod on contact
+    const no_beam = combat.update(&pflight, &phealth, false, false, 0.016);
+    try std.testing.expectEqual(@as(usize, 0), no_beam.collected_cargo_count);
+    try std.testing.expectEqual(@as(usize, 1), combat.floating_cargo.count());
+    // Installed but inactive beam must NOT scoop pod on contact
+    combat.tractor.installed = true;
+    const beam_off = combat.update(&pflight, &phealth, false, false, 0.016);
+    try std.testing.expectEqual(@as(usize, 0), beam_off.collected_cargo_count);
+    try std.testing.expectEqual(@as(usize, 1), combat.floating_cargo.count());
+    // Turn beam on; when hold is full, pod stays floating instead of vanishing
+    try std.testing.expectEqualStrings("TRACTOR BEAM: ACTIVE", combat.toggleTractorBeam());
+    combat.cargo_free_space = 0;
+    const blocked = combat.update(&pflight, &phealth, false, false, 0.016);
+    try std.testing.expect(blocked.cargo_hold_full_blocked);
+    try std.testing.expectEqual(@as(usize, 0), blocked.collected_cargo_count);
+    try std.testing.expectEqual(@as(usize, 1), combat.floating_cargo.count());
+    // With free space + active beam, pod is scooped cleanly into CargoHold
+    combat.cargo_free_space = hold.freeSpace();
+    const scooped = combat.update(&pflight, &phealth, false, false, 0.016);
+    try std.testing.expectEqual(@as(usize, 1), scooped.collected_cargo_count);
+    try std.testing.expect(hold.addCargo(scooped.collected_cargo[0].commodity_id, scooped.collected_cargo[0].quantity));
+    try std.testing.expectEqual(@as(u16, 1), hold.used);
+
+    // 4. Guild membership scripts exist in PRIV.TRE, persist in SaveGameData, and unlock Guild Mission Computer
+    for ([_][]const u8{ "MERCGLD1.PFC", "MERCGLD2.PFC", "MERCGLD3.PFC", "MRCHGLD1.PFC", "MRCHGLD2.PFC", "MRCHGLD3.PFC" }) |pfc| {
+        try std.testing.expect(tre_index.findEntry(pfc) != null);
+    }
+    var save = save_game.SaveGameData{};
+    try std.testing.expect(!mission_computer_ui.GuildKind.merchants.isMember(&save));
+    try std.testing.expect(!mission_computer_ui.GuildKind.mercenaries.isMember(&save));
+    mission_computer_ui.GuildKind.merchants.setMember(&save);
+    mission_computer_ui.GuildKind.mercenaries.setMember(&save);
+    rep.syncToSave(&save.standings);
+
+    const bytes = try save_game.serialize(allocator, &save);
+    defer allocator.free(bytes);
+    const restored = try save_game.deserialize(bytes);
+    try std.testing.expect(mission_computer_ui.GuildKind.merchants.isMember(&restored));
+    try std.testing.expect(mission_computer_ui.GuildKind.mercenaries.isMember(&restored));
+    try std.testing.expectEqual(rep.getStanding(.confed), restored.standings[0]);
+
+    // Guild Mission Computer locks non-members and offers premium payouts for members
+    const optshps_e = tre_index.findEntry("OPTSHPS.PAK") orelse return error.MissingOptShps;
+    const optpals_e = tre_index.findEntry("OPTPALS.PAK") orelse return error.MissingOptPals;
+    var optshps = try pak.parse(allocator, try tre.extractFileData(priv_tre, optshps_e.offset, optshps_e.size));
+    defer optshps.deinit();
+    var optpals = try pak.parse(allocator, try tre.extractFileData(priv_tre, optpals_e.offset, optpals_e.size));
+    defer optpals.deinit();
+
+    var locked_ui = try mission_computer_ui.MissionComputerUI.initForGuild(allocator, null, &optshps, &optpals, &.{}, 42, .mercenaries, false);
+    defer locked_ui.deinit();
+    try std.testing.expect(locked_ui.guild_locked);
+    try std.testing.expect(!locked_ui.acceptSelected());
+
+    var member_ui = try mission_computer_ui.MissionComputerUI.initForGuild(allocator, null, &optshps, &optpals, &.{}, 42, .mercenaries, true);
+    defer member_ui.deinit();
+    try std.testing.expect(!member_ui.guild_locked);
+    try std.testing.expect(member_ui.offers[0].reward >= 5000);
+    try std.testing.expect(member_ui.acceptSelected());
+
+    // 5. Quine 4000 PDA FIN tab toggles cleanly between Summary and Standings pages
+    var pda = save_load_ui.SaveLoadUI.init(.fin, true, @splat(.{ .slot = 0 }), null);
+    try std.testing.expectEqual(@as(u8, 0), pda.fin_page);
+    _ = pda.handleKey(@import("sdl.zig").raw.SDLK_RIGHT, 0);
+    try std.testing.expectEqual(@as(u8, 1), pda.fin_page);
+}

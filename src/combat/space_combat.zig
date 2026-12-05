@@ -12,6 +12,8 @@ const damage_mod = @import("damage.zig");
 const ai_mod = @import("ai.zig");
 const spawning_mod = @import("spawning.zig");
 const explosions_mod = @import("explosions.zig");
+const tractor_cargo = @import("tractor_cargo.zig");
+const reputation_mod = @import("../economy/reputation.zig");
 const radar_mod = @import("../cockpit/radar.zig");
 const save_game = @import("../persistence/save_game.zig");
 const sectors_mod = @import("../game/sectors.zig");
@@ -188,6 +190,7 @@ pub const CombatShip = struct {
     gun_cooldown: f32 = 0.0,
     missile_cooldown: f32 = 3.0,
     hostile_to_player: bool,
+    provoked_by_player: bool = false,
     mission_target: bool = false,
 
     pub fn shieldPercent(self: *const CombatShip) u32 {
@@ -220,6 +223,13 @@ pub const CombatProjectile = struct {
 pub const FrameSummary = struct {
     hostiles_destroyed: u8 = 0,
     bounties_earned: i32 = 0,
+    /// Per-faction kill count this frame (indexed by `reputation.Faction`).
+    killed_faction_counts: [reputation_mod.FACTION_COUNT]u8 = @splat(0),
+    /// Floating cargo pods scooped into the ship this frame.
+    collected_cargo: [8]tractor_cargo.CollectedItem = undefined,
+    collected_cargo_count: usize = 0,
+    tractor_pulling: bool = false,
+    cargo_hold_full_blocked: bool = false,
     player_hit: bool = false,
     player_armor_hit: bool = false,
     player_destroyed: bool = false,
@@ -259,6 +269,12 @@ pub const CombatEngine = struct {
     projectile_count: usize = 0,
     explosions: explosions_mod.ExplosionSystem = explosions_mod.ExplosionSystem.init(),
     debris: explosions_mod.DebrisSystem = explosions_mod.DebrisSystem.init(),
+    floating_cargo: tractor_cargo.FloatingCargoSystem = tractor_cargo.FloatingCargoSystem.init(),
+    tractor: tractor_cargo.TractorBeam = tractor_cargo.TractorBeam.init(),
+    /// Live free space in player's cargo hold (synced from `GameState.player_cargo`).
+    cargo_free_space: u16 = 32,
+    /// Per-faction hostility flags synced from `PlayerReputation` (default: Pirates/Kilrathi/Retros hostile).
+    faction_hostile: [reputation_mod.FACTION_COUNT]bool = .{ false, false, false, true, true, true },
 
     selected_target: ?usize = null,
     shield_regen_timer: f32 = 0.0,
@@ -275,7 +291,38 @@ pub const CombatEngine = struct {
         self.projectile_count = 0;
         self.explosions = explosions_mod.ExplosionSystem.init();
         self.debris = explosions_mod.DebrisSystem.init();
+        self.floating_cargo.clear();
         self.selected_target = null;
+    }
+
+    /// Compute the effective AI radar faction for a ship given live hostility to the player.
+    fn aiFactionForShip(faction: SpawnFaction, hostile_to_player: bool) radar_mod.Faction {
+        if (hostile_to_player) return .hostile;
+        return if (faction.toRadarFaction() == .friendly) .friendly else .neutral;
+    }
+
+    /// Sync faction hostility flags from live `PlayerReputation` and update existing NPC ships
+    /// (allowing unprovoked non-mission ships to stand down cleanly to patrol when standing recovers).
+    pub fn syncReputation(self: *CombatEngine, rep: *const reputation_mod.PlayerReputation) void {
+        self.faction_hostile = rep.hostilityFlags();
+        for (&self.ships) |*slot| {
+            if (slot.*) |*ship| {
+                const fidx = @intFromEnum(reputation_mod.factionFromSpawn(ship.faction));
+                ship.hostile_to_player = ship.mission_target or ship.provoked_by_player or self.faction_hostile[fidx];
+                ship.ai.faction = aiFactionForShip(ship.faction, ship.hostile_to_player);
+                if (!ship.hostile_to_player and (ship.ai.state == .attack or ship.ai.state == .flee)) {
+                    ship.ai.state = .patrol;
+                    ship.ai.target_index = null;
+                }
+            }
+        }
+    }
+
+    /// Toggle the Tractor Beam (`B` key) and return a cockpit status string.
+    pub fn toggleTractorBeam(self: *CombatEngine) []const u8 {
+        if (!self.tractor.installed) return "NO TRACTOR BEAM INSTALLED";
+        self.tractor.toggle();
+        return if (self.tractor.active) "TRACTOR BEAM: ACTIVE" else "TRACTOR BEAM: OFF";
     }
 
     fn nextRand(self: *CombatEngine) u32 {
@@ -302,7 +349,9 @@ pub const CombatEngine = struct {
             var fs = FlightState.init(faction.shipStats());
             fs.position = pos;
             fs.throttle = 0.5;
-            var ai = AiController.init(faction.aiConstants(), faction.toRadarFaction());
+            const fidx = @intFromEnum(reputation_mod.factionFromSpawn(faction));
+            const hostile = mission_target or self.faction_hostile[fidx];
+            var ai = AiController.init(faction.aiConstants(), aiFactionForShip(faction, hostile));
             ai.patrol_center = patrol_center;
 
             const name: []const u8 = switch (faction) {
@@ -336,7 +385,7 @@ pub const CombatEngine = struct {
                 .faction = faction,
                 .ship_name = name,
                 .bounty = bounty,
-                .hostile_to_player = faction.toRadarFaction() == .hostile,
+                .hostile_to_player = hostile,
                 .mission_target = mission_target,
             };
             self.ship_count += 1;
@@ -677,8 +726,12 @@ pub const CombatEngine = struct {
                 if (ship.gun_cooldown > 0.0) ship.gun_cooldown = @max(0.0, ship.gun_cooldown - dt);
                 if (ship.missile_cooldown > 0.0) ship.missile_cooldown = @max(0.0, ship.missile_cooldown - dt);
 
-                // Ensure AI treats the player as hostile when hostile_to_player is set
-                ship.ai.faction = if (ship.hostile_to_player) .hostile else ship.faction.toRadarFaction();
+                // Sync AI faction to live player hostility and drop attack lock if stood down
+                ship.ai.faction = aiFactionForShip(ship.faction, ship.hostile_to_player);
+                if (!ship.hostile_to_player and (ship.ai.state == .attack or ship.ai.state == .flee)) {
+                    ship.ai.state = .patrol;
+                    ship.ai.target_index = null;
+                }
                 const action = ship.ai.update(&ship.flight, &ship.health, &player_target, dt);
 
                 // Smoothly steer AI velocity along its forward heading
@@ -761,15 +814,23 @@ pub const CombatEngine = struct {
                                 );
                                 _ = ship.health.applyDamage(facing, @floatFromInt(cp.proj.damage));
                                 // Shooting a neutral/friendly ship turns it hostile
+                                ship.provoked_by_player = true;
                                 ship.hostile_to_player = true;
                                 summary.enemy_hit = true;
                                 _ = self.explosions.spawn(cp.proj.position, .small);
 
                                 if (ship.health.isDestroyed()) {
                                     summary.ship_destroyed = true;
+                                    const fidx = @intFromEnum(reputation_mod.factionFromSpawn(ship.faction));
+                                    summary.killed_faction_counts[fidx] +|= 1;
                                     _ = self.explosions.spawn(ship.flight.position, .big);
                                     var debris_rng = std.Random.DefaultPrng.init(self.nextRand());
                                     _ = self.debris.spawnBurst(ship.flight.position, 10, explosions_mod.default_debris_type, &debris_rng);
+                                    // Drop 1-2 tractorable cargo pods from destroyed ship
+                                    var cargo_rng = std.Random.DefaultPrng.init(self.nextRand());
+                                    const pod_count: u8 = 1 + @as(u8, @intCast(self.nextRand() % 2));
+                                    const pod_commodity = cargoCommodityForFaction(ship.faction, self.nextRand());
+                                    _ = self.floating_cargo.spawnBurst(ship.flight.position, pod_commodity, pod_count, &cargo_rng);
                                     if (ship.faction.toRadarFaction() == .hostile or ship.mission_target) {
                                         summary.hostiles_destroyed +|= 1;
                                         summary.bounties_earned +|= ship.bounty;
@@ -821,13 +882,53 @@ pub const CombatEngine = struct {
             }
         }
 
-        // 5. Advance explosions and debris
+        // 5. Advance explosions, debris, floating cargo pods, and Tractor Beam pull/scoop
         self.explosions.update(dt);
         self.debris.update(dt);
+        self.floating_cargo.update(dt);
+        const pulled = self.tractor.applyPull(player_flight.position, &self.floating_cargo, dt);
+        summary.tractor_pulling = pulled > 0;
+        self.collectNearbyCargo(player_flight.position, &summary);
 
         return summary;
     }
+
+    fn collectNearbyCargo(self: *CombatEngine, ship_pos: Vec3, summary: *FrameSummary) void {
+        if (!self.tractor.installed or !self.tractor.active) return;
+        var remaining = self.cargo_free_space;
+        for (&self.floating_cargo.items) |*slot| {
+            const item = slot.* orelse continue;
+            if (ship_pos.sub(item.position).length() > tractor_cargo.PICKUP_RADIUS) continue;
+            if (remaining < item.quantity) {
+                summary.cargo_hold_full_blocked = true;
+                continue;
+            }
+            if (summary.collected_cargo_count < summary.collected_cargo.len) {
+                summary.collected_cargo[summary.collected_cargo_count] = .{
+                    .commodity_id = item.commodity_id,
+                    .quantity = item.quantity,
+                };
+                summary.collected_cargo_count += 1;
+                remaining -= item.quantity;
+                slot.* = null;
+                self.floating_cargo.active_count -= 1;
+            }
+        }
+    }
 };
+
+fn cargoCommodityForFaction(faction: SpawnFaction, seed: u32) tractor_cargo.CommodityId {
+    const pirate_loot = [_]u8{ 0, 2, 7, 14 }; // Grain, Iron, Plastics, Brilliance/Contraband
+    const merchant_loot = [_]u8{ 0, 1, 3, 6 }; // Grain, Food, Tungsten, Tech
+    const retro_loot = [_]u8{ 0, 1, 2 }; // Grain, Food, Iron
+    const mil_loot = [_]u8{ 2, 3, 6, 8 }; // Iron, Tungsten, Tech, Medical
+    return switch (faction) {
+        .pirate => pirate_loot[seed % pirate_loot.len],
+        .merchant => merchant_loot[seed % merchant_loot.len],
+        .retro => retro_loot[seed % retro_loot.len],
+        .kilrathi, .confed, .militia => mil_loot[seed % mil_loot.len],
+    };
+}
 
 fn steerMissile(proj: *weapons_mod.Projectile, target_pos: Vec3, dt: f32) void {
     const to_t = target_pos.sub(proj.position);

@@ -35,6 +35,8 @@ const universe_mod = privateer.universe;
 const nav_graph_mod = privateer.nav_graph;
 const sectors_mod = privateer.sectors;
 const tractor_cargo_mod = privateer.tractor_cargo;
+const reputation_mod = privateer.reputation;
+const landing_fees_mod = privateer.landing_fees;
 const weapons_mod = privateer.weapons;
 const space_combat_mod = privateer.space_combat;
 const cockpit_mod = privateer.cockpit;
@@ -96,6 +98,7 @@ const GameState = struct {
     active_conversation: ?conversation_scene_mod.ConversationScene,
     pending_ship_purchase: ?PendingShipPurchase,
     pending_plot_mission: bool,
+    pending_guild_join: mission_computer_ui_mod.GuildKind,
     base_status_msg: [64]u8,
     base_status_len: usize,
     base_status_timer: u32,
@@ -117,9 +120,11 @@ const GameState = struct {
     space_flight: ?space_flight_mod.SpaceFlight,
     nav_map_ui: ?nav_map_ui_mod.NavMapUI,
 
-    // Player live economy & cargo state
+    // Player live economy, reputation, landing fees & cargo state
     player_credits: i32,
     player_cargo: tractor_cargo_mod.CargoHold,
+    reputation: reputation_mod.PlayerReputation,
+    landing_fees: landing_fees_mod.LandingFees,
 
     // Legacy fallback background/overlays/click regions (used only if OPTIONS.IFF is absent)
     current_bg: ?sprite_mod.Sprite,
@@ -764,8 +769,11 @@ fn switchEdition(state: *GameState, chosen: config_mod.GameEdition) !void {
     state.player_cargo = tractor_cargo_mod.CargoHold.init(chosen.startingCargoCapacity());
     state.active_mission_count = 0;
     state.pending_plot_mission = false;
+    state.pending_guild_join = .none;
     state.base_status_timer = 0;
     state.base_status_len = 0;
+    state.reputation = reputation_mod.PlayerReputation.init(loadAttitudeFromTre(state.allocator, &state.tre_index, state.tre_data));
+    state.landing_fees = loadLandingFeesFromTre(state.allocator, &state.tre_index, state.tre_data);
     if (state.game_audio) |*ga| {
         ga.loadFromTre(&state.tre_index, state.tre_data, chosen == .righteous_fire);
     }
@@ -1048,6 +1056,32 @@ fn hasJumpDriveInstalled(save: *const save_game_mod.SaveGameData) bool {
     return false;
 }
 
+fn hasTractorBeamInstalled(save: *const save_game_mod.SaveGameData) bool {
+    const count = @min(@as(usize, save.equipment_count), save_game_mod.MAX_EQUIPMENT);
+    for (save.equipment_ids[0..count]) |eq| {
+        if (eq == 0x15) return true;
+    }
+    return false;
+}
+
+fn loadAttitudeFromTre(allocator: std.mem.Allocator, tre_index: *const tre.TreIndex, tre_data: []const u8) reputation_mod.AttitudeData {
+    if (tre_index.findEntry(reputation_mod.ATTITUDE_IFF)) |ae| {
+        if (tre.extractFileData(tre_data, ae.offset, ae.size)) |raw| {
+            return reputation_mod.parseAttitudeAuto(allocator, raw);
+        } else |_| {}
+    }
+    return reputation_mod.defaultAttitude();
+}
+
+fn loadLandingFeesFromTre(allocator: std.mem.Allocator, tre_index: *const tre.TreIndex, tre_data: []const u8) landing_fees_mod.LandingFees {
+    if (tre_index.findEntry(landing_fees_mod.LANDFEE_IFF)) |le| {
+        if (tre.extractFileData(tre_data, le.offset, le.size)) |raw| {
+            if (landing_fees_mod.parseLandingFees(allocator, raw)) |lf| return lf else |_| {}
+        } else |_| {}
+    }
+    return .{ .fee = landing_fees_mod.DEFAULT_FEE };
+}
+
 fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTerminal) void {
     // Initialize new game save data with registered name/callsign and edition defaults
     var save = save_game_mod.SaveGameData{};
@@ -1059,6 +1093,8 @@ fn completeRegistration(state: *GameState, qt: *const quine_terminal_mod.QuineTe
     save.current_base = state.edition.startingBase();
     save.current_system = resolveSystemForBase(state, save.current_base);
     campaign_mod.initForEdition(&save, state.edition == .righteous_fire);
+    state.reputation = reputation_mod.PlayerReputation.init(state.reputation.attitude);
+    state.reputation.syncToSave(&save.standings);
     if (state.edition == .righteous_fire) {
         // Righteous Fire starter Centurion comes equipped with a Jump Drive (`0x43`)
         save.equipment_ids[0] = 0x43;
@@ -1111,11 +1147,15 @@ fn captureSaveData(state: *const GameState) save_game_mod.SaveGameData {
     }
 
     // Sync ship hull & shield health
+    save.tractor_installed = hasTractorBeamInstalled(&save);
     if (state.space_flight) |sf| {
         ship_dealer_ui_mod.syncHealthToSave(&save, sf.health);
+        save.tractor_active = save.tractor_installed and sf.combat.tractor.active;
     } else {
         ship_dealer_ui_mod.ensureShipHealthInitialized(&save);
+        if (!save.tractor_installed) save.tractor_active = false;
     }
+    state.reputation.syncToSave(&save.standings);
 
     // Sync cargo hold
     save.cargo_capacity = state.player_cargo.capacity;
@@ -1174,6 +1214,8 @@ fn applyLoadedSave(state: *GameState, loaded: save_game_mod.SaveGameData) void {
     state.current_save = loaded;
     ship_dealer_ui_mod.ensureShipHealthInitialized(&state.current_save.?);
     campaign_mod.normalizeForEdition(&state.current_save.?, state.edition == .righteous_fire);
+    state.reputation = reputation_mod.PlayerReputation.initFromSave(state.reputation.attitude, loaded.standings);
+    state.reputation.syncToSave(&state.current_save.?.standings);
     state.player_credits = loaded.credits;
     const cap = if (loaded.cargo_capacity > 0) loaded.cargo_capacity else state.edition.startingCargoCapacity();
     var hold = tractor_cargo_mod.CargoHold.init(cap);
@@ -1186,6 +1228,7 @@ fn applyLoadedSave(state: *GameState, loaded: save_game_mod.SaveGameData) void {
     state.player_cargo = hold;
     state.active_mission_count = 0;
     state.pending_plot_mission = false;
+    state.pending_guild_join = .none;
     state.base_status_timer = 0;
     state.base_status_len = 0;
     restoreActivePlotMissionFromSave(state);
@@ -1386,6 +1429,10 @@ fn updateSaveLoad(state: *GameState) void {
         .active_missions = state.active_missions[0..state.active_mission_count],
         .base_registry = if (state.base_registry) |*reg| reg else null,
         .campaign_hint = campaign_hint,
+        .standings = state.reputation.standings,
+        .kills_by_faction = if (state.current_save) |sv| sv.kills_by_faction else @splat(0),
+        .merchants_guild = if (state.current_save) |*sv| mission_computer_ui_mod.GuildKind.merchants.isMember(sv) else false,
+        .mercenaries_guild = if (state.current_save) |*sv| mission_computer_ui_mod.GuildKind.mercenaries.isMember(sv) else false,
     };
 
     const font_ptr: ?*const text_mod.Font = if (state.quine_font) |*f| f else if (state.title_font) |*f| f else null;
@@ -1479,13 +1526,24 @@ fn openMissionComputer(state: *GameState) void {
     else
         null;
 
-    const ui = mission_computer_ui_mod.MissionComputerUI.init(
+    const scene_id = state.state_machine.current_scene orelse 0;
+    const guild: mission_computer_ui_mod.GuildKind = if (scene_id == 59)
+        .mercenaries
+    else if (scene_id == 61)
+        .merchants
+    else
+        .none;
+    const is_member = guild.isMember(ensureCurrentSave(state));
+
+    const ui = mission_computer_ui_mod.MissionComputerUI.initForGuild(
         state.allocator,
         misntext_data,
         &optshps_pak,
         &optpals_pak,
         state.active_missions[0..state.active_mission_count],
         state.frame_count + 1,
+        guild,
+        is_member,
     ) catch |err| {
         std.debug.print("Failed to open Mission Computer: {}\n", .{err});
         return;
@@ -1782,6 +1840,8 @@ fn processCompletedMissions(state: *GameState, sf_opt: ?*space_flight_mod.SpaceF
     var total_paid: i32 = 0;
     var completed_any = false;
     var completed_plot = false;
+    var completed_cargo = false;
+    var completed_combat = false;
     var write_idx: usize = 0;
     for (0..state.active_mission_count) |i| {
         const m = state.active_missions[i];
@@ -1789,6 +1849,7 @@ fn processCompletedMissions(state: *GameState, sf_opt: ?*space_flight_mod.SpaceF
             completed_any = true;
             total_paid +|= m.reward;
             if (m.is_plot) completed_plot = true;
+            if (m.kind == .cargo) completed_cargo = true else completed_combat = true;
         } else {
             state.active_missions[write_idx] = m;
             write_idx += 1;
@@ -1802,6 +1863,21 @@ fn processCompletedMissions(state: *GameState, sf_opt: ?*space_flight_mod.SpaceF
     if (total_paid > 0) {
         state.player_credits +|= total_paid;
         save.credits = state.player_credits;
+    }
+    if (completed_cargo) {
+        state.reputation.modifyStanding(.merchant, 4);
+    }
+    if (completed_combat) {
+        state.reputation.modifyStanding(.confed, 4);
+        state.reputation.modifyStanding(.militia, 3);
+    }
+    if (completed_plot) {
+        state.reputation.modifyStanding(.confed, 4);
+        state.reputation.modifyStanding(.merchant, 4);
+    }
+    state.reputation.syncToSave(&save.standings);
+    if (sf_opt) |sf| {
+        sf.combat.syncReputation(&state.reputation);
     }
 
     var msg_buf: [64]u8 = undefined;
@@ -1852,6 +1928,10 @@ fn loadSystemIntoSpaceFlight(
     const save = ensureCurrentSave(state);
     save.current_system = system_id;
     sf.jump_drive.installed = hasJumpDriveInstalled(save);
+    sf.combat.tractor.installed = hasTractorBeamInstalled(save);
+    sf.combat.tractor.active = save.tractor_active and sf.combat.tractor.installed;
+    sf.combat.cargo_free_space = state.player_cargo.freeSpace();
+    sf.combat.syncReputation(&state.reputation);
     const wptr: ?*const weapons_mod.WeaponData = if (state.weapon_data) |*wd| wd else null;
     sf.combat.loadout = space_combat_mod.WeaponLoadout.fromSave(save, wptr);
 
@@ -2212,14 +2292,26 @@ fn updateSpaceFlight(state: *GameState) void {
                 save.current_system = landed_sys;
                 ship_dealer_ui_mod.syncHealthToSave(save, landed_health);
 
-                // Complete any Cargo delivery missions targeting this base
+                // Complete any Cargo delivery missions targeting this base & charge standing-adjusted landing fee
+                var landing_fee_paid: i32 = 0;
                 if (state.base_registry) |br| {
                     if (br.findByIndex(base_idx)) |b| {
+                        const base_fac = reputation_mod.factionForBaseType(b.base_type);
+                        landing_fee_paid = state.landing_fees.deductAdjustedFee(
+                            &state.player_credits,
+                            state.reputation.getStanding(base_fac),
+                        );
+                        save.credits = state.player_credits;
                         for (state.active_missions[0..state.active_mission_count]) |*m| {
                             _ = m.recordBaseLanding(b.name);
                         }
                         processCompletedMissions(state, null);
                     }
+                }
+                if (landing_fee_paid > 0 and state.base_status_timer == 0) {
+                    var fee_buf: [48]u8 = undefined;
+                    const fee_msg = std.fmt.bufPrint(&fee_buf, "DOCKING FEE: -{d} CR", .{landing_fee_paid}) catch "DOCKED";
+                    setBaseStatus(state, fee_msg);
                 }
 
                 state.state_machine.transition(.landed) catch return;
@@ -2249,6 +2341,7 @@ fn updateSpaceFlight(state: *GameState) void {
     }
     state.prev_afterburner = input.afterburner;
 
+    sf.combat.cargo_free_space = state.player_cargo.freeSpace();
     sf.update(input, dt);
     if (ap_before_update and !sf.autopilot.isEngaged()) {
         // Zero sticky keyboard throttle on autopilot arrival/interrupt so the ship holds station
@@ -2297,6 +2390,44 @@ fn updateSpaceFlight(state: *GameState) void {
         const save = ensureCurrentSave(state);
         state.player_credits +|= cres.bounties_earned;
         save.credits = state.player_credits;
+    }
+    // Apply per-faction kill statistics & live reputation shifts
+    var any_faction_kill = false;
+    for (cres.killed_faction_counts, 0..) |cnt, fi| {
+        if (cnt == 0) continue;
+        any_faction_kill = true;
+        const save = ensureCurrentSave(state);
+        save.kills_by_faction[fi] +|= cnt;
+        const fac: reputation_mod.Faction = @enumFromInt(@as(u8, @intCast(fi)));
+        var kc: u8 = 0;
+        while (kc < cnt) : (kc += 1) {
+            state.reputation.applyKill(fac);
+        }
+    }
+    if (any_faction_kill) {
+        const save = ensureCurrentSave(state);
+        state.reputation.syncToSave(&save.standings);
+        sf.combat.syncReputation(&state.reputation);
+    }
+    // Scoop tractorable floating cargo pods into the live CargoHold
+    if (cres.collected_cargo_count > 0) {
+        var added_units: u16 = 0;
+        for (cres.collected_cargo[0..cres.collected_cargo_count]) |pod| {
+            if (state.player_cargo.addCargo(pod.commodity_id, pod.quantity)) {
+                added_units += pod.quantity;
+            }
+        }
+        if (added_units > 0) {
+            playSfx(state, .comm_beep);
+            var cbuf: [48]u8 = undefined;
+            const cmsg = std.fmt.bufPrint(&cbuf, "CARGO SCOOPED! ({d}/{d} T)", .{
+                state.player_cargo.used,
+                state.player_cargo.capacity,
+            }) catch "CARGO SCOOPED!";
+            sf.setStatus(cmsg);
+        }
+    } else if (cres.cargo_hold_full_blocked and sf.status_timer == 0) {
+        sf.setStatus("CARGO HOLD FULL!");
     }
     if (cres.hostiles_destroyed > 0) {
         const sys_str = sf.system_name[0..sf.system_name_len];
@@ -2633,6 +2764,7 @@ fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
         state.active_conversation = null;
     }
     state.pending_plot_mission = false;
+    state.pending_guild_join = .none;
 
     state.conversation_count +%= 1;
 
@@ -2651,18 +2783,20 @@ fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
 
     const script_stem: []const u8 = blk: {
         // Guild NPCs (Scene 59 Mercenaries' Guild Receptionist, Scene 61 Merchants' Guild Master)
+        // Authentic PFC mapping: *1 = already member, *2 = join offer (1000/5000 cr), *3 = insufficient funds
         const scene_id = state.state_machine.current_scene orelse 0;
         if (region.sprite_id == 223 and (scene_id == 59 or scene_id == 61)) {
-            const variant = state.conversation_count % 3;
-            if (scene_id == 59) {
-                fallback_speaker = "Mercenaries' Guild";
-                const scripts = [_][]const u8{ "MERCGLD1", "MERCGLD2", "MERCGLD3" };
-                break :blk scripts[variant];
-            } else {
-                fallback_speaker = "Merchants' Guild";
-                const scripts = [_][]const u8{ "MRCHGLD1", "MRCHGLD2", "MRCHGLD3" };
-                break :blk scripts[variant];
+            const guild: mission_computer_ui_mod.GuildKind = if (scene_id == 59) .mercenaries else .merchants;
+            fallback_speaker = guild.displayName();
+            const save = ensureCurrentSave(state);
+            if (guild.isMember(save)) {
+                break :blk if (guild == .mercenaries) "MERCGLD1" else "MRCHGLD1";
             }
+            if (state.player_credits >= guild.fee()) {
+                state.pending_guild_join = guild;
+                break :blk if (guild == .mercenaries) "MERCGLD2" else "MRCHGLD2";
+            }
+            break :blk if (guild == .mercenaries) "MERCGLD3" else "MRCHGLD3";
         }
 
         // Named bar / office fixers (matched against active campaign chapter first)
@@ -2716,6 +2850,7 @@ fn openConversation(state: *GameState, region: click_region.ClickRegion) void {
     ) catch |err| {
         std.debug.print("Warning: failed to open conversation '{s}': {}\n", .{ script_stem, err });
         state.pending_plot_mission = false;
+        state.pending_guild_join = .none;
         state.state_machine.transition(.landed) catch {};
         return;
     };
@@ -2742,11 +2877,38 @@ fn finishConversation(state: *GameState) void {
     state.pending_ship_purchase = null;
     const offer_plot = state.pending_plot_mission;
     state.pending_plot_mission = false;
+    const join_guild = state.pending_guild_join;
+    state.pending_guild_join = .none;
 
     state.state_machine.transition(.landed) catch return;
 
     if (offer_plot and accepted_plot) {
         activateCurrentPlotMission(state);
+    }
+
+    if (join_guild != .none and accepted_plot) {
+        const fee = join_guild.fee();
+        if (state.player_credits >= fee) {
+            const save = ensureCurrentSave(state);
+            state.player_credits -= fee;
+            save.credits = state.player_credits;
+            join_guild.setMember(save);
+            if (join_guild == .merchants) {
+                state.reputation.modifyStanding(.merchant, 10);
+            } else {
+                state.reputation.modifyStanding(.militia, 10);
+            }
+            state.reputation.syncToSave(&save.standings);
+            playSfx(state, .comm_beep);
+            if (state.game_audio) |*ga| {
+                ga.playVictoryFanfare(&state.tre_index, state.tre_data);
+            }
+            var gbuf: [64]u8 = undefined;
+            const gmsg = std.fmt.bufPrint(&gbuf, "JOINED {s}! (-{d} CR)", .{ join_guild.displayName(), fee }) catch "JOINED GUILD!";
+            setBaseStatus(state, gmsg);
+            performAutoSaveNow(state);
+            std.debug.print("{s} (credits={d})\n", .{ gmsg, state.player_credits });
+        }
     }
 
     var completed_ship_purchase = false;
@@ -2759,6 +2921,8 @@ fn finishConversation(state: *GameState) void {
             save.current_ship_id = deal.target_ship_id;
             save.equipment_count = 0;
             save.equipment_ids = @splat(0);
+            save.tractor_installed = false;
+            save.tractor_active = false;
             ship_dealer_ui_mod.initShipHealthOnSave(save, deal.target_ship_id);
 
             // Transfer existing cargo into the new ship's cargo hold (clamped to new capacity)
@@ -3162,6 +3326,7 @@ fn initGameState(
         .active_conversation = null,
         .pending_ship_purchase = null,
         .pending_plot_mission = false,
+        .pending_guild_join = .none,
         .base_status_msg = @splat(0),
         .base_status_len = 0,
         .base_status_timer = 0,
@@ -3180,6 +3345,8 @@ fn initGameState(
         .nav_map_ui = null,
         .player_credits = initial_edition.startingCredits(),
         .player_cargo = tractor_cargo_mod.CargoHold.init(initial_edition.startingCargoCapacity()),
+        .reputation = reputation_mod.PlayerReputation.init(loadAttitudeFromTre(allocator, &tre_index, tre_data)),
+        .landing_fees = loadLandingFeesFromTre(allocator, &tre_index, tre_data),
         .current_bg = null,
         .current_overlays = &.{},
         .click_regions = &.{},

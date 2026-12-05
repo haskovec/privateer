@@ -11,6 +11,10 @@
 
 const std = @import("std");
 const iff = @import("../formats/iff.zig");
+const spawning = @import("../combat/spawning.zig");
+
+/// Filename inside `PRIV.TRE` / `RF.TRE`.
+pub const ATTITUDE_IFF = "ATTITUDE.IFF";
 
 /// Maximum number of factions supported.
 pub const MAX_FACTIONS = 8;
@@ -26,6 +30,111 @@ pub const Faction = enum(u8) {
 };
 
 pub const FACTION_COUNT = 6;
+
+pub fn factionName(f: Faction) []const u8 {
+    return switch (f) {
+        .confed => "Confed",
+        .militia => "Militia",
+        .merchant => "Merchants",
+        .pirate => "Pirates",
+        .kilrathi => "Kilrathi",
+        .retro => "Retros",
+    };
+}
+
+pub fn standingLabel(standing: i16) []const u8 {
+    if (standing >= 50) return "ALLIED";
+    if (standing >= 15) return "FRIEND";
+    if (standing > -30) return "NEUTRAL";
+    if (standing > -60) return "UNFRND";
+    return "HOSTILE";
+}
+
+pub fn factionFromSpawn(sf: spawning.SpawnFaction) Faction {
+    return switch (sf) {
+        .confed => .confed,
+        .militia => .militia,
+        .merchant => .merchant,
+        .pirate => .pirate,
+        .kilrathi => .kilrathi,
+        .retro => .retro,
+    };
+}
+
+/// Map a `BASES.IFF` base type (`1..6`) to its governing faction for docking fees & hails.
+pub fn factionForBaseType(base_type: u8) Faction {
+    return switch (base_type) {
+        5 => .pirate, // Pirate base (e.g. Oakham, Tuck's)
+        6 => .confed, // Military / major hub (e.g. Perry Naval Base, New Detroit, Oxford)
+        1, 2, 3, 4 => .merchant, // Pleasure, Refinery, Mining, Agricultural
+        else => .militia,
+    };
+}
+
+/// Authentic default Wing Commander: Privateer faction dispositions and kill matrix.
+pub fn defaultAttitude() AttitudeData {
+    var data = AttitudeData{
+        .faction_count = FACTION_COUNT,
+        .initial_dispositions = .{ 25, 25, 0, -50, -75, -50, 0, 0 },
+        .kill_matrix = @splat(@splat(0)),
+        .hostility_threshold = -30,
+    };
+    // Rows: killed faction; Cols: [confed, militia, merchant, pirate, kilrathi, retro]
+    // Killing Confed
+    data.kill_matrix[0][0] = -10;
+    data.kill_matrix[0][1] = -6;
+    data.kill_matrix[0][2] = -4;
+    data.kill_matrix[0][3] = 4;
+    data.kill_matrix[0][4] = 3;
+    data.kill_matrix[0][5] = 2;
+    // Killing Militia
+    data.kill_matrix[1][0] = -6;
+    data.kill_matrix[1][1] = -10;
+    data.kill_matrix[1][2] = -4;
+    data.kill_matrix[1][3] = 4;
+    data.kill_matrix[1][5] = 2;
+    // Killing Merchant
+    data.kill_matrix[2][0] = -5;
+    data.kill_matrix[2][1] = -5;
+    data.kill_matrix[2][2] = -10;
+    data.kill_matrix[2][3] = 5;
+    data.kill_matrix[2][5] = 2;
+    // Killing Pirate
+    data.kill_matrix[3][0] = 5;
+    data.kill_matrix[3][1] = 3;
+    data.kill_matrix[3][2] = 2;
+    data.kill_matrix[3][3] = -10;
+    // Killing Kilrathi
+    data.kill_matrix[4][0] = 6;
+    data.kill_matrix[4][1] = 4;
+    data.kill_matrix[4][2] = 3;
+    data.kill_matrix[4][4] = -10;
+    // Killing Retro
+    data.kill_matrix[5][0] = 4;
+    data.kill_matrix[5][1] = 4;
+    data.kill_matrix[5][2] = 5;
+    data.kill_matrix[5][5] = -10;
+    return data;
+}
+
+/// Parse `ATTITUDE.IFF` when in `DISP`/`KMAT`/`THRS` format (with a populated kill matrix),
+/// or fall back cleanly to `defaultAttitude()` when loading Origin's raw `AROW` table format
+/// (which has no `KMAT` chunk).
+pub fn parseAttitudeAuto(allocator: std.mem.Allocator, data: []const u8) AttitudeData {
+    const parsed = parseAttitude(allocator, data) catch return defaultAttitude();
+    var has_kmat = false;
+    for (0..parsed.faction_count) |r| {
+        for (0..parsed.faction_count) |c| {
+            if (parsed.kill_matrix[r][c] != 0) {
+                has_kmat = true;
+                break;
+            }
+        }
+        if (has_kmat) break;
+    }
+    if (!has_kmat) return defaultAttitude();
+    return parsed;
+}
 
 /// Faction attitude data loaded from ATTITUDE.IFF.
 pub const AttitudeData = struct {
@@ -110,6 +219,36 @@ pub const PlayerReputation = struct {
             .standings = attitude.initial_dispositions,
             .attitude = attitude,
         };
+    }
+
+    /// Restore from saved standings (falling back to initial dispositions if all zero,
+    /// e.g. for legacy saves created before live reputation tracking).
+    pub fn initFromSave(attitude: AttitudeData, saved: [MAX_FACTIONS]i16) PlayerReputation {
+        var all_zero = true;
+        for (saved[0..FACTION_COUNT]) |s| {
+            if (s != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        return .{
+            .standings = if (all_zero) attitude.initial_dispositions else saved,
+            .attitude = attitude,
+        };
+    }
+
+    /// Copy live standings back into a `SaveGameData.standings` array.
+    pub fn syncToSave(self: *const PlayerReputation, dst: *[MAX_FACTIONS]i16) void {
+        dst.* = self.standings;
+    }
+
+    /// Build a compact per-faction hostility array for `CombatEngine`.
+    pub fn hostilityFlags(self: *const PlayerReputation) [FACTION_COUNT]bool {
+        var flags: [FACTION_COUNT]bool = @splat(false);
+        for (0..FACTION_COUNT) |i| {
+            flags[i] = self.standings[i] < self.attitude.hostility_threshold;
+        }
+        return flags;
     }
 
     /// Get the player's current standing with a faction.

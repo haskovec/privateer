@@ -177,9 +177,13 @@ pub const AiController = struct {
         targets: []const AiTarget,
         dt: f32,
     ) AiAction {
-        // Step 1: Check if we should flee (health critical)
-        if (self.shouldFlee(health)) {
+        // Step 1: Check if we should flee (health critical AND an active hostile threat exists)
+        const has_threat = self.hasHostileTarget(targets);
+        if (self.shouldFlee(health) and has_threat) {
             self.state = .flee;
+        } else if (self.state == .flee and !has_threat) {
+            self.state = .patrol;
+            self.target_index = null;
         }
 
         // Step 2: Find/validate target
@@ -212,6 +216,14 @@ pub const AiController = struct {
         if (total_max <= 0) return true;
         const shield_fraction = total_shield / total_max;
         return shield_fraction < self.constants.flee_threshold;
+    }
+
+    /// True if any target in `targets` is hostile to this AI.
+    fn hasHostileTarget(self: *const AiController, targets: []const AiTarget) bool {
+        for (targets) |t| {
+            if (self.isHostile(t.faction)) return true;
+        }
+        return false;
     }
 
     /// Find the nearest hostile target, or clear target if invalid.

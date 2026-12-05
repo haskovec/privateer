@@ -14,6 +14,7 @@ const options_scene = @import("../game/options_scene.zig");
 const bases = @import("../game/bases.zig");
 const save_slots = @import("../persistence/save_slots.zig");
 const tractor_cargo = @import("../combat/tractor_cargo.zig");
+const reputation = @import("../economy/reputation.zig");
 const mission_computer_ui = @import("mission_computer_ui.zig");
 const sdl_raw = @import("../sdl.zig").raw;
 
@@ -87,6 +88,10 @@ pub const RenderContext = struct {
     active_missions: []const mission_computer_ui.MissionOffer = &.{},
     base_registry: ?*const bases.BaseRegistry = null,
     campaign_hint: []const u8 = "",
+    standings: [reputation.MAX_FACTIONS]i16 = .{ 25, 25, 0, -50, -75, -50, 0, 0 },
+    kills_by_faction: [reputation.FACTION_COUNT]u32 = @splat(0),
+    merchants_guild: bool = false,
+    mercenaries_guild: bool = false,
 };
 
 /// Map a numeric ship ID to its display name.
@@ -113,6 +118,8 @@ pub const SaveLoadUI = struct {
     selected_row: usize = 0,
     /// Selected mission page index in MISSIONS view.
     mission_idx: usize = 0,
+    /// Sub-page in FIN view (`0` = Financial & Guilds, `1` = Faction Standings & Kills).
+    fin_page: u8 = 0,
     /// Transient status message shown along the bottom of the LCD.
     status_buf: [32]u8 = @splat(0),
     status_len: usize = 0,
@@ -290,6 +297,8 @@ pub const SaveLoadUI = struct {
                 if (mission_count > 0) {
                     self.mission_idx = if (self.mission_idx == 0) mission_count - 1 else self.mission_idx - 1;
                 }
+            } else if (self.mode == .fin) {
+                self.fin_page = 1 - self.fin_page;
             } else {
                 const count = self.rowCount();
                 if (count > 0) {
@@ -303,6 +312,8 @@ pub const SaveLoadUI = struct {
                 if (mission_count > 0) {
                     self.mission_idx = (self.mission_idx + 1) % mission_count;
                 }
+            } else if (self.mode == .fin) {
+                self.fin_page = 1 - self.fin_page;
             } else {
                 const count = self.rowCount();
                 if (count > 0) {
@@ -311,12 +322,20 @@ pub const SaveLoadUI = struct {
             }
             return .none;
         }
-        if (key == sdl_raw.SDLK_LEFT and self.mode == .missions and mission_count > 0) {
-            self.mission_idx = if (self.mission_idx == 0) mission_count - 1 else self.mission_idx - 1;
+        if (key == sdl_raw.SDLK_LEFT) {
+            if (self.mode == .missions and mission_count > 0) {
+                self.mission_idx = if (self.mission_idx == 0) mission_count - 1 else self.mission_idx - 1;
+            } else if (self.mode == .fin) {
+                self.fin_page = 1 - self.fin_page;
+            }
             return .none;
         }
-        if (key == sdl_raw.SDLK_RIGHT and self.mode == .missions and mission_count > 0) {
-            self.mission_idx = (self.mission_idx + 1) % mission_count;
+        if (key == sdl_raw.SDLK_RIGHT) {
+            if (self.mode == .missions and mission_count > 0) {
+                self.mission_idx = (self.mission_idx + 1) % mission_count;
+            } else if (self.mode == .fin) {
+                self.fin_page = 1 - self.fin_page;
+            }
             return .none;
         }
 
@@ -469,7 +488,8 @@ pub const SaveLoadUI = struct {
                     .load => "Click/Enter:Load Del",
                     .save => "Click/Enter:Save Del",
                     .missions => "Arrows:Next  PWR:Exit",
-                    .fin, .man => "SAVE/LOAD or PWR:Exit",
+                    .fin => if (self.fin_page == 0) "Arrows:Standings PWR" else "Arrows:Summary   PWR",
+                    .man => "SAVE/LOAD or PWR:Exit",
                 };
                 drawTrimmed(f, fb, LCD.x, LCD.status_y, hint);
             }
@@ -598,24 +618,53 @@ pub const SaveLoadUI = struct {
     }
 
     fn renderFinancial(
-        _: *const SaveLoadUI,
+        self: *const SaveLoadUI,
         fb: *framebuffer_mod.Framebuffer,
         f: *const text_mod.Font,
         ctx: RenderContext,
     ) void {
+        var buf: [48]u8 = undefined;
+        if (self.fin_page == 1) {
+            drawTrimmed(f, fb, LCD.x, LCD.header_y, "=== STANDINGS ===");
+            var total_kills: u32 = 0;
+            for (ctx.kills_by_faction) |k| total_kills += k;
+            drawTrimmed(f, fb, LCD.x, LCD.sub_y, std.fmt.bufPrint(&buf, "Kills: {d}", .{total_kills}) catch "");
+
+            const factions = [_]reputation.Faction{ .confed, .militia, .merchant, .pirate, .kilrathi, .retro };
+            for (factions, 0..) |fac, i| {
+                const st = ctx.standings[@intFromEnum(fac)];
+                const ry: u16 = LCD.list_y + 2 + @as(u16, @intCast(i)) * 12;
+                const line = std.fmt.bufPrint(&buf, "{s}: {d} {s}", .{
+                    reputation.factionName(fac)[0..@min(reputation.factionName(fac).len, 6)],
+                    st,
+                    reputation.standingLabel(st),
+                }) catch "";
+                drawTrimmed(f, fb, LCD.x, ry, line);
+            }
+            return;
+        }
+
         drawTrimmed(f, fb, LCD.x, LCD.header_y, "=== FINANCIAL ===");
         drawTrimmed(f, fb, LCD.x, LCD.sub_y, ctx.edition_name);
 
-        var buf: [48]u8 = undefined;
         const name_str = if (ctx.pilot_name.len > 0) ctx.pilot_name else "Unregistered";
         const cs_str = if (ctx.pilot_callsign.len > 0) ctx.pilot_callsign else "---";
 
-        drawTrimmed(f, fb, LCD.x, LCD.list_y + 4, std.fmt.bufPrint(&buf, "Pilot: {s}", .{name_str}) catch "");
-        drawTrimmed(f, fb, LCD.x, LCD.list_y + 16, std.fmt.bufPrint(&buf, "Call:  {s}", .{cs_str}) catch "");
-        drawTrimmed(f, fb, LCD.x, LCD.list_y + 32, std.fmt.bufPrint(&buf, "Credits: {d}", .{ctx.credits}) catch "");
-        drawTrimmed(f, fb, LCD.x, LCD.list_y + 46, std.fmt.bufPrint(&buf, "Ship:  {s}", .{ctx.ship_name}) catch "");
-        drawTrimmed(f, fb, LCD.x, LCD.list_y + 60, std.fmt.bufPrint(&buf, "Base:  {s}", .{ctx.base_name}) catch "");
-        drawTrimmed(f, fb, LCD.x, LCD.list_y + 76, std.fmt.bufPrint(&buf, "Missions: {d}", .{ctx.active_missions.len}) catch "");
+        drawTrimmed(f, fb, LCD.x, LCD.list_y + 2, std.fmt.bufPrint(&buf, "Pilot: {s}", .{name_str}) catch "");
+        drawTrimmed(f, fb, LCD.x, LCD.list_y + 13, std.fmt.bufPrint(&buf, "Call:  {s}", .{cs_str}) catch "");
+        drawTrimmed(f, fb, LCD.x, LCD.list_y + 26, std.fmt.bufPrint(&buf, "Credits: {d}", .{ctx.credits}) catch "");
+        drawTrimmed(f, fb, LCD.x, LCD.list_y + 39, std.fmt.bufPrint(&buf, "Ship:  {s}", .{ctx.ship_name}) catch "");
+        drawTrimmed(f, fb, LCD.x, LCD.list_y + 52, std.fmt.bufPrint(&buf, "Base:  {s}", .{ctx.base_name}) catch "");
+        drawTrimmed(f, fb, LCD.x, LCD.list_y + 65, std.fmt.bufPrint(&buf, "Missions: {d}", .{ctx.active_missions.len}) catch "");
+        const guild_str: []const u8 = if (ctx.merchants_guild and ctx.mercenaries_guild)
+            "Guild: Merch + Merc"
+        else if (ctx.merchants_guild)
+            "Guild: Merchants"
+        else if (ctx.mercenaries_guild)
+            "Guild: Mercenaries"
+        else
+            "Guild: None";
+        drawTrimmed(f, fb, LCD.x, LCD.list_y + 79, guild_str);
     }
 
     fn renderManifest(

@@ -19,10 +19,25 @@ pub const LandingFeeError = error{
     InsufficientCredits,
 };
 
+/// Filename inside `PRIV.TRE` / `RF.TRE`.
+pub const LANDFEE_IFF = "LANDFEE.IFF";
+/// Classic default landing fee (50 credits, matching `LANDFEE.IFF`).
+pub const DEFAULT_FEE: i32 = 50;
+
 /// Landing fee configuration loaded from LANDFEE.IFF.
 pub const LandingFees = struct {
     /// The fee charged when landing at any base.
-    fee: i32,
+    fee: i32 = DEFAULT_FEE,
+
+    /// Compute the adjusted docking fee based on the player's standing with the base's faction:
+    ///   - Allied (`>= 50`):  half fee (friendly discount)
+    ///   - Hostile (`< -30`): 4x surcharge (bribe / clearance fee)
+    ///   - Otherwise:         standard `LANDFEE.IFF` fee
+    pub fn feeForStanding(self: *const LandingFees, standing: i16) i32 {
+        if (standing >= 50) return @max(@as(i32, 0), @divTrunc(self.fee, 2));
+        if (standing < -30) return self.fee * 4;
+        return self.fee;
+    }
 
     /// Deduct the landing fee from the player's credits.
     /// Returns the fee amount deducted.
@@ -30,6 +45,16 @@ pub const LandingFees = struct {
         if (credits.* < self.fee) return LandingFeeError.InsufficientCredits;
         credits.* -= self.fee;
         return self.fee;
+    }
+
+    /// Deduct a standing-adjusted landing fee, never soft-locking a bankrupt pilot.
+    /// Returns the actual credits deducted (0 if waived due to low funds).
+    pub fn deductAdjustedFee(self: *const LandingFees, credits: *i32, standing: i16) i32 {
+        const due = self.feeForStanding(standing);
+        if (due <= 0) return 0;
+        if (credits.* < due) return 0;
+        credits.* -= due;
+        return due;
     }
 };
 

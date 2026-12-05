@@ -24,8 +24,8 @@ star systems. This project faithfully recreates that experience with enhanced gr
 2. **Choose an Edition & Start a New Game:** Run `zig build run`. When both `PRIV.TRE` and `RF.TRE` are present, the launch-time **Edition Selector** lets you pick **Wing Commander: Privateer** (starts on **Achilles / Troy** in a Tarsus) or **Privateer: Righteous Fire** (starts on **Jolson** in a Centurion), playing that edition's opening movie (press `Esc`/click to skip). You can also launch directly with `--edition privateer` or `--edition rf` (`--rf`). On the title screen, click **New Game** (or press `N`) and register your pilot name and callsign on the **Quine 4000** terminal.
 3. **Explore the Base:** Move the crosshair over the scene to highlight hotspots and left-click to move between rooms:
    - **Landing Pad:** Click your ship (**Launch**) to take off into space, or enter the **Main Concourse**.
-   - **Main Concourse:** Central hub leading to the **Commodity Exchange** (buy low, sell high across different base types), **Mission Computer** (accept patrol, cargo, scout, and bounty contracts for credits), **Bar** (rumors and plot fixers), **Ship Dealer** (repair hull/armor, upgrade gear, or buy a new ship), and guild terminals.
-4. **Fly, Trade, and Fight in Space:** Once launched, open the **Nav Map** (`N`) to pick a destination (base, nav point, or jump point), engage **Autopilot** (`A`) to travel between nav points, and activate your **Jump Drive** (`J`) inside jump points to reach neighboring systems. Hail bases via **Comms** (`C`) to request landing clearance and dock.
+   - **Main Concourse:** Central hub leading to the **Commodity Exchange** (buy low, sell high across different base types), **Mission Computer** (accept patrol, cargo, scout, and bounty contracts for credits), **Bar** (rumors and plot fixers), **Ship Dealer** (repair hull/armor, upgrade gear including the **Tractor Beam**, or buy a new ship), and **Merchants' Guild** (1,000 cr) / **Mercenaries' Guild** (5,000 cr) halls offering premium high-payout guild contracts once you join.
+4. **Fly, Trade, Salvage, and Fight in Space:** Once launched, open the **Nav Map** (`N`) to pick a destination (base, nav point, or jump point), engage **Autopilot** (`A`) to travel between nav points, and activate your **Jump Drive** (`J`) inside jump points to reach neighboring systems. Destroyed ships drop 3D salvageable cargo pods you can pull into your hold with an installed **Tractor Beam** (`B`). Combat kills and completed contracts dynamically shift your live **Faction Standings** (viewable in the Quine 4000 PDA `F` Financial tab via Arrow keys), affecting NPC hostility and base docking fees (`LANDFEE.IFF`). Hail bases via **Comms** (`C`) to request landing clearance and dock.
 5. **Follow the Story Campaign:** Both the 23-mission **Original Privateer** storyline (`S0`–`S7`: Sandoval → Tayla → Roman Lynch → Masterson → Lynn Murphy & Dr. Monkhouse → Taryn Cross → Sandra Goodin & Admiral Terrell, including the **Steltek Gun** milestone in Delta Prime) and the 26-mission **Righteous Fire** storyline (`S8`–`S14`: Tayla → Lynn Murphy → Sandra Goodin → Masterson → Sociologist Monte → Admiral Terrell → Mordecai Jones in Eden, including the **Boosted Steltek Gun**) are playable end-to-end. Open the **Quine 4000 PDA** (`Q` while landed) and select the **Missions** (`M`) tab at any time to see your next story fixer and base, or track active `[PLOT]` objectives and briefings loaded directly from `MISSIONS/S*.IFF`. Campaign progress persists automatically in `PSVG` save files.
 
 ### Controls & Keyboard Bindings
@@ -51,7 +51,7 @@ star systems. This project faithfully recreates that experience with enhanced gr
 
 | Screen | Keys | Action |
 |---|---|---|
-| **Quine 4000 PDA** | `S` / `L` / `M` / `F` / `C` | Switch tabs: **S**ave, **L**oad, **M**issions, **F**inancial, **C**argo Manifest |
+| **Quine 4000 PDA** | `S` / `L` / `M` / `F` / `C` | Switch tabs: **S**ave, **L**oad, **M**issions (Campaign Log), **F**inancial & Faction Standings (Arrows toggle page), **C**argo Manifest |
 | **Quine 4000 PDA** | `Up` / `Down` / `0`–`9` / `Enter` / `Del` | Select save slot, quick-pick slot `0`–`9`, confirm (`Enter`/`Space`), delete slot (`Del`/`Backspace`), `Left`/`Right` to browse missions, `Esc` to close |
 | **Commodity Exchange** | `Up` / `Down` / `B` / `S` / `Enter` | Select commodity, switch **B**uy (`Right`) / **S**ell (`Left`), execute trade (`Enter`/`Space`), `Esc` to exit |
 | **Mission Computer** | `Up` / `Down` / `Left` / `Right` / `A` | Browse mission offers, accept (`A`/`Enter`/`Space`), `Esc` to exit |
@@ -84,6 +84,7 @@ star systems. This project faithfully recreates that experience with enhanced gr
 | `T` / `Shift + T` | Cycle targets forward / backward |
 | `H` | Target nearest hostile |
 | `I` | Toggle **ITTS** predictive lead targeting reticle |
+| `B` | Toggle **Tractor Beam** (when installed) to pull floating cargo salvage pods into your hold |
 
 #### Cockpit Views, MFDs & Pause
 
