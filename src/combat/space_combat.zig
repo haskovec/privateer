@@ -276,6 +276,9 @@ pub const CombatEngine = struct {
     /// Per-faction hostility flags synced from `PlayerReputation` (default: Pirates/Kilrathi/Retros hostile).
     faction_hostile: [reputation_mod.FACTION_COUNT]bool = .{ false, false, false, true, true, true },
 
+    /// Optional world-space aim direction when manning a playable ship turret (`F5`/`F6`).
+    /// When set, `firePlayerGuns` fires twin turret barrels along this vector instead of ship forward.
+    turret_aim_dir: ?Vec3 = null,
     selected_target: ?usize = null,
     /// Shield power allocation level (`0` = OFF, `1` = 25%, `2` = 50%, `3` = 75%, `4` = 100%).
     shield_level: u8 = 4,
@@ -612,9 +615,14 @@ pub const CombatEngine = struct {
             self.next_alt_gun = (start_gi + 1) % active_guns;
         }
 
-        const fwd = player_flight.forward();
-        // Compute right vector perpendicular to forward in XZ plane for wingtip gun offsets
-        const right = (Vec3{ .x = fwd.z, .y = 0, .z = -fwd.x }).normalize();
+        const fwd = if (self.turret_aim_dir) |tdir| tdir.normalize() else player_flight.forward();
+        // Compute right vector perpendicular to aim in XZ plane for wingtip/turret barrel offsets
+        var right = Vec3{ .x = fwd.z, .y = 0, .z = -fwd.x };
+        if (right.length() < 0.01) {
+            right = .{ .x = 1, .y = 0, .z = 0 };
+        } else {
+            right = right.normalize();
+        }
 
         // Mild aim assist if the targeted ship is inside a narrow 6-degree cone near the gunsight
         var aim_dir = fwd;
@@ -629,10 +637,14 @@ pub const CombatEngine = struct {
             }
         }
 
-        for (start_gi..end_gi) |gi| {
+        // When firing from a turret station, cap simultaneous barrels to twin guns (2 barrels)
+        const barrel_start = if (self.turret_aim_dir != null) 0 else start_gi;
+        const barrel_end = if (self.turret_aim_dir != null) @min(active_guns, 2) else end_gi;
+
+        for (barrel_start..barrel_end) |gi| {
             const g = self.loadout.guns[gi];
             const side: f32 = if ((gi & 1) == 0) -1.0 else 1.0;
-            const spread: f32 = if (gi >= 2) 10.0 else 5.0;
+            const spread: f32 = if (self.turret_aim_dir != null) 3.5 else if (gi >= 2) 10.0 else 5.0;
             const muzzle = player_flight.position
                 .add(fwd.scale(16.0))
                 .add(right.scale(side * spread));

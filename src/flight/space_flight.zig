@@ -327,7 +327,7 @@ pub const FlightAction = enum {
     self_destruct,
 };
 
-/// Active camera view (`F1`-`F4` cockpit, `F5`-`F8` external cameras).
+/// Active camera view (`F1`-`F4` cockpit, `F5`-`F8` external cameras or playable turrets).
 pub const CameraMode = enum {
     cockpit,
     /// `F5` — Chase camera behind player ship.
@@ -338,6 +338,10 @@ pub const CameraMode = enum {
     target_cam,
     /// `F8` — Orbiting external theater camera.
     theater,
+    /// `F5` (when turret 1 equipped) — Playable primary turret (`FORM:TUR1`: Rear on Orion/Centurion, Top on Galaxy).
+    turret_1,
+    /// `F6` (when turret 2 equipped) — Playable secondary turret (`FORM:TUR2`: Bottom on Galaxy).
+    turret_2,
 };
 
 /// Active display mode for the cockpit Right MFD / VDU screen.
@@ -386,8 +390,14 @@ const STAR_BOX: f32 = 1000.0;
 pub const SpaceFlight = struct {
     flight: flight_physics.FlightState,
     health: damage_mod.ShipHealth,
+    ship_id: u16 = 0,
     view_dir: cockpit_mod.ViewDirection = .front,
     cockpit: ?cockpit_mod.CockpitData = null,
+    /// Installed playable turret stations synced from `SaveGameData.equipment_ids` (`0x2A`/`0x2C` -> turret 1, `0x2B` -> turret 2).
+    has_turret_1: bool = false,
+    has_turret_2: bool = false,
+    turret_yaw: f32 = 0.0,
+    turret_pitch: f32 = 0.0,
     palette: pal.Palette,
     stars: [NUM_STARS]Star3D,
     /// Fallback/active primary target position (kept in sync with selected nav point).
@@ -493,6 +503,7 @@ pub const SpaceFlight = struct {
         var sf = SpaceFlight{
             .flight = fs,
             .health = damage_mod.ShipHealth.init(health_spec),
+            .ship_id = ship_id,
             .cockpit = cockpit_data,
             .palette = space_palette,
             .stars = stars,
@@ -750,6 +761,31 @@ pub const SpaceFlight = struct {
         return best_base;
     }
 
+    /// True when the pilot is actively manning a playable turret station (`TUR1` or `TUR2`).
+    pub fn isInTurret(self: *const SpaceFlight) bool {
+        return self.camera_mode == .turret_1 or self.camera_mode == .turret_2;
+    }
+
+    /// World-space forward aim unit vector of the active turret cupola.
+    pub fn turretAimDir(self: *const SpaceFlight) flight_physics.Vec3 {
+        const yaw = self.flight.yaw + self.turret_yaw;
+        const pitch = self.turret_pitch;
+        const cp = @cos(pitch);
+        return .{
+            .x = @sin(yaw) * cp,
+            .y = @sin(pitch),
+            .z = @cos(yaw) * cp,
+        };
+    }
+
+    /// Sync installed turret equipment from `SaveGameData` (`0x2A` Top / `0x2C` Tail -> turret 1, `0x2B` Bottom -> turret 2).
+    pub fn setInstalledTurrets(self: *SpaceFlight, has_t1: bool, has_t2: bool) void {
+        self.has_turret_1 = has_t1 and self.ship_id != 0;
+        self.has_turret_2 = has_t2 and self.ship_id == 3;
+        if (self.camera_mode == .turret_1 and !self.has_turret_1) self.camera_mode = .cockpit;
+        if (self.camera_mode == .turret_2 and !self.has_turret_2) self.camera_mode = .cockpit;
+    }
+
     /// Sync cargo capacity and primary active mission summary for the in-flight Manifest MFD (`M`).
     pub fn syncManifest(
         self: *SpaceFlight,
@@ -928,11 +964,33 @@ pub const SpaceFlight = struct {
             self.camera_mode = .cockpit;
             self.view_dir = .back;
         } else if (key == sdl_raw.SDLK_F5) {
-            self.camera_mode = .chase;
-            self.setStatus("CAMERA: CHASE (F1:COCKPIT)");
+            if (self.has_turret_1 and self.camera_mode != .turret_1) {
+                self.camera_mode = .turret_1;
+                if (self.ship_id == 3) {
+                    // Galaxy Top Turret (0x2A): 360-degree upper hemisphere
+                    self.turret_yaw = 0.0;
+                    self.turret_pitch = 0.15;
+                    self.setStatus("TOP TURRET (F5:CHASE F1:COCKPIT)");
+                } else {
+                    // Orion / Centurion Rear Tail Turret (0x2C): aft firing arc
+                    self.turret_yaw = std.math.pi;
+                    self.turret_pitch = 0.0;
+                    self.setStatus("REAR TURRET (F5:CHASE F1:COCKPIT)");
+                }
+            } else {
+                self.camera_mode = .chase;
+                self.setStatus("CAMERA: CHASE (F1:COCKPIT)");
+            }
         } else if (key == sdl_raw.SDLK_F6) {
-            self.camera_mode = .tactical;
-            self.setStatus("CAMERA: TACTICAL (F1:COCKPIT)");
+            if (self.has_turret_2 and self.camera_mode != .turret_2) {
+                self.camera_mode = .turret_2;
+                self.turret_yaw = 0.0;
+                self.turret_pitch = -0.15;
+                self.setStatus("BOTTOM TURRET (F6:TACTICAL F1:COCKPIT)");
+            } else {
+                self.camera_mode = .tactical;
+                self.setStatus("CAMERA: TACTICAL (F1:COCKPIT)");
+            }
         } else if (key == sdl_raw.SDLK_F7) {
             self.camera_mode = .target_cam;
             self.setStatus("CAMERA: TARGET (F1:COCKPIT)");
@@ -996,8 +1054,26 @@ pub const SpaceFlight = struct {
                 }
             }
         } else {
-            self.flight.applyYaw(input.yaw, dt);
-            self.flight.applyPitch(input.pitch, dt);
+            if (self.isInTurret()) {
+                // While manning a playable turret, steering slews the turret cupola within its firing arc
+                const slew_rate: f32 = 2.2;
+                self.turret_yaw += input.yaw * slew_rate * dt;
+                self.turret_pitch += input.pitch * slew_rate * dt;
+                if (self.camera_mode == .turret_1 and self.ship_id != 3) {
+                    // Rear Tail Turret (Orion/Centurion): clamp azimuth around aft (pi +/- 1.25 rad)
+                    self.turret_yaw = std.math.clamp(self.turret_yaw, std.math.pi - 1.25, std.math.pi + 1.25);
+                    self.turret_pitch = std.math.clamp(self.turret_pitch, -0.65, 0.65);
+                } else if (self.camera_mode == .turret_1) {
+                    // Galaxy Top Turret: full 360 azimuth, upper hemisphere pitch
+                    self.turret_pitch = std.math.clamp(self.turret_pitch, -0.15, 1.15);
+                } else {
+                    // Galaxy Bottom Turret: full 360 azimuth, lower hemisphere pitch
+                    self.turret_pitch = std.math.clamp(self.turret_pitch, -1.15, 0.15);
+                }
+            } else {
+                self.flight.applyYaw(input.yaw, dt);
+                self.flight.applyPitch(input.pitch, dt);
+            }
             self.flight.setThrottle(input.throttle);
             self.flight.afterburner_active = input.afterburner;
 
@@ -1015,6 +1091,9 @@ pub const SpaceFlight = struct {
             };
             self.flight.position = self.flight.position.add(self.flight.velocity.scale(dt));
         }
+
+        // Aim turret guns along turret cupola vector when manning a turret station
+        self.combat.turret_aim_dir = if (self.isInTurret()) self.turretAimDir() else null;
 
         // Track nav-point sphere entry/exit so manual flight also advances Patrol missions and spawns encounters
         for (0..self.nav_point_count) |i| {
@@ -1045,7 +1124,7 @@ pub const SpaceFlight = struct {
             &self.flight,
             &self.health,
             allow_fire and input.fire_guns,
-            allow_fire and input.fire_missile,
+            allow_fire and !self.isInTurret() and input.fire_missile,
             dt,
         );
         if (self.last_frame_combat.player_hit) {
@@ -1081,7 +1160,7 @@ pub const SpaceFlight = struct {
         switch (self.camera_mode) {
             .cockpit => {
                 const view_yaw_offset: f32 = switch (self.view_dir) {
-                    .front => 0.0,
+                    .front, .turret1, .turret2 => 0.0,
                     .right => std.math.pi / 2.0,
                     .back => std.math.pi,
                     .left => -std.math.pi / 2.0,
@@ -1157,6 +1236,13 @@ pub const SpaceFlight = struct {
                     .pitch = std.math.atan2(look.y, horiz),
                 };
             },
+            .turret_1, .turret_2 => {
+                return .{
+                    .pos = self.flight.position,
+                    .yaw = self.flight.yaw + self.turret_yaw,
+                    .pitch = self.turret_pitch,
+                };
+            },
         }
     }
 
@@ -1189,7 +1275,7 @@ pub const SpaceFlight = struct {
 
         const focal: f32 = 160.0;
         const cx: f32 = 160.0;
-        const cy: f32 = 90.0;
+        const cy: f32 = if (self.camera_mode == .turret_2) 132.0 else 90.0;
 
         // 1. Render 3D starfield
         for (self.stars) |st| {
@@ -1289,8 +1375,8 @@ pub const SpaceFlight = struct {
             };
             proj_count += 1;
         }
-        // Include player ship in external camera depth sort (`idx = null`)
-        if (self.camera_mode != .cockpit) {
+        // Include player ship in external camera depth sort (`idx = null`), excluding interior cockpit & turret views
+        if (self.camera_mode != .cockpit and !self.isInTurret()) {
             const pcam = self.worldToCamera(flight_physics.Vec3.zero);
             if (pcam.z > 10.0) {
                 const px_f = cx + (pcam.x / pcam.z) * focal;
@@ -1461,7 +1547,7 @@ pub const SpaceFlight = struct {
 
             // Active Tractor Beam energy cone pulling pods inside TRACTOR_RANGE
             const dist = rel.length();
-            if (self.combat.tractor.active and self.combat.tractor.installed and dist <= 500.0 and self.view_dir == .front) {
+            if (self.combat.tractor.active and self.combat.tractor.installed and dist <= 500.0 and self.camera_mode == .cockpit and self.view_dir == .front) {
                 const beam_col = if (((self.frame_counter / 3) & 1) == 0) self.col_cyan else self.col_white;
                 drawLineClamped(fb, 152, 128, pxi, pyi, beam_col);
                 drawLineClamped(fb, 168, 128, pxi, pyi, beam_col);
@@ -1475,24 +1561,36 @@ pub const SpaceFlight = struct {
             drawCircleOutline(fb, pxi, pyi, r + 1, self.col_cyan);
         }
 
-        // 3. Center gunsight crosshair (cockpit front view only)
-        if (self.camera_mode == .cockpit and self.view_dir == .front) {
+        // 3. Center gunsight crosshair (cockpit front view and playable turret stations)
+        if ((self.camera_mode == .cockpit and self.view_dir == .front) or self.isInTurret()) {
             const hx: u16 = 160;
-            const hy: u16 = 90;
-            const xhair_col = if (self.combat.activeTarget() != null) self.col_yellow else self.col_green;
+            const hy: u16 = if (self.camera_mode == .turret_2) 132 else 90;
+            const xhair_col = if (self.isInTurret())
+                self.col_cyan
+            else if (self.combat.activeTarget() != null)
+                self.col_yellow
+            else
+                self.col_green;
             fb.fillRect(hx - 6, hy, 4, 1, xhair_col);
             fb.fillRect(hx + 3, hy, 4, 1, xhair_col);
             fb.fillRect(hx, hy - 6, 1, 4, xhair_col);
             fb.fillRect(hx, hy + 3, 1, 4, xhair_col);
         }
 
-        // 4. Composite authentic ship cockpit frame over space viewport (cockpit views only)
+        // 4. Composite authentic ship cockpit or turret frame over space viewport
         if (self.camera_mode == .cockpit) {
             if (self.cockpit) |*ck| {
                 if (ck.getView(self.view_dir)) |view| {
                     fb.blitSprite(view.sprite, 0, 0);
                 } else if (ck.frontSprite()) |front| {
                     fb.blitSprite(front, 0, 0);
+                }
+            }
+        } else if (self.isInTurret()) {
+            const tdir: cockpit_mod.ViewDirection = if (self.camera_mode == .turret_2) .turret2 else .turret1;
+            if (self.cockpit) |*ck| {
+                if (ck.getView(tdir)) |view| {
+                    fb.blitSprite(view.sprite, 0, 0);
                 }
             }
         }
@@ -1505,9 +1603,11 @@ pub const SpaceFlight = struct {
             fb.fillRect(318, 0, 2, 200, self.col_red);
         }
 
-        // 5. Render live cockpit dials & MFD readouts (front view) or external camera HUD
+        // 5. Render live cockpit dials & MFD readouts, turret station HUD, or external camera banner
         if (self.camera_mode == .cockpit and self.view_dir == .front) {
             self.renderCockpitHud(fb, hud_font);
+        } else if (self.isInTurret()) {
+            self.renderTurretHud(fb, hud_font);
         } else if (self.camera_mode != .cockpit) {
             if (hud_font) |font| {
                 const cam_lbl: []const u8 = switch (self.camera_mode) {
@@ -1515,7 +1615,7 @@ pub const SpaceFlight = struct {
                     .tactical => "CAM: TACTICAL (F1:COCKPIT)",
                     .target_cam => "CAM: TARGET (F1:COCKPIT)",
                     .theater => "CAM: THEATER (F1:COCKPIT)",
-                    .cockpit => "",
+                    .cockpit, .turret_1, .turret_2 => "",
                 };
                 _ = font.drawTextColored(fb, 6, 188, cam_lbl, self.col_cyan);
                 const status = self.getStatus();
@@ -1539,11 +1639,178 @@ pub const SpaceFlight = struct {
         };
     }
 
+    const HudLayout = struct {
+        rad_cx: i32,
+        rad_cy: i32,
+        rad_r: i32,
+        left_x: u16,
+        left_y: u16,
+        right_x: u16,
+        right_y: u16,
+        targ_cx: i32,
+        targ_cy: i32,
+        targ_clip: framebuffer_mod.ClipRect,
+        /// True when a ship (Centurion) has a single center front MFD so left telemetry sits compactly in SHLD.
+        compact_left: bool,
+        /// True for Orion/Centurion/Galaxy whose right/center MFD screen is ~74-88px wide (vs Tarsus full dash).
+        compact_right: bool,
+    };
+
+    /// Compute authentic per-ship HUD coordinates from the parsed `FORM:COCK` `RADR`/`SHLD`/`AMFD` rects
+    /// (verified against `CLUNKCK.IFF` Tarsus, `TUGCK.IFF` Orion, `FIGHTCK.IFF` Centurion, `MERCHCK.IFF` Galaxy).
+    pub fn hudLayout(self: *const SpaceFlight) HudLayout {
+        // Default Tarsus layout (CLUNKCK.IFF)
+        var layout = HudLayout{
+            .rad_cx = 114,
+            .rad_cy = 144,
+            .rad_r = 15,
+            .left_x = 38,
+            .left_y = 14,
+            .right_x = 174,
+            .right_y = 130,
+            .targ_cx = 274,
+            .targ_cy = 158,
+            .targ_clip = .{ .x1 = 244, .y1 = 130, .x2 = 304, .y2 = 186 },
+            .compact_left = false,
+            .compact_right = false,
+        };
+
+        const ck = if (self.cockpit) |*c| c else return layout;
+
+        // 1. Radar center & radius directly from FORM:DIAL > FORM:RADR
+        if (ck.mfd.dials.radar_rect) |rr| {
+            const rw = rr.width();
+            const rh = rr.height();
+            if (rw >= 12 and rh >= 12) {
+                layout.rad_cx = @intCast(rr.x1 + rw / 2);
+                layout.rad_cy = @intCast(rr.y1 + rh / 2);
+                const min_dim = @min(rw, rh);
+                layout.rad_r = @intCast(std.math.clamp(min_dim / 2 -| 2, 11, 20));
+            }
+        }
+
+        // 2. Ship-specific MFD placement from FORM:CMFD > FORM:AMFD & FORM:SHLD
+        switch (self.ship_id) {
+            1 => { // Orion (TUGCK.IFF): Left MFD (18..107, 91..160), Right MFD (221..309, 91..160)
+                layout.compact_right = true;
+                if (ck.mfd.displays[0]) |d0| {
+                    layout.left_x = d0.rect.x1 + 3;
+                    layout.left_y = d0.rect.y1 + 4;
+                }
+                if (ck.mfd.displays[1]) |d1| {
+                    layout.right_x = d1.rect.x1 + 3;
+                    layout.right_y = d1.rect.y1 + 4;
+                    layout.targ_cx = @intCast(d1.rect.x1 + d1.rect.width() * 3 / 4);
+                    layout.targ_cy = @intCast(d1.rect.y1 + d1.rect.height() * 2 / 3);
+                    layout.targ_clip = .{ .x1 = d1.rect.x1 + 2, .y1 = d1.rect.y1 + 2, .x2 = @min(@as(u16, 319), d1.rect.x2 -| 2), .y2 = @min(@as(u16, 199), d1.rect.y2 -| 2) };
+                }
+            },
+            2 => { // Centurion (FIGHTCK.IFF): SHLD (43..92, 122..162), Center MFD (124..202, 112..176), RADR (228..282, 122..162)
+                layout.compact_left = true;
+                layout.compact_right = true;
+                if (ck.mfd.dials.shield_rect) |sr| {
+                    layout.left_x = sr.x1 + 2;
+                    layout.left_y = sr.y1 + 4;
+                }
+                if (ck.mfd.displays[0]) |d0| {
+                    layout.right_x = d0.rect.x1 + 3;
+                    layout.right_y = d0.rect.y1 + 4;
+                    layout.targ_cx = @intCast(d0.rect.x1 + d0.rect.width() * 3 / 4);
+                    layout.targ_cy = @intCast(d0.rect.y1 + d0.rect.height() * 2 / 3);
+                    layout.targ_clip = .{ .x1 = d0.rect.x1 + 2, .y1 = d0.rect.y1 + 2, .x2 = @min(@as(u16, 319), d0.rect.x2 -| 2), .y2 = @min(@as(u16, 199), d0.rect.y2 -| 2) };
+                }
+            },
+            3 => { // Galaxy (MERCHCK.IFF): Left MFD (73..147, 93..158), Right MFD (178..252, 93..158)
+                layout.compact_right = true;
+                if (ck.mfd.displays[0]) |d0| {
+                    layout.left_x = d0.rect.x1 + 3;
+                    layout.left_y = d0.rect.y1 + 4;
+                }
+                if (ck.mfd.displays[1]) |d1| {
+                    layout.right_x = d1.rect.x1 + 3;
+                    layout.right_y = d1.rect.y1 + 4;
+                    layout.targ_cx = @intCast(d1.rect.x1 + d1.rect.width() * 3 / 4);
+                    layout.targ_cy = @intCast(d1.rect.y1 + d1.rect.height() * 2 / 3);
+                    layout.targ_clip = .{ .x1 = d1.rect.x1 + 2, .y1 = d1.rect.y1 + 2, .x2 = @min(@as(u16, 319), d1.rect.x2 -| 2), .y2 = @min(@as(u16, 199), d1.rect.y2 -| 2) };
+                }
+            },
+            else => { // Tarsus (CLUNKCK.IFF): Upper-left CRT (36..115, 6..70) + right dash
+                if (ck.mfd.displays[0]) |d0| {
+                    layout.left_x = d0.rect.x1 + 2;
+                    layout.left_y = d0.rect.y1 + 6;
+                }
+            },
+        }
+        return layout;
+    }
+
+    /// Render the playable turret station MFD inside the turret cockpit's `AMFD` screen.
+    fn renderTurretHud(self: *const SpaceFlight, fb: *framebuffer_mod.Framebuffer, hud_font: ?*const text_mod.Font) void {
+        const font = hud_font orelse return;
+        var line: [48]u8 = undefined;
+
+        // Choose authentic turret MFD rect from FORM:CMFD (Galaxy TUR2 = displays[3], TUR1 = displays[2] or [1])
+        var mx: u16 = 122;
+        var my: u16 = 138;
+        if (self.cockpit) |*ck| {
+            const disp_idx: usize = if (self.camera_mode == .turret_2)
+                3
+            else if (self.ship_id == 2)
+                1
+            else
+                2;
+            if (disp_idx < ck.mfd.displays.len) {
+                if (ck.mfd.displays[disp_idx]) |d| {
+                    mx = d.rect.x1 + 4;
+                    my = d.rect.y1 + 6;
+                }
+            }
+        }
+
+        const title: []const u8 = if (self.camera_mode == .turret_2)
+            "BOT TURRET"
+        else if (self.ship_id == 3)
+            "TOP TURRET"
+        else
+            "REAR TURRET";
+        _ = font.drawTextColored(fb, mx, my, title, self.col_cyan);
+
+        const az_deg: i32 = @intFromFloat(@round(std.math.radiansToDegrees(self.turret_yaw)));
+        const el_deg: i32 = @intFromFloat(@round(std.math.radiansToDegrees(self.turret_pitch)));
+        const aim_str = std.fmt.bufPrint(&line, "AZ:{d} EL:{d}", .{ @mod(az_deg, 360), el_deg }) catch "";
+        _ = font.drawTextColored(fb, mx, my + 10, aim_str, self.col_green);
+
+        if (self.combat.activeTarget()) |tgt| {
+            const tstr = std.fmt.bufPrint(&line, "T:{s}", .{tgt.ship_name}) catch "";
+            _ = font.drawTextColored(fb, mx, my + 20, tstr, if (tgt.hostile_to_player) self.col_red else self.col_yellow);
+            const sstr = std.fmt.bufPrint(&line, "S:{d}% H:{d}%", .{ tgt.shieldPercent(), tgt.hullPercent() }) catch "";
+            _ = font.drawTextColored(fb, mx, my + 30, sstr, self.col_yellow);
+        } else {
+            _ = font.drawTextColored(fb, mx, my + 20, "SPC:FIRE F1:EXIT", self.col_gray);
+        }
+
+        const eng_frac = if (self.combat.loadout.max_energy > 0)
+            std.math.clamp(self.combat.loadout.energy / self.combat.loadout.max_energy, 0.0, 1.0)
+        else
+            1.0;
+        const bar_w: u16 = @intFromFloat(@round(eng_frac * 56.0));
+        fb.fillRect(mx, my + 42, 56, 4, self.col_dark);
+        if (bar_w > 0) fb.fillRect(mx, my + 42, bar_w, 4, if (eng_frac > 0.3) self.col_cyan else self.col_orange);
+
+        const status = self.getStatus();
+        if (status.len > 0) {
+            const tw = font.measureText(status);
+            const sx: u16 = if (tw < 316) (320 - tw) / 2 else 2;
+            _ = font.drawTextColored(fb, sx, 4, status, self.col_yellow);
+        }
+    }
+
     fn renderCockpitHud(self: *const SpaceFlight, fb: *framebuffer_mod.Framebuffer, hud_font: ?*const text_mod.Font) void {
-        // Left MFD: 3D Radar scope centered inside the left MFD screen
-        const rad_cx: i32 = 114;
-        const rad_cy: i32 = 144;
-        const rad_r: i32 = 15;
+        const hl = self.hudLayout();
+        // 3D Radar scope centered inside this ship's authentic FORM:RADR display
+        const rad_cx: i32 = hl.rad_cx;
+        const rad_cy: i32 = hl.rad_cy;
+        const rad_r: i32 = hl.rad_r;
         drawCircleOutline(fb, rad_cx, rad_cy, rad_r, self.col_green);
         fb.fillRect(@intCast(rad_cx - 1), @intCast(rad_cy), 3, 1, self.col_dim);
         fb.fillRect(@intCast(rad_cx), @intCast(rad_cy - 1), 1, 3, self.col_dim);
@@ -1615,51 +1882,64 @@ pub const SpaceFlight = struct {
             }
         }
 
-        // Right MFD & Upper-left CRT readouts
+        // Primary telemetry CRT & Right/Center interactive MFD readouts positioned per-ship
         if (hud_font) |font| {
             var line: [48]u8 = undefined;
             const set_kps: u32 = @intFromFloat(self.flight.stats.max_speed * self.flight.throttle);
             const cur_kps: u32 = @intFromFloat(self.flight.speed());
+            const lx = hl.left_x;
+            const ly = hl.left_y;
+            const rx = hl.right_x;
+            const ry = hl.right_y;
 
-            // Upper-left CRT: show locked ship combat telemetry if targeting a ship, else nav target
-            const sys_str = self.system_name[0..self.system_name_len];
-            _ = font.drawTextColored(fb, 38, 14, sys_str, self.col_cyan);
+            // Primary Left CRT / SHLD monitor: locked ship combat telemetry or nav target
+            const sys_raw = self.system_name[0..self.system_name_len];
+            const sys_str = if (hl.compact_left) sys_raw[0..@min(sys_raw.len, 8)] else sys_raw;
+            _ = font.drawTextColored(fb, lx, ly, sys_str, self.col_cyan);
             if (self.combat.activeTarget()) |tgt| {
                 const tdist: u32 = @intFromFloat(tgt.flight.position.sub(self.flight.position).length());
                 const tcol = if (tgt.hostile_to_player) self.col_red else self.col_yellow;
-                const lock_str = std.fmt.bufPrint(&line, "LCK:{s}", .{tgt.ship_name}) catch "";
-                _ = font.drawTextColored(fb, 38, 24, lock_str, tcol);
+                const tname = if (hl.compact_left) tgt.ship_name[0..@min(tgt.ship_name.len, 7)] else tgt.ship_name;
+                const lock_str = std.fmt.bufPrint(&line, "{s}{s}", .{ if (hl.compact_left) "T:" else "LCK:", tname }) catch "";
+                _ = font.drawTextColored(fb, lx, ly + 9, lock_str, tcol);
                 const sh_str = std.fmt.bufPrint(&line, "S:{d}% H:{d}%", .{ tgt.shieldPercent(), tgt.hullPercent() }) catch "";
-                _ = font.drawTextColored(fb, 38, 34, sh_str, self.col_yellow);
-                const rng_str = std.fmt.bufPrint(&line, "RNG:{d}", .{tdist}) catch "";
-                _ = font.drawTextColored(fb, 38, 45, rng_str, self.col_green);
-                _ = font.drawTextColored(fb, 38, 56, "SPC:GUN F:MSL", self.col_gray);
+                _ = font.drawTextColored(fb, lx, ly + 18, sh_str, self.col_yellow);
+                const rng_str = std.fmt.bufPrint(&line, "R:{d}", .{tdist}) catch "";
+                _ = font.drawTextColored(fb, lx, ly + 27, rng_str, self.col_green);
+                if (!hl.compact_left) {
+                    _ = font.drawTextColored(fb, lx, ly + 39, "SPC:GUN F:MSL", self.col_gray);
+                }
             } else {
                 const target_pos = if (self.nav_point_count > 0)
                     self.nav_points[@min(self.selected_nav, self.nav_point_count - 1)].flightPos()
                 else
                     self.base_pos;
                 const dist: u32 = @intFromFloat(target_pos.sub(self.flight.position).length());
-                const tgt_str = std.fmt.bufPrint(&line, "TGT:{s}", .{self.navLabel(self.selected_nav)}) catch "";
-                _ = font.drawTextColored(fb, 38, 24, tgt_str, self.col_green);
+                const nlbl = self.navLabel(self.selected_nav);
+                const nshort = if (hl.compact_left) nlbl[0..@min(nlbl.len, 7)] else nlbl[0..@min(nlbl.len, 11)];
+                const tgt_str = std.fmt.bufPrint(&line, "{s}{s}", .{ if (hl.compact_left) ">" else "TGT:", nshort }) catch "";
+                _ = font.drawTextColored(fb, lx, ly + 9, tgt_str, self.col_green);
                 const dst_str = std.fmt.bufPrint(&line, "RNG:{d}", .{dist}) catch "";
-                _ = font.drawTextColored(fb, 38, 34, dst_str, self.col_yellow);
+                _ = font.drawTextColored(fb, lx, ly + 18, dst_str, self.col_yellow);
 
+                const st_y: u16 = ly + 27;
                 if (self.autopilot.isEngaged()) {
-                    _ = font.drawTextColored(fb, 38, 45, "AUTOPILOT", self.col_green);
+                    _ = font.drawTextColored(fb, lx, st_y, if (hl.compact_left) "AUTO" else "AUTOPILOT", self.col_green);
                 } else if (self.nearbyJumpDestination() != null) {
-                    _ = font.drawTextColored(fb, 38, 45, "J: JUMP", self.col_cyan);
+                    _ = font.drawTextColored(fb, lx, st_y, "J: JUMP", self.col_cyan);
                 } else if (self.nearbyBaseId() != null) {
-                    _ = font.drawTextColored(fb, 38, 45, "L: LAND", self.col_yellow);
+                    _ = font.drawTextColored(fb, lx, st_y, "L: LAND", self.col_yellow);
                 } else if (self.flight.afterburner_active) {
-                    _ = font.drawTextColored(fb, 38, 45, "AFTERBURNER", self.col_orange);
+                    _ = font.drawTextColored(fb, lx, st_y, if (hl.compact_left) "BURN" else "AFTERBURNER", self.col_orange);
                 } else if (self.combat.tractor.active and self.combat.tractor.installed) {
-                    _ = font.drawTextColored(fb, 38, 45, "TRACTOR ON", self.col_cyan);
+                    _ = font.drawTextColored(fb, lx, st_y, if (hl.compact_left) "TRAC ON" else "TRACTOR ON", self.col_cyan);
                 } else if (self.combat.floating_cargo.count() > 0) {
-                    const pod_str = std.fmt.bufPrint(&line, "PODS:{d} (B)", .{self.combat.floating_cargo.count()}) catch "CARGO PODS";
-                    _ = font.drawTextColored(fb, 38, 45, pod_str, self.col_cyan);
+                    const pod_str = std.fmt.bufPrint(&line, "PODS:{d}", .{self.combat.floating_cargo.count()}) catch "PODS";
+                    _ = font.drawTextColored(fb, lx, st_y, pod_str, self.col_cyan);
                 }
-                _ = font.drawTextColored(fb, 38, 56, "N:NAV A:AUTO T:TGT", self.col_gray);
+                if (!hl.compact_left) {
+                    _ = font.drawTextColored(fb, lx, ly + 39, "N:NAV A:AUTO", self.col_gray);
+                }
             }
 
             // Live Shield & Hull % computed from `self.health`
@@ -1676,43 +1956,52 @@ pub const SpaceFlight = struct {
             const shld_pct: u32 = if (max_s > 0) @intFromFloat(@round(cur_s * 100.0 / max_s)) else 100;
             const hull_pct: u32 = if (max_a > 0) @intFromFloat(@round(cur_a * 100.0 / max_a)) else 100;
 
-            // Right MFD / VDU rendering according to active RightMfdMode (`V`, `R`/`D`, `C`, `O`)
+            // Right / Center MFD rendering according to active RightMfdMode (`V`, `R`/`D`, `C`, `M`, `O`)
             switch (self.right_mfd) {
                 .target => {
-                    // Draw rotating 16-angle `TARG` ship sprite on the right side of the Right MFD when locked
+                    // Draw rotating 16-angle `TARG` ship sprite inside this ship's MFD rect when locked
                     if (self.combat.activeTarget()) |tgt| {
                         if (self.sprite_bank) |bank| {
                             if (bank.shipForFaction(tgt.faction)) |app| {
                                 const local_dir = shipLocalViewerDir(tgt.flight, self.flight.position);
                                 const tf = ship_sprites.selectTargFrame(local_dir, app.targ_views.len);
                                 if (app.getTargView(tf)) |tspr| {
-                                    const mfd_clip = framebuffer_mod.ClipRect{ .x1 = 244, .y1 = 130, .x2 = 304, .y2 = 186 };
-                                    ship_sprites.blitSpriteScaledClipped(fb, tspr, 274, 158, 0.9, false, mfd_clip);
+                                    const tscale: f32 = if (hl.compact_right) 0.6 else 0.9;
+                                    ship_sprites.blitSpriteScaledClipped(fb, tspr, hl.targ_cx, hl.targ_cy, tscale, false, hl.targ_clip);
                                 }
                             }
                         }
                     }
-                    const set_str = std.fmt.bufPrint(&line, "SET {d}  KPS {d}", .{ set_kps, cur_kps }) catch "";
-                    _ = font.drawTextColored(fb, 174, 132, set_str, self.col_cyan);
+                    const set_str = if (hl.compact_right)
+                        (std.fmt.bufPrint(&line, "S:{d} K:{d}", .{ set_kps, cur_kps }) catch "")
+                    else
+                        (std.fmt.bufPrint(&line, "SET {d}  KPS {d}", .{ set_kps, cur_kps }) catch "");
+                    _ = font.drawTextColored(fb, rx, ry + 2, set_str, self.col_cyan);
                     const shld_str = std.fmt.bufPrint(&line, "S:{d}% H:{d}%", .{ shld_pct, hull_pct }) catch "";
-                    _ = font.drawTextColored(fb, 174, 142, shld_str, if (shld_pct > 40 and hull_pct > 50) self.col_green else self.col_red);
+                    _ = font.drawTextColored(fb, rx, ry + 12, shld_str, if (shld_pct > 40 and hull_pct > 50) self.col_green else self.col_red);
                     const wpn_str = std.fmt.bufPrint(&line, "MSL:{d}", .{self.combat.loadout.missile_count}) catch "";
-                    _ = font.drawTextColored(fb, 174, 152, wpn_str, self.col_yellow);
+                    _ = font.drawTextColored(fb, rx, ry + 22, wpn_str, self.col_yellow);
 
                     const eng_frac = if (self.combat.loadout.max_energy > 0)
                         std.math.clamp(self.combat.loadout.energy / self.combat.loadout.max_energy, 0.0, 1.0)
                     else
                         1.0;
-                    const bar_w: u16 = @intFromFloat(@round(eng_frac * 32.0));
-                    fb.fillRect(212, 154, 32, 4, self.col_dark);
-                    if (bar_w > 0) fb.fillRect(212, 154, bar_w, 4, if (eng_frac > 0.3) self.col_cyan else self.col_orange);
+                    const bar_max: u16 = if (hl.compact_right) 26 else 32;
+                    const bar_x: u16 = if (hl.compact_right) rx else rx + 38;
+                    const bar_y: u16 = if (hl.compact_right) ry + 34 else ry + 24;
+                    const bar_w: u16 = @intFromFloat(@round(eng_frac * @as(f32, @floatFromInt(bar_max))));
+                    fb.fillRect(bar_x, bar_y, bar_max, 4, self.col_dark);
+                    if (bar_w > 0) fb.fillRect(bar_x, bar_y, bar_w, 4, if (eng_frac > 0.3) self.col_cyan else self.col_orange);
                 },
                 .damage => {
-                    _ = font.drawTextColored(fb, 174, 130, "DAMAGE REPORT", self.col_yellow);
+                    _ = font.drawTextColored(fb, rx, ry, if (hl.compact_right) "DAMAGE" else "DAMAGE REPORT", self.col_yellow);
                     const labels = [4][]const u8{ "F", "R", "L", "RT" };
+                    const bar_max: u16 = if (hl.compact_right) 22 else 28;
+                    const sx0: u16 = rx + 14;
+                    const ax0: u16 = sx0 + bar_max + 4;
                     for (0..4) |fi| {
-                        const row_y: u16 = @intCast(140 + fi * 10);
-                        _ = font.drawTextColored(fb, 174, row_y, labels[fi], self.col_gray);
+                        const row_y: u16 = @intCast(ry + 10 + fi * 10);
+                        _ = font.drawTextColored(fb, rx, row_y, labels[fi], self.col_gray);
                         const sf_frac = if (self.health.max_shield[fi] > 0)
                             std.math.clamp(self.health.shield[fi] / self.health.max_shield[fi], 0.0, 1.0)
                         else
@@ -1721,42 +2010,52 @@ pub const SpaceFlight = struct {
                             std.math.clamp(self.health.armor[fi] / self.health.max_armor[fi], 0.0, 1.0)
                         else
                             0.0;
-                        const sw: u16 = @intFromFloat(@round(sf_frac * 28.0));
-                        const aw: u16 = @intFromFloat(@round(af_frac * 28.0));
-                        fb.fillRect(190, row_y + 1, 28, 3, self.col_dark);
-                        if (sw > 0) fb.fillRect(190, row_y + 1, sw, 3, if (sf_frac > 0.4) self.col_cyan else self.col_orange);
-                        fb.fillRect(222, row_y + 1, 28, 3, self.col_dark);
-                        if (aw > 0) fb.fillRect(222, row_y + 1, aw, 3, if (af_frac > 0.5) self.col_green else self.col_red);
+                        const sw: u16 = @intFromFloat(@round(sf_frac * @as(f32, @floatFromInt(bar_max))));
+                        const aw: u16 = @intFromFloat(@round(af_frac * @as(f32, @floatFromInt(bar_max))));
+                        fb.fillRect(sx0, row_y + 1, bar_max, 3, self.col_dark);
+                        if (sw > 0) fb.fillRect(sx0, row_y + 1, sw, 3, if (sf_frac > 0.4) self.col_cyan else self.col_orange);
+                        fb.fillRect(ax0, row_y + 1, bar_max, 3, self.col_dark);
+                        if (aw > 0) fb.fillRect(ax0, row_y + 1, aw, 3, if (af_frac > 0.5) self.col_green else self.col_red);
                     }
                 },
                 .comms => {
-                    _ = font.drawTextColored(fb, 174, 130, "COMMS CHANNEL", self.col_cyan);
-                    _ = font.drawTextColored(fb, 174, 140, "1: LAND CLEAR", if (self.nearbyBaseId() != null) self.col_green else self.col_gray);
-                    _ = font.drawTextColored(fb, 174, 150, "2: TAUNT TGT", if (self.combat.activeTarget() != null) self.col_yellow else self.col_gray);
-                    _ = font.drawTextColored(fb, 174, 160, "3: HAIL PATROL", self.col_cyan);
+                    _ = font.drawTextColored(fb, rx, ry, if (hl.compact_right) "COMMS" else "COMMS CHANNEL", self.col_cyan);
+                    _ = font.drawTextColored(fb, rx, ry + 10, if (hl.compact_right) "1:LAND" else "1: LAND CLEAR", if (self.nearbyBaseId() != null) self.col_green else self.col_gray);
+                    _ = font.drawTextColored(fb, rx, ry + 20, if (hl.compact_right) "2:TAUNT" else "2: TAUNT TGT", if (self.combat.activeTarget() != null) self.col_yellow else self.col_gray);
+                    _ = font.drawTextColored(fb, rx, ry + 30, if (hl.compact_right) "3:HAIL" else "3: HAIL PATROL", self.col_cyan);
                 },
                 .weapons => {
-                    _ = font.drawTextColored(fb, 174, 130, "WEAPONS", self.col_yellow);
-                    const gmode: []const u8 = if (self.combat.gun_fire_mode == .full) "MODE: FULL (G)" else "MODE: ALT (G)";
-                    _ = font.drawTextColored(fb, 174, 140, gmode, self.col_green);
-                    const ord_str = std.fmt.bufPrint(&line, "W:{s} ({d})", .{ self.combat.selectedMissileName(), self.combat.loadout.missile_count }) catch "";
-                    _ = font.drawTextColored(fb, 174, 150, ord_str, self.col_cyan);
+                    _ = font.drawTextColored(fb, rx, ry, "WEAPONS", self.col_yellow);
+                    const gmode: []const u8 = if (self.combat.gun_fire_mode == .full)
+                        (if (hl.compact_right) "GUN:FULL" else "MODE: FULL (G)")
+                    else
+                        (if (hl.compact_right) "GUN:ALT" else "MODE: ALT (G)");
+                    _ = font.drawTextColored(fb, rx, ry + 10, gmode, self.col_green);
+                    const mname = self.combat.selectedMissileName();
+                    const mshort = if (hl.compact_right) mname[0..@min(mname.len, 6)] else mname;
+                    const ord_str = std.fmt.bufPrint(&line, "W:{s}({d})", .{ mshort, self.combat.loadout.missile_count }) catch "";
+                    _ = font.drawTextColored(fb, rx, ry + 20, ord_str, self.col_cyan);
                     const sh_pct_lvl: u32 = @as(u32, self.combat.shield_level) * 25;
-                    const sh_str = std.fmt.bufPrint(&line, "SHLD:{d}% (S) I:{s}", .{ sh_pct_lvl, if (self.itts_enabled) "ON" else "OFF" }) catch "";
-                    _ = font.drawTextColored(fb, 174, 160, sh_str, if (self.combat.shield_level >= 2) self.col_green else self.col_orange);
+                    const sh_str = if (hl.compact_right)
+                        (std.fmt.bufPrint(&line, "S:{d}% I:{s}", .{ sh_pct_lvl, if (self.itts_enabled) "Y" else "N" }) catch "")
+                    else
+                        (std.fmt.bufPrint(&line, "SHLD:{d}% (S) I:{s}", .{ sh_pct_lvl, if (self.itts_enabled) "ON" else "OFF" }) catch "");
+                    _ = font.drawTextColored(fb, rx, ry + 30, sh_str, if (self.combat.shield_level >= 2) self.col_green else self.col_orange);
                 },
                 .manifest => {
-                    _ = font.drawTextColored(fb, 174, 130, "MANIFEST / MSN", self.col_cyan);
-                    const hold_str = std.fmt.bufPrint(&line, "HOLD:{d}/{d} T", .{ self.manifest_cargo_used, self.manifest_cargo_cap }) catch "";
-                    _ = font.drawTextColored(fb, 174, 140, hold_str, self.col_green);
+                    _ = font.drawTextColored(fb, rx, ry, if (hl.compact_right) "MANIFEST" else "MANIFEST / MSN", self.col_cyan);
+                    const hold_str = std.fmt.bufPrint(&line, "HLD:{d}/{d}", .{ self.manifest_cargo_used, self.manifest_cargo_cap }) catch "";
+                    _ = font.drawTextColored(fb, rx, ry + 10, hold_str, self.col_green);
                     if (self.manifest_has_mission) {
-                        const tslice = self.manifest_mission_title[0..@min(self.manifest_mission_len, 16)];
-                        _ = font.drawTextColored(fb, 174, 150, tslice, if (self.manifest_is_plot) self.col_yellow else self.col_white);
-                        const sslice = self.manifest_mission_sys[0..@min(self.manifest_mission_sys_len, 10)];
+                        const max_t: usize = if (hl.compact_right) 11 else 16;
+                        const tslice = self.manifest_mission_title[0..@min(self.manifest_mission_len, max_t)];
+                        _ = font.drawTextColored(fb, rx, ry + 20, tslice, if (self.manifest_is_plot) self.col_yellow else self.col_white);
+                        const max_sys: usize = if (hl.compact_right) 7 else 10;
+                        const sslice = self.manifest_mission_sys[0..@min(self.manifest_mission_sys_len, max_sys)];
                         const prog_str = std.fmt.bufPrint(&line, "{s} {d}/{d}", .{ sslice, self.manifest_mission_prog, self.manifest_mission_req }) catch "";
-                        _ = font.drawTextColored(fb, 174, 160, prog_str, self.col_cyan);
+                        _ = font.drawTextColored(fb, rx, ry + 30, prog_str, self.col_cyan);
                     } else {
-                        _ = font.drawTextColored(fb, 174, 152, "NO ACTIVE MSN", self.col_gray);
+                        _ = font.drawTextColored(fb, rx, ry + 22, if (hl.compact_right) "NO MSN" else "NO ACTIVE MSN", self.col_gray);
                     }
                 },
                 .off => {},
@@ -2179,4 +2478,62 @@ test "SpaceFlight handles VDU mode keys (V/R/D/C/O), ITTS (I), weapon cycling (G
     try std.testing.expectApproxEqAbs(pos_before.z, sf.flight.position.z, 1e-5);
     _ = sf.handleKey(sdl_raw.SDLK_P);
     try std.testing.expect(!sf.paused);
+}
+
+test "SpaceFlight playable turrets: F5/F6 toggle, independent slewing, twin turret fire, and ship guards" {
+    const test_pal = pal.Palette{
+        .header = .{ 0, 0, 0, 0 },
+        .colors = @splat(.{ .r = 180, .g = 180, .b = 200 }),
+    };
+
+    // 1. Tarsus (ship_id = 0) never mounts turrets -> F5/F6 go straight to Chase/Tactical cameras
+    var tarsus = SpaceFlight.init(0, null, test_pal, "Troy", "Achilles");
+    defer tarsus.deinit();
+    tarsus.setInstalledTurrets(true, true);
+    try std.testing.expect(!tarsus.has_turret_1);
+    try std.testing.expect(!tarsus.has_turret_2);
+    _ = tarsus.handleKey(sdl_raw.SDLK_F5);
+    try std.testing.expectEqual(CameraMode.chase, tarsus.camera_mode);
+
+    // 2. Galaxy (ship_id = 3) with Top (0x2A) + Bottom (0x2B) turrets
+    var galaxy = SpaceFlight.init(3, null, test_pal, "Troy", "Achilles");
+    defer galaxy.deinit();
+    galaxy.setInstalledTurrets(true, true);
+    galaxy.combat.loadout.gun_count = 2;
+    galaxy.combat.loadout.missile_count = 2;
+
+    // F5 enters Top Turret; steering slews turret_yaw/pitch without altering ship yaw/pitch
+    _ = galaxy.handleKey(sdl_raw.SDLK_F5);
+    try std.testing.expectEqual(CameraMode.turret_1, galaxy.camera_mode);
+    try std.testing.expect(galaxy.isInTurret());
+    const ship_yaw_before = galaxy.flight.yaw;
+    const ship_pitch_before = galaxy.flight.pitch;
+    galaxy.update(.{ .yaw = 1.0, .pitch = 0.5, .throttle = 0.5, .fire_guns = true, .fire_missile = true }, 0.1);
+    try std.testing.expectApproxEqAbs(ship_yaw_before, galaxy.flight.yaw, 1e-5);
+    try std.testing.expectApproxEqAbs(ship_pitch_before, galaxy.flight.pitch, 1e-5);
+    try std.testing.expect(galaxy.turret_yaw > 0.1);
+    try std.testing.expect(galaxy.turret_pitch > 0.2);
+
+    // Twin turret guns fired along turretAimDir(), while forward missiles are suppressed in turret view
+    try std.testing.expectEqual(@as(usize, 2), galaxy.combat.projectile_count);
+    try std.testing.expectEqual(@as(u16, 2), galaxy.combat.loadout.missile_count);
+    const aim = galaxy.turretAimDir();
+    var matched_aim: usize = 0;
+    for (galaxy.combat.projectiles) |slot| {
+        const cp = slot orelse continue;
+        const vdir = cp.proj.velocity.normalize();
+        if (vdir.dot(aim) > 0.99) matched_aim += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), matched_aim);
+
+    // Pressing F5 again switches to Chase camera; F6 enters Bottom Turret; F6 again -> Tactical; F1 -> Cockpit
+    _ = galaxy.handleKey(sdl_raw.SDLK_F5);
+    try std.testing.expectEqual(CameraMode.chase, galaxy.camera_mode);
+    _ = galaxy.handleKey(sdl_raw.SDLK_F6);
+    try std.testing.expectEqual(CameraMode.turret_2, galaxy.camera_mode);
+    try std.testing.expect(galaxy.turret_pitch < 0.0);
+    _ = galaxy.handleKey(sdl_raw.SDLK_F6);
+    try std.testing.expectEqual(CameraMode.tactical, galaxy.camera_mode);
+    _ = galaxy.handleKey(sdl_raw.SDLK_F1);
+    try std.testing.expectEqual(CameraMode.cockpit, galaxy.camera_mode);
 }
