@@ -4993,9 +4993,18 @@ test "integration: Live Tractor Beam cargo scoop, Faction Reputation, Landing Fe
     combat.syncReputation(&rep);
     try std.testing.expect(combat.ships[c_idx].?.hostile_to_player);
 
-    // 3. Tractor Beam pulls & scoops floating cargo pods and respects full CargoHold
-    combat.tractor.installed = true;
-    try std.testing.expectEqualStrings("TRACTOR BEAM: ACTIVE", combat.toggleTractorBeam());
+    // Recover Confed reputation above threshold -> unprovoked Confed ship stands down
+    rep.modifyStanding(.confed, 80);
+    try std.testing.expect(!rep.isHostile(.confed));
+    combat.syncReputation(&rep);
+    try std.testing.expect(!combat.ships[c_idx].?.hostile_to_player);
+
+    // Tank again after player provoked the ship -> remains hostile even if faction stands down
+    combat.ships[c_idx].?.provoked_by_player = true;
+    combat.syncReputation(&rep);
+    try std.testing.expect(combat.ships[c_idx].?.hostile_to_player);
+
+    // 3. Tractor Beam requires installation AND activation to scoop floating cargo pods, and respects full CargoHold
     try std.testing.expect(combat.floating_cargo.spawn(.{
         .position = .{ .x = 0, .y = 0, .z = 12.0 },
         .velocity = flight_physics.Vec3.zero,
@@ -5008,14 +5017,25 @@ test "integration: Live Tractor Beam cargo scoop, Faction Reputation, Landing Fe
     }));
     var pflight = flight_physics.FlightState.init(flight_physics.ship_stats.tarsus);
     var phealth = damage.ShipHealth.init(damage.ship_health_specs.tarsus);
-    // When hold is full, pod stays floating instead of vanishing
+    var hold = tractor_cargo.CargoHold.init(10);
+    combat.cargo_free_space = hold.freeSpace();
+    // Uninstalled beam must NOT scoop pod on contact
+    const no_beam = combat.update(&pflight, &phealth, false, false, 0.016);
+    try std.testing.expectEqual(@as(usize, 0), no_beam.collected_cargo_count);
+    try std.testing.expectEqual(@as(usize, 1), combat.floating_cargo.count());
+    // Installed but inactive beam must NOT scoop pod on contact
+    combat.tractor.installed = true;
+    const beam_off = combat.update(&pflight, &phealth, false, false, 0.016);
+    try std.testing.expectEqual(@as(usize, 0), beam_off.collected_cargo_count);
+    try std.testing.expectEqual(@as(usize, 1), combat.floating_cargo.count());
+    // Turn beam on; when hold is full, pod stays floating instead of vanishing
+    try std.testing.expectEqualStrings("TRACTOR BEAM: ACTIVE", combat.toggleTractorBeam());
     combat.cargo_free_space = 0;
     const blocked = combat.update(&pflight, &phealth, false, false, 0.016);
     try std.testing.expect(blocked.cargo_hold_full_blocked);
     try std.testing.expectEqual(@as(usize, 0), blocked.collected_cargo_count);
     try std.testing.expectEqual(@as(usize, 1), combat.floating_cargo.count());
-    // With free space, pod is scooped cleanly into CargoHold
-    var hold = tractor_cargo.CargoHold.init(10);
+    // With free space + active beam, pod is scooped cleanly into CargoHold
     combat.cargo_free_space = hold.freeSpace();
     const scooped = combat.update(&pflight, &phealth, false, false, 0.016);
     try std.testing.expectEqual(@as(usize, 1), scooped.collected_cargo_count);

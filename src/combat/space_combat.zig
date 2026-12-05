@@ -190,6 +190,7 @@ pub const CombatShip = struct {
     gun_cooldown: f32 = 0.0,
     missile_cooldown: f32 = 3.0,
     hostile_to_player: bool,
+    provoked_by_player: bool = false,
     mission_target: bool = false,
 
     pub fn shieldPercent(self: *const CombatShip) u32 {
@@ -294,15 +295,14 @@ pub const CombatEngine = struct {
         self.selected_target = null;
     }
 
-    /// Sync faction hostility flags from live `PlayerReputation` and update existing NPC ships.
+    /// Sync faction hostility flags from live `PlayerReputation` and update existing NPC ships
+    /// (allowing unprovoked non-mission ships to stand down when standing recovers).
     pub fn syncReputation(self: *CombatEngine, rep: *const reputation_mod.PlayerReputation) void {
         self.faction_hostile = rep.hostilityFlags();
         for (&self.ships) |*slot| {
             if (slot.*) |*ship| {
                 const fidx = @intFromEnum(reputation_mod.factionFromSpawn(ship.faction));
-                if (self.faction_hostile[fidx]) {
-                    ship.hostile_to_player = true;
-                }
+                ship.hostile_to_player = ship.mission_target or ship.provoked_by_player or self.faction_hostile[fidx];
             }
         }
     }
@@ -798,6 +798,7 @@ pub const CombatEngine = struct {
                                 );
                                 _ = ship.health.applyDamage(facing, @floatFromInt(cp.proj.damage));
                                 // Shooting a neutral/friendly ship turns it hostile
+                                ship.provoked_by_player = true;
                                 ship.hostile_to_player = true;
                                 summary.enemy_hit = true;
                                 _ = self.explosions.spawn(cp.proj.position, .small);
@@ -877,6 +878,7 @@ pub const CombatEngine = struct {
     }
 
     fn collectNearbyCargo(self: *CombatEngine, ship_pos: Vec3, summary: *FrameSummary) void {
+        if (!self.tractor.installed or !self.tractor.active) return;
         var remaining = self.cargo_free_space;
         for (&self.floating_cargo.items) |*slot| {
             const item = slot.* orelse continue;

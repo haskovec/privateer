@@ -1057,7 +1057,6 @@ fn hasJumpDriveInstalled(save: *const save_game_mod.SaveGameData) bool {
 }
 
 fn hasTractorBeamInstalled(save: *const save_game_mod.SaveGameData) bool {
-    if (save.tractor_installed) return true;
     const count = @min(@as(usize, save.equipment_count), save_game_mod.MAX_EQUIPMENT);
     for (save.equipment_ids[0..count]) |eq| {
         if (eq == 0x15) return true;
@@ -1148,13 +1147,14 @@ fn captureSaveData(state: *const GameState) save_game_mod.SaveGameData {
     }
 
     // Sync ship hull & shield health
+    save.tractor_installed = hasTractorBeamInstalled(&save);
     if (state.space_flight) |sf| {
         ship_dealer_ui_mod.syncHealthToSave(&save, sf.health);
-        save.tractor_active = sf.combat.tractor.active;
+        save.tractor_active = save.tractor_installed and sf.combat.tractor.active;
     } else {
         ship_dealer_ui_mod.ensureShipHealthInitialized(&save);
+        if (!save.tractor_installed) save.tractor_active = false;
     }
-    save.tractor_installed = hasTractorBeamInstalled(&save);
     state.reputation.syncToSave(&save.standings);
 
     // Sync cargo hold
@@ -2426,7 +2426,7 @@ fn updateSpaceFlight(state: *GameState) void {
             }) catch "CARGO SCOOPED!";
             sf.setStatus(cmsg);
         }
-    } else if (cres.cargo_hold_full_blocked) {
+    } else if (cres.cargo_hold_full_blocked and sf.status_timer == 0) {
         sf.setStatus("CARGO HOLD FULL!");
     }
     if (cres.hostiles_destroyed > 0) {
@@ -2921,6 +2921,8 @@ fn finishConversation(state: *GameState) void {
             save.current_ship_id = deal.target_ship_id;
             save.equipment_count = 0;
             save.equipment_ids = @splat(0);
+            save.tractor_installed = false;
+            save.tractor_active = false;
             ship_dealer_ui_mod.initShipHealthOnSave(save, deal.target_ship_id);
 
             // Transfer existing cargo into the new ship's cargo hold (clamped to new capacity)
