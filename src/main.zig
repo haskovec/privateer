@@ -62,6 +62,7 @@ const GameState = struct {
     output_dir: []const u8,
     current_settings: config_mod.Settings,
     options_menu: ?options_menu_mod.OptionsMenu,
+    saved_palette_before_options: ?pal.Palette,
     quit_confirm_open: bool,
 
     // Raw game data (owned ISO: GAME.bin or GAME.DAT)
@@ -620,16 +621,22 @@ fn openOptionsMenu(state: *GameState) void {
     state.current_settings.fullscreen = state.window.fullscreen;
     state.current_settings.viewport_mode = state.viewport_mode;
     state.options_menu = options_menu_mod.OptionsMenu.init(state.current_settings);
-    state.palette = state.main_palette;
+    if (state.saved_palette_before_options == null) {
+        state.saved_palette_before_options = state.palette;
+    }
 }
 
 fn closeOptionsMenu(state: *GameState) void {
     state.options_menu = null;
-    if (state.state_machine.state == .landed) {
+    if (state.saved_palette_before_options) |saved_pal| {
+        state.palette = saved_pal;
+        state.saved_palette_before_options = null;
+    } else if (state.state_machine.state == .landed) {
         if (state.loaded_scene) |ls| {
             if (ls.palette) |p| state.palette = p;
         }
-    } else if (state.state_machine.state == .title) {
+    }
+    if (state.state_machine.state == .title) {
         state.title_fade_frame = GameState.TITLE_FADE_FRAMES;
     }
 }
@@ -3519,6 +3526,7 @@ fn initGameState(
         .output_dir = output_dir_copy,
         .current_settings = cfg.settings,
         .options_menu = null,
+        .saved_palette_before_options = null,
         .quit_confirm_open = false,
         .game_dat = game_dat,
         .pvd = pvd,

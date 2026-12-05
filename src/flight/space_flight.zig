@@ -1268,10 +1268,11 @@ pub const SpaceFlight = struct {
             }
         }
 
-        // 2b. Render 3D AI ships depth-sorted farthest-to-nearest using real 37-angle BM3D sprites
-        //     (falling back to procedural IFF silhouettes when no SpaceSpriteBank is attached)
-        const ProjectedShip = struct { idx: usize, cam_z: f32, sx: i32, sy: i32 };
-        var proj_ships: [space_combat.MAX_COMBAT_SHIPS]ProjectedShip = undefined;
+        // 2b. Render 3D AI ships (and player ship in external F5-F8 cameras) depth-sorted farthest-to-nearest
+        //     using real 37-angle BM3D sprites aimed from the active camera position
+        const cam_pose = self.activeCameraPose();
+        const ProjectedShip = struct { idx: ?usize, cam_z: f32, sx: i32, sy: i32 };
+        var proj_ships: [space_combat.MAX_COMBAT_SHIPS + 1]ProjectedShip = undefined;
         var proj_count: usize = 0;
         for (self.combat.ships, 0..) |slot, si| {
             const ship = slot orelse continue;
@@ -1288,6 +1289,23 @@ pub const SpaceFlight = struct {
             };
             proj_count += 1;
         }
+        // Include player ship in external camera depth sort (`idx = null`)
+        if (self.camera_mode != .cockpit) {
+            const pcam = self.worldToCamera(flight_physics.Vec3.zero);
+            if (pcam.z > 10.0) {
+                const px_f = cx + (pcam.x / pcam.z) * focal;
+                const py_f = cy - (pcam.y / pcam.z) * focal;
+                if (px_f >= -60 and px_f <= 380 and py_f >= -60 and py_f <= 260) {
+                    proj_ships[proj_count] = .{
+                        .idx = null,
+                        .cam_z = pcam.z,
+                        .sx = @intFromFloat(px_f),
+                        .sy = @intFromFloat(py_f),
+                    };
+                    proj_count += 1;
+                }
+            }
+        }
         // Sort back-to-front (largest cam_z first) so closer ships properly occlude distant ones
         var si_sort: usize = 1;
         while (si_sort < proj_count) : (si_sort += 1) {
@@ -1299,16 +1317,26 @@ pub const SpaceFlight = struct {
             proj_ships[j] = key_item;
         }
 
-        const canopy_clip = framebuffer_mod.ClipRect{ .x1 = 0, .y1 = 0, .x2 = 319, .y2 = 165 };
+        // Clip to canopy above cockpit dashboard in cockpit views, full 320x200 in external cameras
+        const canopy_clip = if (self.camera_mode == .cockpit)
+            framebuffer_mod.ClipRect{ .x1 = 0, .y1 = 0, .x2 = 319, .y2 = 165 }
+        else
+            framebuffer_mod.ClipRect{ .x1 = 0, .y1 = 0, .x2 = 319, .y2 = 199 };
         for (proj_ships[0..proj_count]) |ps| {
-            const ship = self.combat.ships[ps.idx] orelse continue;
+            const ship_idx = ps.idx orelse {
+                // Depth-sorted player ship silhouette in external cameras
+                const psz: i32 = @intFromFloat(std.math.clamp(2200.0 / ps.cam_z, 5.0, 26.0));
+                drawShipSilhouette(fb, ps.sx, ps.sy, psz, self.col_cyan, self.col_white, if (self.flight.afterburner_active) self.col_yellow else self.col_orange);
+                continue;
+            };
+            const ship = self.combat.ships[ship_idx] orelse continue;
             const sz: i32 = @intFromFloat(std.math.clamp(2200.0 / ps.cam_z, 3.0, 32.0));
             var drawn_sprite = false;
             var bracket_r: i32 = sz + 5;
 
             if (self.sprite_bank) |bank| {
                 if (bank.shipForFaction(ship.faction)) |app| {
-                    const local_dir = shipLocalViewerDir(ship.flight, self.flight.position);
+                    const local_dir = shipLocalViewerDir(ship.flight, cam_pose.pos);
                     const view_sel = ship_sprites.selectBm3dView(local_dir);
                     if (app.getView(view_sel.index)) |spr| {
                         const scale = std.math.clamp(190.0 / ps.cam_z, 0.09, 1.35);
@@ -1329,7 +1357,7 @@ pub const SpaceFlight = struct {
                 drawShipSilhouette(fb, ps.sx, ps.sy, sz, hull_col, self.col_white, self.col_orange);
             }
 
-            if (self.combat.selected_target == ps.idx) {
+            if (self.combat.selected_target == ship_idx) {
                 const bcol = if (ship.hostile_to_player) self.col_red else self.col_yellow;
                 drawTargetBracket(fb, ps.sx, ps.sy, bracket_r, bcol);
                 if (self.target_locked) {
@@ -1445,17 +1473,6 @@ pub const SpaceFlight = struct {
             const pulse_col = if (((self.frame_counter / 10) & 1) == 0) self.col_cyan else self.col_white;
             drawPlanetDisc(fb, pxi, pyi, r, self.col_orange, pulse_col);
             drawCircleOutline(fb, pxi, pyi, r + 1, self.col_cyan);
-        }
-
-        // 2f. Render player's own ship when viewing from external cameras (`F5`-`F8`)
-        if (self.camera_mode != .cockpit) {
-            const pcam = self.worldToCamera(flight_physics.Vec3.zero);
-            if (pcam.z > 10.0) {
-                const px_i: i32 = @intFromFloat(cx + (pcam.x / pcam.z) * focal);
-                const py_i: i32 = @intFromFloat(cy - (pcam.y / pcam.z) * focal);
-                const psz: i32 = @intFromFloat(std.math.clamp(2200.0 / pcam.z, 5.0, 26.0));
-                drawShipSilhouette(fb, px_i, py_i, psz, self.col_cyan, self.col_white, if (self.flight.afterburner_active) self.col_yellow else self.col_orange);
-            }
         }
 
         // 3. Center gunsight crosshair (cockpit front view only)
