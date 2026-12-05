@@ -295,14 +295,25 @@ pub const CombatEngine = struct {
         self.selected_target = null;
     }
 
+    /// Compute the effective AI radar faction for a ship given live hostility to the player.
+    fn aiFactionForShip(faction: SpawnFaction, hostile_to_player: bool) radar_mod.Faction {
+        if (hostile_to_player) return .hostile;
+        return if (faction.toRadarFaction() == .friendly) .friendly else .neutral;
+    }
+
     /// Sync faction hostility flags from live `PlayerReputation` and update existing NPC ships
-    /// (allowing unprovoked non-mission ships to stand down when standing recovers).
+    /// (allowing unprovoked non-mission ships to stand down cleanly to patrol when standing recovers).
     pub fn syncReputation(self: *CombatEngine, rep: *const reputation_mod.PlayerReputation) void {
         self.faction_hostile = rep.hostilityFlags();
         for (&self.ships) |*slot| {
             if (slot.*) |*ship| {
                 const fidx = @intFromEnum(reputation_mod.factionFromSpawn(ship.faction));
                 ship.hostile_to_player = ship.mission_target or ship.provoked_by_player or self.faction_hostile[fidx];
+                ship.ai.faction = aiFactionForShip(ship.faction, ship.hostile_to_player);
+                if (!ship.hostile_to_player and ship.ai.state == .attack) {
+                    ship.ai.state = .patrol;
+                    ship.ai.target_index = null;
+                }
             }
         }
     }
@@ -338,7 +349,9 @@ pub const CombatEngine = struct {
             var fs = FlightState.init(faction.shipStats());
             fs.position = pos;
             fs.throttle = 0.5;
-            var ai = AiController.init(faction.aiConstants(), faction.toRadarFaction());
+            const fidx = @intFromEnum(reputation_mod.factionFromSpawn(faction));
+            const hostile = mission_target or self.faction_hostile[fidx];
+            var ai = AiController.init(faction.aiConstants(), aiFactionForShip(faction, hostile));
             ai.patrol_center = patrol_center;
 
             const name: []const u8 = switch (faction) {
@@ -365,7 +378,6 @@ pub const CombatEngine = struct {
                 health.max_armor[fi] *= 0.65;
             }
 
-            const fidx = @intFromEnum(reputation_mod.factionFromSpawn(faction));
             slot.* = .{
                 .flight = fs,
                 .health = health,
@@ -373,7 +385,7 @@ pub const CombatEngine = struct {
                 .faction = faction,
                 .ship_name = name,
                 .bounty = bounty,
-                .hostile_to_player = mission_target or self.faction_hostile[fidx],
+                .hostile_to_player = hostile,
                 .mission_target = mission_target,
             };
             self.ship_count += 1;
@@ -714,8 +726,12 @@ pub const CombatEngine = struct {
                 if (ship.gun_cooldown > 0.0) ship.gun_cooldown = @max(0.0, ship.gun_cooldown - dt);
                 if (ship.missile_cooldown > 0.0) ship.missile_cooldown = @max(0.0, ship.missile_cooldown - dt);
 
-                // Ensure AI treats the player as hostile when hostile_to_player is set
-                ship.ai.faction = if (ship.hostile_to_player) .hostile else ship.faction.toRadarFaction();
+                // Sync AI faction to live player hostility and drop attack lock if stood down
+                ship.ai.faction = aiFactionForShip(ship.faction, ship.hostile_to_player);
+                if (!ship.hostile_to_player and ship.ai.state == .attack) {
+                    ship.ai.state = .patrol;
+                    ship.ai.target_index = null;
+                }
                 const action = ship.ai.update(&ship.flight, &ship.health, &player_target, dt);
 
                 // Smoothly steer AI velocity along its forward heading

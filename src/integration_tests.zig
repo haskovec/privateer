@@ -4985,21 +4985,39 @@ test "integration: Live Tractor Beam cargo scoop, Faction Reputation, Landing Fe
     var combat = space_combat.CombatEngine.init();
     combat.syncReputation(&rep);
     const c_idx = combat.spawnShip(.confed, .{ .x = 0, .y = 0, .z = 200 }, .{ .x = 0, .y = 0, .z = 200 }, false).?;
+    const p_idx = combat.spawnShip(.pirate, .{ .x = 0, .y = 0, .z = 220 }, .{ .x = 0, .y = 0, .z = 220 }, false).?;
     try std.testing.expect(!combat.ships[c_idx].?.hostile_to_player);
+    try std.testing.expect(combat.ships[p_idx].?.hostile_to_player);
 
-    // Tank Confed reputation via kills -> Confed turns hostile immediately
+    var rep_flight = flight_physics.FlightState.init(flight_physics.ship_stats.tarsus);
+    var rep_health = damage.ShipHealth.init(damage.ship_health_specs.tarsus);
+    _ = combat.update(&rep_flight, &rep_health, false, false, 0.016);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[c_idx].?.ai.state);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.attack, combat.ships[p_idx].?.ai.state);
+
+    // Tank Confed reputation via 6 kills -> Confed turns hostile (.attack), while Pirates rise from -50 to -26 and stand down (.patrol)!
     for (0..6) |_| rep.applyKill(.confed);
     try std.testing.expect(rep.isHostile(.confed));
+    try std.testing.expect(!rep.isHostile(.pirate));
     combat.syncReputation(&rep);
     try std.testing.expect(combat.ships[c_idx].?.hostile_to_player);
+    try std.testing.expect(!combat.ships[p_idx].?.hostile_to_player);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[p_idx].?.ai.state);
 
-    // Recover Confed reputation above threshold -> unprovoked Confed ship stands down
+    _ = combat.update(&rep_flight, &rep_health, false, false, 0.016);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.attack, combat.ships[c_idx].?.ai.state);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[p_idx].?.ai.state);
+
+    // Recover Confed reputation above threshold -> unprovoked Confed ship also stands down to .patrol and stays peaceful
     rep.modifyStanding(.confed, 80);
     try std.testing.expect(!rep.isHostile(.confed));
     combat.syncReputation(&rep);
     try std.testing.expect(!combat.ships[c_idx].?.hostile_to_player);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[c_idx].?.ai.state);
+    _ = combat.update(&rep_flight, &rep_health, false, false, 0.016);
+    try std.testing.expectEqual(@import("combat/ai.zig").AiState.patrol, combat.ships[c_idx].?.ai.state);
 
-    // Tank again after player provoked the ship -> remains hostile even if faction stands down
+    // Provoked ship remains hostile even when faction standing is friendly
     combat.ships[c_idx].?.provoked_by_player = true;
     combat.syncReputation(&rep);
     try std.testing.expect(combat.ships[c_idx].?.hostile_to_player);
