@@ -2176,15 +2176,33 @@ fn loadSystemIntoSpaceFlight(
         sf.loadSystemNavPoints(system_id, sys_name, &.{}, uni_ptr, base_ptr, graph_ptr, anchor);
     }
 
-    // Spawn an initial ambient encounter around the arrival anchor
+    // Spawn an initial ambient encounter & local asteroid/minefield hazards around the arrival anchor
     const cm = activeCombatMissionInfo(state);
     const spawn_kind: sectors_mod.NavPointKind = switch (anchor) {
         .base => .base,
         .jump_from_system => .jump_point,
         .default => .nav_beacon,
     };
+    const anchor_base_type: u8 = switch (anchor) {
+        .base => |bid| if (base_ptr) |br|
+            if (br.findByIndex(bid)) |b| b.base_type else 0
+        else
+            0,
+        else => 0,
+    };
+    var anchor_center = sf.flight.position;
+    if (anchor == .base) {
+        const bid = anchor.base;
+        for (sf.activeNavPoints()) |np| {
+            if (np.kind == .base and np.target_id == bid) {
+                anchor_center = np.flightPos();
+                break;
+            }
+        }
+    }
     const seed: u32 = @truncate(state.frame_count ^ (@as(u64, system_id) * 2654435761));
     sf.combat.spawnEncounterAtNav(sf.flight.position, spawn_kind, seed, cm.active, cm.enemy);
+    sf.combat.spawnHazardsForNav(anchor_center, sf.flight.position, spawn_kind, anchor_base_type, system_id, seed);
 }
 
 fn completeHyperspaceJump(state: *GameState, sf: *space_flight_mod.SpaceFlight, origin_sys: u8, dest_sys: u8) void {
@@ -2576,12 +2594,19 @@ fn updateSpaceFlight(state: *GameState) void {
         }
     }
 
-    // Handle nav-point arrival: spawn encounter + advance Patrol mission objectives
+    // Handle nav-point arrival: spawn encounter + hazards & advance Patrol mission objectives
     if (sf.arrived_nav_this_frame) |arrived_np| {
         playSfx(state, .comm_beep);
         const cm = activeCombatMissionInfo(state);
         const seed: u32 = @truncate(state.frame_count ^ (@as(u64, arrived_np.nav_num) * 1664525));
+        const arrived_base_type: u8 = if (arrived_np.kind == .base) blk: {
+            if (state.base_registry) |br| {
+                if (br.findByIndex(arrived_np.target_id)) |b| break :blk b.base_type;
+            }
+            break :blk 0;
+        } else 0;
         sf.combat.spawnEncounterAtNav(arrived_np.flightPos(), arrived_np.kind, seed, cm.active, cm.enemy);
+        sf.combat.spawnHazardsForNav(arrived_np.flightPos(), sf.flight.position, arrived_np.kind, arrived_base_type, sf.current_system, seed);
         const sys_str = sf.system_name[0..sf.system_name_len];
         for (state.active_missions[0..state.active_mission_count]) |*m| {
             _ = m.recordNavVisit(sys_str, arrived_np.nav_num);

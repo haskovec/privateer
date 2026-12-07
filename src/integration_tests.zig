@@ -5268,3 +5268,91 @@ test "integration: all 4 ship cockpit IFFs parse TUR1/TUR2 sprites and ship-spec
         }
     }
 }
+
+test "integration: SpaceSpriteBank loads all 9 real base appearances, JUMP.IFF, asteroids, cargo pod, and renders 3D space scene" {
+    const allocator = std.testing.allocator;
+    const loaded = try loadTreData(allocator) orelse return;
+    defer allocator.free(loaded.data);
+
+    var tre_index = try tre.TreIndex.build(allocator, loaded.tre_data);
+    defer tre_index.deinit();
+
+    const ship_sprites = @import("render/ship_sprites.zig");
+    const space_flight = @import("flight/space_flight.zig");
+    const sectors = @import("game/sectors.zig");
+
+    // Verify path-suffix lookup unambiguously resolves APPEARNC/JUMP.IFF (not MIDGAMES/JUMP.IFF)
+    const jump_entry = tre_index.findEntryByPathSuffix("APPEARNC/JUMP.IFF") orelse return error.FileNotFound;
+    try std.testing.expect(std.ascii.endsWithIgnoreCase(jump_entry.path, "APPEARNC/JUMP.IFF"));
+
+    var bank = ship_sprites.SpaceSpriteBank.loadFromTre(allocator, &tre_index, loaded.tre_data);
+    defer bank.deinit();
+
+    // All 9 bases + jump point + 2 asteroids + cargo pod = 13 landmark/hazard sprite sheets
+    try std.testing.expectEqual(@as(usize, 13), bank.loadedLandmarkCount());
+    try std.testing.expectEqual(@as(usize, 4), bank.base_agric.?.frames.len);
+    try std.testing.expectEqual(@as(usize, 4), bank.base_pleasure.?.frames.len);
+    try std.testing.expectEqual(@as(usize, 4), bank.base_refine.?.frames.len);
+    try std.testing.expectEqual(@as(usize, 4), bank.base_roid.?.frames.len);
+    try std.testing.expectEqual(@as(usize, 4), bank.base_detroit.?.frames.len);
+    try std.testing.expectEqual(@as(usize, 4), bank.base_const.?.frames.len);
+    try std.testing.expectEqual(@as(usize, 4), bank.base_oxford.?.frames.len);
+    try std.testing.expectEqual(@as(usize, 4), bank.base_perry.?.frames.len);
+    try std.testing.expectEqual(@as(usize, 4), bank.base_derelict.?.frames.len);
+    try std.testing.expectEqual(@as(usize, 9), bank.jump_point.?.frames.len);
+    try std.testing.expectEqual(@as(usize, 12), bank.asteroid_1.?.frames.len);
+    try std.testing.expectEqual(@as(usize, 12), bank.asteroid_2.?.frames.len);
+    try std.testing.expectEqual(@as(usize, 12), bank.cargo_pod.?.frames.len);
+    try std.testing.expect(bank.sun_yellow != null and bank.sun_red != null and bank.sun_blue != null);
+    try std.testing.expect(bank.nebula != null);
+
+    // Unique bases resolve to bespoke sheets; generic bases resolve by base_type
+    try std.testing.expect(bank.baseAppearance(32, 6) == &bank.base_detroit.?); // New Detroit
+    try std.testing.expect(bank.baseAppearance(39, 6) == &bank.base_oxford.?); // Oxford
+    try std.testing.expect(bank.baseAppearance(41, 6) == &bank.base_perry.?); // Perry
+    try std.testing.expect(bank.baseAppearance(0, 3) == &bank.base_roid.?); // Achilles Mining
+    try std.testing.expect(bank.baseAppearance(17, 4) == &bank.base_agric.?); // Helen Agri
+
+    // Render live 3D space scene with real base, jump point, asteroids, mines, cargo pod, sun & nebula
+    const pal_entry = tre_index.findEntry(space_flight.SPACE_PAL) orelse return error.FileNotFound;
+    const pal_raw = try tre.extractFileData(loaded.tre_data, pal_entry.offset, pal_entry.size);
+    const space_pal = try pal.parse(pal_raw);
+
+    var sf = space_flight.SpaceFlight.init(0, null, space_pal, "Troy", "Achilles");
+    defer sf.deinit();
+    sf.sprite_bank = &bank;
+
+    const navs = [_]sectors.NavPoint{
+        .{ .nav_num = 1, .kind = .base, .target_id = 0, .orig_x = 0, .orig_y = 0, .orig_z = 6000, .radius = 2000 },
+        .{ .nav_num = 2, .kind = .jump_point, .target_id = 49, .orig_x = 2200, .orig_y = 0, .orig_z = 6000, .radius = 2000 },
+    };
+    sf.loadSystemNavPoints(58, "Troy", &navs, null, null, null, .{ .base = 0 });
+    sf.nav_base_types[0] = 3; // Achilles mining base
+    sf.combat.spawnHazardsForNav(navs[0].flightPos(), sf.flight.position, .base, 3, 58, 42);
+    _ = sf.combat.spawnHazard(.{
+        .kind = .asteroid,
+        .position = .{ .x = -50, .y = 10, .z = sf.flight.position.z + 180.0 },
+        .velocity = .{ .x = 0, .y = 0, .z = 0 },
+        .radius = 24.0,
+        .hp = 30,
+        .variant = 1,
+    });
+    _ = sf.combat.spawnHazard(.{
+        .kind = .mine,
+        .position = .{ .x = 60, .y = -5, .z = sf.flight.position.z + 160.0 },
+        .velocity = .{ .x = 0, .y = 0, .z = 0 },
+        .radius = 16.0,
+        .hp = 12,
+    });
+    var pod_rng = std.Random.DefaultPrng.init(7);
+    _ = sf.combat.floating_cargo.spawnBurst(.{ .x = 0, .y = -15, .z = sf.flight.position.z + 140.0 }, 2, 1, &pod_rng);
+
+    var fb = framebuffer_mod.Framebuffer.create();
+    sf.render(&fb, null);
+
+    var non_black: usize = 0;
+    for (fb.pixels) |px| {
+        if (px != 0) non_black += 1;
+    }
+    try std.testing.expect(non_black > 500);
+}
