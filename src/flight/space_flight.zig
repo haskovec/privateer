@@ -412,6 +412,7 @@ pub const SpaceFlight = struct {
     /// Active system's nav points loaded from `SECTORS.IFF`.
     nav_points: [MAX_NAV_POINTS]sectors_mod.NavPoint = undefined,
     nav_point_count: usize = 0,
+    nav_base_types: [MAX_NAV_POINTS]u8 = @splat(0),
     nav_labels: [MAX_NAV_POINTS][24]u8 = @splat(@splat(0)),
     nav_label_lens: [MAX_NAV_POINTS]usize = @splat(0),
     /// Currently selected nav point index (`0..nav_point_count-1`).
@@ -586,15 +587,21 @@ pub const SpaceFlight = struct {
 
         const count = @min(navs.len, MAX_NAV_POINTS);
         self.nav_point_count = count;
+        self.nav_base_types = @splat(0);
         for (0..count) |i| {
             const np = navs[i];
             self.nav_points[i] = np;
             var tmp: [32]u8 = undefined;
             const lbl: []const u8 = switch (np.kind) {
-                .base => if (base_registry) |br|
-                    if (br.findByIndex(np.target_id)) |b| b.name else (std.fmt.bufPrint(&tmp, "BASE {d}", .{np.nav_num}) catch "BASE")
-                else
-                    (std.fmt.bufPrint(&tmp, "BASE {d}", .{np.nav_num}) catch "BASE"),
+                .base => blk: {
+                    if (base_registry) |br| {
+                        if (br.findByIndex(np.target_id)) |b| {
+                            self.nav_base_types[i] = b.base_type;
+                            break :blk b.name;
+                        }
+                    }
+                    break :blk std.fmt.bufPrint(&tmp, "BASE {d}", .{np.nav_num}) catch "BASE";
+                },
                 .jump_point => blk: {
                     const dest_name: []const u8 = if (uni) |u|
                         if (u.findSystemByIndex(np.target_id)) |s| s.name else "JUMP"
@@ -1094,6 +1101,7 @@ pub const SpaceFlight = struct {
 
         // Aim turret guns along turret cupola vector when manning a turret station
         self.combat.turret_aim_dir = if (self.isInTurret()) self.turretAimDir() else null;
+        self.combat.autopilot_evading = self.autopilot.isEngaged();
 
         // Track nav-point sphere entry/exit so manual flight also advances Patrol missions and spawns encounters
         for (0..self.nav_point_count) |i| {
@@ -1276,6 +1284,47 @@ pub const SpaceFlight = struct {
         const focal: f32 = 160.0;
         const cx: f32 = 160.0;
         const cy: f32 = if (self.camera_mode == .turret_2) 132.0 else 90.0;
+        const cam_pose = self.activeCameraPose();
+        // Clip to canopy above cockpit dashboard in cockpit views, full 320x200 in external/turret views
+        const canopy_clip = if (self.camera_mode == .cockpit)
+            framebuffer_mod.ClipRect{ .x1 = 0, .y1 = 0, .x2 = 319, .y2 = 165 }
+        else
+            framebuffer_mod.ClipRect{ .x1 = 0, .y1 = 0, .x2 = 319, .y2 = 199 };
+
+        // 0. Distant system sun & nebula skybox props (infinite distance, deterministic per system_id)
+        if (self.sprite_bank) |bank| {
+            const sys_angle: f32 = @as(f32, @floatFromInt(self.current_system)) * 1.13 + 0.45;
+            if (bank.nebula) |neb_sheet| {
+                if (neb_sheet.frameAt(0)) |nspr| {
+                    const neb_dir = flight_physics.Vec3{
+                        .x = @sin(sys_angle + 2.2) * 0.92,
+                        .y = 0.24,
+                        .z = @cos(sys_angle + 2.2) * 0.92,
+                    };
+                    const ncam = worldDeltaToCamera(cam_pose, neb_dir);
+                    if (ncam.z > 0.15) {
+                        const nxi: i32 = @intFromFloat(cx + (ncam.x / ncam.z) * focal);
+                        const nyi: i32 = @intFromFloat(cy - (ncam.y / ncam.z) * focal);
+                        ship_sprites.blitSpriteScaledClipped(fb, nspr, nxi, nyi, 1.15, false, canopy_clip);
+                    }
+                }
+            }
+            if (bank.sunForSystem(self.current_system)) |sun_sheet| {
+                if (sun_sheet.frameAt(0)) |sspr| {
+                    const sun_dir = flight_physics.Vec3{
+                        .x = @sin(sys_angle) * 0.94,
+                        .y = 0.34,
+                        .z = @cos(sys_angle) * 0.94,
+                    };
+                    const scam = worldDeltaToCamera(cam_pose, sun_dir);
+                    if (scam.z > 0.15) {
+                        const sxi: i32 = @intFromFloat(cx + (scam.x / scam.z) * focal);
+                        const syi: i32 = @intFromFloat(cy - (scam.y / scam.z) * focal);
+                        ship_sprites.blitSpriteScaledClipped(fb, sspr, sxi, syi, 0.95, false, canopy_clip);
+                    }
+                }
+            }
+        }
 
         // 1. Render 3D starfield
         for (self.stars) |st| {
@@ -1305,7 +1354,7 @@ pub const SpaceFlight = struct {
             }
         }
 
-        // 2. Render system nav points (bases, pulsing jump points, nav beacons) in 3D space
+        // 2. Render system nav points (authentic 3D base/planet/station sprites, animated jump wormholes, nav beacons)
         if (self.nav_point_count > 0) {
             const sel_idx = @min(self.selected_nav, self.nav_point_count - 1);
             for (self.activeNavPoints(), 0..) |np, i| {
@@ -1313,28 +1362,57 @@ pub const SpaceFlight = struct {
                 if (cam.z <= 20.0) continue;
                 const bx_f = cx + (cam.x / cam.z) * focal;
                 const by_f = cy - (cam.y / cam.z) * focal;
-                if (bx_f < -40 or bx_f > 360 or by_f < -40 or by_f > 240) continue;
+                if (bx_f < -80 or bx_f > 400 or by_f < -80 or by_f > 280) continue;
                 const bxi: i32 = @intFromFloat(bx_f);
                 const byi: i32 = @intFromFloat(by_f);
                 const is_sel = (i == sel_idx);
 
                 switch (np.kind) {
                     .base => {
-                        const radius: i32 = @intFromFloat(std.math.clamp(9000.0 / cam.z, 3.0, 36.0));
-                        drawPlanetDisc(fb, bxi, byi, radius, self.col_orange, self.col_yellow);
-                        if (is_sel) drawTargetBracket(fb, bxi, byi, radius + 4, self.col_green);
+                        var drawn_base = false;
+                        var bracket_r: i32 = @intFromFloat(std.math.clamp(9000.0 / cam.z, 5.0, 36.0));
+                        if (self.sprite_bank) |bank| {
+                            if (bank.baseAppearance(np.target_id, self.nav_base_types[i])) |bsheet| {
+                                if (bsheet.frameAt(self.frame_counter / 18)) |bspr| {
+                                    const scale = std.math.clamp(240.0 / cam.z, 0.14, 1.55);
+                                    ship_sprites.blitSpriteScaledClipped(fb, bspr, bxi, byi, scale, false, canopy_clip);
+                                    bracket_r = @max(6, @as(i32, @intFromFloat(@as(f32, @floatFromInt(@max(bspr.width, bspr.height))) * scale * 0.45)) + 3);
+                                    drawn_base = true;
+                                }
+                            }
+                        }
+                        if (!drawn_base) {
+                            const radius: i32 = @intFromFloat(std.math.clamp(9000.0 / cam.z, 3.0, 36.0));
+                            drawPlanetDisc(fb, bxi, byi, radius, self.col_orange, self.col_yellow);
+                            bracket_r = radius + 4;
+                        }
+                        if (is_sel) drawTargetBracket(fb, bxi, byi, bracket_r, self.col_green);
                     },
                     .jump_point => {
-                        // Pulsing concentric cyan/white hyperspace wormhole rings
-                        const base_r: i32 = @intFromFloat(std.math.clamp(7000.0 / cam.z, 3.0, 26.0));
-                        const pulse: i32 = @intCast((self.frame_counter / 6) % 4);
-                        drawCircleOutline(fb, bxi, byi, base_r, self.col_cyan);
-                        if (base_r >= 6) drawCircleOutline(fb, bxi, byi, @max(2, base_r - 3 - pulse), self.col_white);
-                        if (is_sel) drawTargetBracket(fb, bxi, byi, base_r + 4, self.col_green);
+                        var drawn_jump = false;
+                        var bracket_r: i32 = @intFromFloat(std.math.clamp(7000.0 / cam.z, 5.0, 26.0));
+                        if (self.sprite_bank) |bank| {
+                            if (bank.jump_point) |jsheet| {
+                                if (jsheet.frameAt(self.frame_counter / 5)) |jspr| {
+                                    const scale = std.math.clamp(200.0 / cam.z, 0.14, 1.45);
+                                    ship_sprites.blitSpriteScaledClipped(fb, jspr, bxi, byi, scale, false, canopy_clip);
+                                    bracket_r = @max(6, @as(i32, @intFromFloat(@as(f32, @floatFromInt(@max(jspr.width, jspr.height))) * scale * 0.45)) + 3);
+                                    drawn_jump = true;
+                                }
+                            }
+                        }
+                        if (!drawn_jump) {
+                            const base_r: i32 = @intFromFloat(std.math.clamp(7000.0 / cam.z, 3.0, 26.0));
+                            const pulse: i32 = @intCast((self.frame_counter / 6) % 4);
+                            drawCircleOutline(fb, bxi, byi, base_r, self.col_cyan);
+                            if (base_r >= 6) drawCircleOutline(fb, bxi, byi, @max(2, base_r - 3 - pulse), self.col_white);
+                            bracket_r = base_r + 4;
+                        }
+                        if (is_sel) drawTargetBracket(fb, bxi, byi, bracket_r, self.col_green);
                     },
                     .nav_beacon => {
                         const r: i32 = @intFromFloat(std.math.clamp(3500.0 / cam.z, 2.0, 8.0));
-                        drawCircleOutline(fb, bxi, byi, r, self.col_gray);
+                        drawLeadDiamond(fb, bxi, byi, r, self.col_gray);
                         if (is_sel) drawTargetBracket(fb, bxi, byi, r + 4, self.col_green);
                     },
                 }
@@ -1354,9 +1432,68 @@ pub const SpaceFlight = struct {
             }
         }
 
+        // 2a. Render 3D destructible asteroids (ASTROID1/ASTROID2) & proximity mines depth-sorted farthest-to-nearest
+        const ProjectedHazard = struct { idx: usize, cam_z: f32, sx: i32, sy: i32 };
+        var proj_hazards: [space_combat.MAX_HAZARDS]ProjectedHazard = undefined;
+        var haz_proj_count: usize = 0;
+        for (self.combat.hazards, 0..) |hslot, hi| {
+            const haz = hslot orelse continue;
+            const cam = self.worldToCamera(haz.position.sub(self.flight.position));
+            if (cam.z <= 10.0) continue;
+            const hxf = cx + (cam.x / cam.z) * focal;
+            const hyf = cy - (cam.y / cam.z) * focal;
+            if (hxf < -60 or hxf > 380 or hyf < -60 or hyf > 260) continue;
+            proj_hazards[haz_proj_count] = .{
+                .idx = hi,
+                .cam_z = cam.z,
+                .sx = @intFromFloat(hxf),
+                .sy = @intFromFloat(hyf),
+            };
+            haz_proj_count += 1;
+        }
+        var hi_sort: usize = 1;
+        while (hi_sort < haz_proj_count) : (hi_sort += 1) {
+            const key_h = proj_hazards[hi_sort];
+            var j: usize = hi_sort;
+            while (j > 0 and proj_hazards[j - 1].cam_z < key_h.cam_z) : (j -= 1) {
+                proj_hazards[j] = proj_hazards[j - 1];
+            }
+            proj_hazards[j] = key_h;
+        }
+        for (proj_hazards[0..haz_proj_count]) |ph| {
+            const haz = self.combat.hazards[ph.idx] orelse continue;
+            if (haz.kind == .asteroid) {
+                var drawn_roid = false;
+                if (self.sprite_bank) |bank| {
+                    if (bank.asteroidSheet(haz.variant)) |asheet| {
+                        const frame_idx: usize = @intFromFloat(@abs(haz.phase));
+                        if (asheet.frameAt(frame_idx)) |aspr| {
+                            const scale = std.math.clamp(160.0 / ph.cam_z, 0.12, 1.35);
+                            ship_sprites.blitSpriteScaledClipped(fb, aspr, ph.sx, ph.sy, scale, (haz.variant & 1) != 0, canopy_clip);
+                            drawn_roid = true;
+                        }
+                    }
+                }
+                if (!drawn_roid) {
+                    const r: i32 = @intFromFloat(std.math.clamp(1800.0 / ph.cam_z, 2.0, 22.0));
+                    drawPlanetDisc(fb, ph.sx, ph.sy, r, self.col_gray, self.col_dim);
+                }
+            } else {
+                // Spiked proximity mine with blinking warning LED
+                const r: i32 = @intFromFloat(std.math.clamp(900.0 / ph.cam_z, 2.0, 11.0));
+                const blink = (((self.frame_counter / 6) +% haz.variant) & 1) == 0;
+                const core_col = if (blink) self.col_red else self.col_orange;
+                drawPlanetDisc(fb, ph.sx, ph.sy, r, self.col_dark, core_col);
+                drawLineClamped(fb, ph.sx - r - 2, ph.sy, ph.sx + r + 2, ph.sy, self.col_gray);
+                drawLineClamped(fb, ph.sx, ph.sy - r - 2, ph.sx, ph.sy + r + 2, self.col_gray);
+                if (ph.cam_z < 180.0 and blink) {
+                    drawCircleOutline(fb, ph.sx, ph.sy, r + 4, self.col_red);
+                }
+            }
+        }
+
         // 2b. Render 3D AI ships (and player ship in external F5-F8 cameras) depth-sorted farthest-to-nearest
         //     using real 37-angle BM3D sprites aimed from the active camera position
-        const cam_pose = self.activeCameraPose();
         const ProjectedShip = struct { idx: ?usize, cam_z: f32, sx: i32, sy: i32 };
         var proj_ships: [space_combat.MAX_COMBAT_SHIPS + 1]ProjectedShip = undefined;
         var proj_count: usize = 0;
@@ -1403,11 +1540,6 @@ pub const SpaceFlight = struct {
             proj_ships[j] = key_item;
         }
 
-        // Clip to canopy above cockpit dashboard in cockpit views, full 320x200 in external cameras
-        const canopy_clip = if (self.camera_mode == .cockpit)
-            framebuffer_mod.ClipRect{ .x1 = 0, .y1 = 0, .x2 = 319, .y2 = 165 }
-        else
-            framebuffer_mod.ClipRect{ .x1 = 0, .y1 = 0, .x2 = 319, .y2 = 199 };
         for (proj_ships[0..proj_count]) |ps| {
             const ship_idx = ps.idx orelse {
                 // Depth-sorted player ship silhouette in external cameras
@@ -1535,8 +1667,8 @@ pub const SpaceFlight = struct {
             setClamped(fb, dxi, dyi, if (dp.remainingFraction() > 0.5) self.col_yellow else self.col_orange);
         }
 
-        // 2e. Render floating tractorable cargo pods & active Tractor Beam energy cone
-        for (self.combat.floating_cargo.items) |cslot| {
+        // 2e. Render floating tractorable cargo pods (real FOOD.IFF 12-frame canister sprite + procedural fallback)
+        for (self.combat.floating_cargo.items, 0..) |cslot, ci| {
             const pod = cslot orelse continue;
             const rel = pod.position.sub(self.flight.position);
             const cam = self.worldToCamera(rel);
@@ -1554,11 +1686,22 @@ pub const SpaceFlight = struct {
                 drawCircleOutline(fb, pxi, pyi, 5, beam_col);
             }
 
-            // Tumbling cargo canister body (cyan outer hull + orange/white core)
-            const r: i32 = @intFromFloat(std.math.clamp(280.0 / cam.z, 2.0, 9.0));
-            const pulse_col = if (((self.frame_counter / 10) & 1) == 0) self.col_cyan else self.col_white;
-            drawPlanetDisc(fb, pxi, pyi, r, self.col_orange, pulse_col);
-            drawCircleOutline(fb, pxi, pyi, r + 1, self.col_cyan);
+            var drawn_pod = false;
+            if (self.sprite_bank) |bank| {
+                if (bank.cargo_pod) |psheet| {
+                    if (psheet.frameAt((self.frame_counter / 6) +% ci)) |pspr| {
+                        const scale = std.math.clamp(95.0 / cam.z, 0.12, 0.75);
+                        ship_sprites.blitSpriteScaledClipped(fb, pspr, pxi, pyi, scale, false, canopy_clip);
+                        drawn_pod = true;
+                    }
+                }
+            }
+            if (!drawn_pod) {
+                const r: i32 = @intFromFloat(std.math.clamp(280.0 / cam.z, 2.0, 9.0));
+                const pulse_col = if (((self.frame_counter / 10) & 1) == 0) self.col_cyan else self.col_white;
+                drawPlanetDisc(fb, pxi, pyi, r, self.col_orange, pulse_col);
+                drawCircleOutline(fb, pxi, pyi, r + 1, self.col_cyan);
+            }
         }
 
         // 3. Center gunsight crosshair (cockpit front view and playable turret stations)
@@ -1879,6 +2022,24 @@ pub const SpaceFlight = struct {
             if (blip_x >= 1 and blip_x < 319 and blip_y >= 1 and blip_y < 199) {
                 const col = if (((self.frame_counter / 6) & 1) == 0) self.col_white else self.col_cyan;
                 setClamped(fb, blip_x, blip_y, col);
+            }
+        }
+
+        // Plot live 3D asteroids (dim gray) and proximity mines (blinking red/orange) on radar
+        for (self.combat.hazards) |hslot| {
+            const haz = hslot orelse continue;
+            const cam = self.worldToCamera(haz.position.sub(self.flight.position));
+            const rx = std.math.clamp(cam.x / 1800.0, -0.85, 0.85);
+            const ry = std.math.clamp(-cam.z / 1800.0, -0.85, 0.85);
+            const blip_x: i32 = rad_cx + @as(i32, @intFromFloat(rx * @as(f32, @floatFromInt(rad_r))));
+            const blip_y: i32 = rad_cy + @as(i32, @intFromFloat(ry * @as(f32, @floatFromInt(rad_r))));
+            if (blip_x >= 1 and blip_x < 319 and blip_y >= 1 and blip_y < 199) {
+                if (haz.kind == .mine) {
+                    const mcol = if ((((self.frame_counter / 6) +% haz.variant) & 1) == 0) self.col_red else self.col_orange;
+                    setClamped(fb, blip_x, blip_y, mcol);
+                } else {
+                    setClamped(fb, blip_x, blip_y, self.col_dim);
+                }
             }
         }
 

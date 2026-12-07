@@ -244,8 +244,6 @@ pub const ExplosionSheet = struct {
 
         const bmap = root.findForm("BMAP".*) orelse return error.InvalidFormat;
         const shap = bmap.findChild("SHAP".*) orelse return error.MissingShap;
-        var pack = scene_renderer.parseScenePack(allocator, shap.data) catch return error.InvalidFormat;
-        defer pack.deinit();
 
         var list: std.ArrayListUnmanaged(Sprite) = .empty;
         errdefer {
@@ -253,10 +251,37 @@ pub const ExplosionSheet = struct {
             list.deinit(allocator);
         }
 
-        for (0..pack.spriteCount()) |i| {
-            if (pack.decodeSprite(allocator, i)) |spr| {
-                try list.append(allocator, spr);
-            } else |_| {}
+        if (scene_renderer.parseScenePack(allocator, shap.data)) |pack_val| {
+            var pack = pack_val;
+            defer pack.deinit();
+            for (0..pack.spriteCount()) |i| {
+                if (pack.decodeSprite(allocator, i)) |spr| {
+                    try list.append(allocator, spr);
+                } else |_| {}
+            }
+        } else |_| {
+            // Animated APPEARNC BMAPs (`ASTROID1/2`, `JUMP`, `FOOD`, etc.) store a 0xC1-tagged
+            // offset table `[u32 total_size][N * (u24 offset | 0xC1<<24)]` followed by RLE sprites.
+            if (shap.data.len < 8) return error.InvalidFormat;
+            const total_sz: usize = std.mem.readInt(u32, shap.data[0..4], .little);
+            const limit: usize = if (total_sz >= 8 and total_sz <= shap.data.len) total_sz else shap.data.len;
+            const first_raw = std.mem.readInt(u32, shap.data[4..8], .little);
+            const first_off: usize = @intCast(first_raw & 0x00FF_FFFF);
+            if (first_off < 8 or first_off > limit or ((first_off - 4) % 4) != 0) return error.InvalidFormat;
+            const frame_count = (first_off - 4) / 4;
+
+            for (0..frame_count) |i| {
+                const entry_off = 4 + i * 4;
+                const start: usize = @intCast(std.mem.readInt(u32, shap.data[entry_off..][0..4], .little) & 0x00FF_FFFF);
+                const end: usize = if (i + 1 < frame_count)
+                    @intCast(std.mem.readInt(u32, shap.data[entry_off + 4 ..][0..4], .little) & 0x00FF_FFFF)
+                else
+                    limit;
+                if (start < first_off or end <= start or end > limit) continue;
+                if (sprite_mod.decode(allocator, shap.data[start..end])) |spr| {
+                    try list.append(allocator, spr);
+                } else |_| {}
+            }
         }
         if (list.items.len == 0) return error.NoSpritesDecoded;
 
@@ -272,9 +297,18 @@ pub const ExplosionSheet = struct {
         const idx: usize = @intFromFloat(clamped * @as(f32, @floatFromInt(self.frames.len)));
         return self.frames[@min(idx, self.frames.len - 1)];
     }
+
+    pub fn frameAt(self: *const ExplosionSheet, index: usize) ?Sprite {
+        if (self.frames.len == 0) return null;
+        return self.frames[index % self.frames.len];
+    }
 };
 
-/// Bank of decoded 3D ship appearances and explosion sheets loaded from the active TRE archive.
+/// Alias for multi-frame `FORM:APPR/FORM:BMAP` sprite sheets (bases, jump points, asteroids, suns, pods).
+pub const BmapSheet = ExplosionSheet;
+
+/// Bank of decoded 3D ship appearances, explosion sheets, and space landmark/hazard sprites
+/// loaded from the active TRE archive.
 pub const SpaceSpriteBank = struct {
     pirate: ?ShipAppearance = null,
     retro: ?ShipAppearance = null,
@@ -286,6 +320,27 @@ pub const SpaceSpriteBank = struct {
     expl_small: ?ExplosionSheet = null,
     expl_med: ?ExplosionSheet = null,
     expl_big: ?ExplosionSheet = null,
+
+    // Authentic 3D space base / planet / station appearances (4 frames each)
+    base_agric: ?BmapSheet = null, // AGRIC.IFF (type 4: Agricultural)
+    base_pleasure: ?BmapSheet = null, // PLEASURE.IFF (type 1: Pleasure)
+    base_refine: ?BmapSheet = null, // REFINE.IFF (type 2: Refinery)
+    base_roid: ?BmapSheet = null, // ROIDBASE.IFF (type 3 Mining / type 5 Pirate)
+    base_detroit: ?BmapSheet = null, // DETROIT.IFF (New Detroit, base 32)
+    base_const: ?BmapSheet = null, // CONST.IFF (New Constantinople, base 31)
+    base_oxford: ?BmapSheet = null, // OXFORD.IFF (Oxford, base 39)
+    base_perry: ?BmapSheet = null, // PERRY.IFF (Perry Naval Base, base 41)
+    base_derelict: ?BmapSheet = null, // DERLCT.IFF (Derelict Base, base 59)
+
+    // Animated space landmarks, hazards, cargo canisters, and celestial sky props
+    jump_point: ?BmapSheet = null, // APPEARNC/JUMP.IFF (9 swirling frames)
+    asteroid_1: ?BmapSheet = null, // ASTROID1.IFF (12 rotating frames)
+    asteroid_2: ?BmapSheet = null, // ASTROID2.IFF (12 rotating frames)
+    cargo_pod: ?BmapSheet = null, // APPEARNC/FOOD.IFF (12 tumbling frames)
+    sun_yellow: ?BmapSheet = null, // SUNYEL.IFF
+    sun_red: ?BmapSheet = null, // SUNRED.IFF
+    sun_blue: ?BmapSheet = null, // SUNBLUE.IFF
+    nebula: ?BmapSheet = null, // NEBULA1.IFF
 
     pub fn init() SpaceSpriteBank {
         return .{};
@@ -301,6 +356,23 @@ pub const SpaceSpriteBank = struct {
         if (self.expl_small) |*e| e.deinit();
         if (self.expl_med) |*e| e.deinit();
         if (self.expl_big) |*e| e.deinit();
+        if (self.base_agric) |*b| b.deinit();
+        if (self.base_pleasure) |*b| b.deinit();
+        if (self.base_refine) |*b| b.deinit();
+        if (self.base_roid) |*b| b.deinit();
+        if (self.base_detroit) |*b| b.deinit();
+        if (self.base_const) |*b| b.deinit();
+        if (self.base_oxford) |*b| b.deinit();
+        if (self.base_perry) |*b| b.deinit();
+        if (self.base_derelict) |*b| b.deinit();
+        if (self.jump_point) |*b| b.deinit();
+        if (self.asteroid_1) |*b| b.deinit();
+        if (self.asteroid_2) |*b| b.deinit();
+        if (self.cargo_pod) |*b| b.deinit();
+        if (self.sun_yellow) |*b| b.deinit();
+        if (self.sun_red) |*b| b.deinit();
+        if (self.sun_blue) |*b| b.deinit();
+        if (self.nebula) |*b| b.deinit();
         self.* = .{};
     }
 
@@ -316,7 +388,13 @@ pub const SpaceSpriteBank = struct {
         return ExplosionSheet.parse(allocator, raw) catch null;
     }
 
-    /// Load all faction ship appearances and explosion sprite sheets from the active TRE.
+    fn loadBmapBySuffix(allocator: std.mem.Allocator, index: *const tre.TreIndex, tre_data: []const u8, suffix: []const u8) ?BmapSheet {
+        const entry = index.findEntryByPathSuffix(suffix) orelse return null;
+        const raw = tre.extractFileData(tre_data, entry.offset, entry.size) catch return null;
+        return BmapSheet.parse(allocator, raw) catch null;
+    }
+
+    /// Load all faction ship appearances, explosions, and 3D space landmarks/hazards from the active TRE.
     pub fn loadFromTre(allocator: std.mem.Allocator, index: *const tre.TreIndex, tre_data: []const u8) SpaceSpriteBank {
         return .{
             .pirate = loadShip(allocator, index, tre_data, "TALPIR.IFF"),
@@ -328,6 +406,23 @@ pub const SpaceSpriteBank = struct {
             .expl_small = loadExplosion(allocator, index, tre_data, "SMLEXPL.IFF"),
             .expl_med = loadExplosion(allocator, index, tre_data, "MEDEXPL.IFF"),
             .expl_big = loadExplosion(allocator, index, tre_data, "BIGEXPL.IFF"),
+            .base_agric = loadExplosion(allocator, index, tre_data, "AGRIC.IFF"),
+            .base_pleasure = loadExplosion(allocator, index, tre_data, "PLEASURE.IFF"),
+            .base_refine = loadExplosion(allocator, index, tre_data, "REFINE.IFF"),
+            .base_roid = loadExplosion(allocator, index, tre_data, "ROIDBASE.IFF"),
+            .base_detroit = loadExplosion(allocator, index, tre_data, "DETROIT.IFF"),
+            .base_const = loadExplosion(allocator, index, tre_data, "CONST.IFF"),
+            .base_oxford = loadExplosion(allocator, index, tre_data, "OXFORD.IFF"),
+            .base_perry = loadExplosion(allocator, index, tre_data, "PERRY.IFF"),
+            .base_derelict = loadExplosion(allocator, index, tre_data, "DERLCT.IFF"),
+            .jump_point = loadBmapBySuffix(allocator, index, tre_data, "APPEARNC/JUMP.IFF"),
+            .asteroid_1 = loadExplosion(allocator, index, tre_data, "ASTROID1.IFF"),
+            .asteroid_2 = loadExplosion(allocator, index, tre_data, "ASTROID2.IFF"),
+            .cargo_pod = loadBmapBySuffix(allocator, index, tre_data, "APPEARNC/FOOD.IFF") orelse loadExplosion(allocator, index, tre_data, "FOOD.IFF"),
+            .sun_yellow = loadExplosion(allocator, index, tre_data, "SUNYEL.IFF"),
+            .sun_red = loadExplosion(allocator, index, tre_data, "SUNRED.IFF"),
+            .sun_blue = loadExplosion(allocator, index, tre_data, "SUNBLUE.IFF"),
+            .nebula = loadExplosion(allocator, index, tre_data, "NEBULA1.IFF"),
         };
     }
 
@@ -340,6 +435,64 @@ pub const SpaceSpriteBank = struct {
         if (self.confed != null) n += 1;
         if (self.merchant != null) n += 1;
         return n;
+    }
+
+    pub fn loadedLandmarkCount(self: *const SpaceSpriteBank) usize {
+        var n: usize = 0;
+        if (self.base_agric != null) n += 1;
+        if (self.base_pleasure != null) n += 1;
+        if (self.base_refine != null) n += 1;
+        if (self.base_roid != null) n += 1;
+        if (self.base_detroit != null) n += 1;
+        if (self.base_const != null) n += 1;
+        if (self.base_oxford != null) n += 1;
+        if (self.base_perry != null) n += 1;
+        if (self.base_derelict != null) n += 1;
+        if (self.jump_point != null) n += 1;
+        if (self.asteroid_1 != null) n += 1;
+        if (self.asteroid_2 != null) n += 1;
+        if (self.cargo_pod != null) n += 1;
+        return n;
+    }
+
+    /// Resolve the authentic `FORM:BMAP` sprite sheet for any `BASES.IFF` base ID and base type.
+    pub fn baseAppearance(self: *const SpaceSpriteBank, base_id: u8, base_type: u8) ?*const BmapSheet {
+        // Unique bases (BASES.IFF type 6) have bespoke planet/station sprites
+        switch (base_id) {
+            31 => if (self.base_const) |*b| return b, // New Constantinople
+            32 => if (self.base_detroit) |*b| return b, // New Detroit
+            39 => if (self.base_oxford) |*b| return b, // Oxford
+            41 => if (self.base_perry) |*b| return b, // Perry Naval Base
+            59 => if (self.base_derelict) |*b| return b, // Derelict Base
+            else => {},
+        }
+        return switch (base_type) {
+            1 => if (self.base_pleasure) |*b| b else null,
+            2 => if (self.base_refine) |*b| b else null,
+            3, 5 => if (self.base_roid) |*b| b else null,
+            4 => if (self.base_agric) |*b| b else null,
+            6 => if (self.base_perry) |*b| b else if (self.base_const) |*b| b else null,
+            else => if (self.base_agric) |*b| b else if (self.base_roid) |*b| b else null,
+        };
+    }
+
+    pub fn asteroidSheet(self: *const SpaceSpriteBank, variant: u8) ?*const BmapSheet {
+        if ((variant & 1) == 0) {
+            if (self.asteroid_1) |*a| return a;
+            if (self.asteroid_2) |*a| return a;
+        } else {
+            if (self.asteroid_2) |*a| return a;
+            if (self.asteroid_1) |*a| return a;
+        }
+        return null;
+    }
+
+    pub fn sunForSystem(self: *const SpaceSpriteBank, system_id: u8) ?*const BmapSheet {
+        return switch (system_id % 3) {
+            0 => if (self.sun_yellow) |*s| s else if (self.sun_red) |*s| s else null,
+            1 => if (self.sun_red) |*s| s else if (self.sun_yellow) |*s| s else null,
+            else => if (self.sun_blue) |*s| s else if (self.sun_yellow) |*s| s else null,
+        };
     }
 
     pub fn shipForFaction(self: *const SpaceSpriteBank, faction: spawning_mod.SpawnFaction) ?*const ShipAppearance {

@@ -27,6 +27,7 @@ const SpawnFaction = spawning_mod.SpawnFaction;
 
 pub const MAX_COMBAT_SHIPS: usize = 16;
 pub const MAX_COMBAT_PROJECTILES: usize = 96;
+pub const MAX_HAZARDS: usize = 24;
 pub const MAX_GUNS: usize = 8;
 pub const MAX_MISSILES: usize = 16;
 
@@ -36,6 +37,28 @@ pub const HOSTILE_INTERRUPT_RANGE: f32 = 1000.0;
 pub const SHIELD_REGEN_DELAY: f32 = 3.0;
 /// Shield recharge rate per facing (points per second).
 pub const SHIELD_REGEN_RATE: f32 = 4.0;
+/// Proximity detonation radius for space mines around pirate/asteroid nav fields.
+pub const MINE_TRIGGER_RADIUS: f32 = 55.0;
+
+pub const HazardKind = enum {
+    asteroid,
+    mine,
+};
+
+/// Live 3D destructible asteroid or proximity mine hazard in space.
+pub const SpaceHazard = struct {
+    kind: HazardKind,
+    position: Vec3,
+    velocity: Vec3,
+    radius: f32,
+    hp: i32,
+    /// Sprite sheet variant (`0` = ASTROID1, `1` = ASTROID2) or mine blink offset.
+    variant: u8 = 0,
+    /// Animation phase (advances continuously for rotating asteroid frames / pulsing mines).
+    phase: f32 = 0.0,
+    /// Brief cooldown after player asteroid impact to prevent multi-frame hits.
+    collision_cooldown: f32 = 0.0,
+};
 
 pub const BoltColor = enum {
     green,
@@ -267,6 +290,8 @@ pub const CombatEngine = struct {
     ship_count: usize = 0,
     projectiles: [MAX_COMBAT_PROJECTILES]?CombatProjectile = @splat(null),
     projectile_count: usize = 0,
+    hazards: [MAX_HAZARDS]?SpaceHazard = @splat(null),
+    hazard_count: usize = 0,
     explosions: explosions_mod.ExplosionSystem = explosions_mod.ExplosionSystem.init(),
     debris: explosions_mod.DebrisSystem = explosions_mod.DebrisSystem.init(),
     floating_cargo: tractor_cargo.FloatingCargoSystem = tractor_cargo.FloatingCargoSystem.init(),
@@ -279,6 +304,8 @@ pub const CombatEngine = struct {
     /// Optional world-space aim direction when manning a playable ship turret (`F5`/`F6`).
     /// When set, `firePlayerGuns` fires twin turret barrels along this vector instead of ship forward.
     turret_aim_dir: ?Vec3 = null,
+    /// True while autopilot is actively cruising so high-speed warp does not take unavoidable hazard hits.
+    autopilot_evading: bool = false,
     selected_target: ?usize = null,
     /// Shield power allocation level (`0` = OFF, `1` = 25%, `2` = 50%, `3` = 75%, `4` = 100%).
     shield_level: u8 = 4,
@@ -294,6 +321,8 @@ pub const CombatEngine = struct {
         self.ship_count = 0;
         self.projectiles = @splat(null);
         self.projectile_count = 0;
+        self.hazards = @splat(null);
+        self.hazard_count = 0;
         self.explosions = explosions_mod.ExplosionSystem.init();
         self.debris = explosions_mod.DebrisSystem.init();
         self.floating_cargo.clear();
@@ -506,6 +535,122 @@ pub const CombatEngine = struct {
         }
         self.selected_target = best_idx;
         return best_idx;
+    }
+
+    /// Spawn a single asteroid or proximity mine hazard into an open slot.
+    pub fn spawnHazard(self: *CombatEngine, hazard: SpaceHazard) ?usize {
+        for (&self.hazards, 0..) |*slot, i| {
+            if (slot.* != null) continue;
+            slot.* = hazard;
+            self.hazard_count += 1;
+            return i;
+        }
+        return null;
+    }
+
+    /// Populate authentic 3D asteroid belts and proximity minefields around a nav point,
+    /// guaranteeing a clear safety corridor around `player_pos` and base docking lanes.
+    pub fn spawnHazardsForNav(
+        self: *CombatEngine,
+        center: Vec3,
+        player_pos: Vec3,
+        nav_kind: sectors_mod.NavPointKind,
+        base_type: u8,
+        system_id: u8,
+        seed: u32,
+    ) void {
+        self.hazards = @splat(null);
+        self.hazard_count = 0;
+
+        var asteroid_count: usize = 0;
+        var mine_count: usize = 0;
+        switch (nav_kind) {
+            .nav_beacon => {
+                asteroid_count = 10;
+                mine_count = 3;
+            },
+            .base => {
+                if (base_type == 3) {
+                    // Mining base embedded in an asteroid belt
+                    asteroid_count = 8;
+                } else if (base_type == 5) {
+                    // Pirate asteroid base with defensive perimeter mines
+                    asteroid_count = 8;
+                    mine_count = 3;
+                }
+            },
+            .jump_point => {},
+        }
+        if (asteroid_count == 0 and mine_count == 0) return;
+
+        self.rng_state ^= seed ^ (@as(u32, system_id) *% 2654435761) ^ 0xA57E_01D5;
+
+        const min_base_clear: f32 = if (nav_kind == .base) 220.0 else 90.0;
+        const min_player_clear: f32 = 240.0;
+
+        for (0..asteroid_count) |ai| {
+            var pos = center;
+            var placed = false;
+            for (0..12) |_| {
+                const angle = self.nextFloatSigned() * std.math.pi;
+                const dist = min_base_clear + @abs(self.nextFloatSigned()) * 420.0;
+                const cand = Vec3{
+                    .x = center.x + @cos(angle) * dist,
+                    .y = center.y + self.nextFloatSigned() * 140.0,
+                    .z = center.z + @sin(angle) * dist,
+                };
+                if (cand.sub(player_pos).length() >= min_player_clear) {
+                    pos = cand;
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) continue;
+
+            _ = self.spawnHazard(.{
+                .kind = .asteroid,
+                .position = pos,
+                .velocity = .{
+                    .x = self.nextFloatSigned() * 10.0,
+                    .y = self.nextFloatSigned() * 5.0,
+                    .z = self.nextFloatSigned() * 10.0,
+                },
+                .radius = 24.0,
+                .hp = 30,
+                .variant = @intCast(ai & 1),
+                .phase = @as(f32, @floatFromInt(ai)) * 1.7,
+            });
+        }
+
+        for (0..mine_count) |mi| {
+            var pos = center;
+            var placed = false;
+            for (0..12) |_| {
+                const angle = self.nextFloatSigned() * std.math.pi;
+                const dist = min_base_clear + 40.0 + @abs(self.nextFloatSigned()) * 320.0;
+                const cand = Vec3{
+                    .x = center.x + @cos(angle) * dist,
+                    .y = center.y + self.nextFloatSigned() * 90.0,
+                    .z = center.z + @sin(angle) * dist,
+                };
+                if (cand.sub(player_pos).length() >= min_player_clear) {
+                    pos = cand;
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) continue;
+
+            _ = self.spawnHazard(.{
+                .kind = .mine,
+                .position = pos,
+                .velocity = Vec3.zero,
+                .radius = 16.0,
+                .hp = 12,
+                .variant = @intCast(mi & 3),
+                .phase = @as(f32, @floatFromInt(mi)) * 2.1,
+            });
+        }
     }
 
     /// Cycle target selection backward (Shift+T).
@@ -889,6 +1034,7 @@ pub const CombatEngine = struct {
                     if (hit_ship != null) {
                         pslot.* = null;
                         self.projectile_count -= 1;
+                        continue;
                     }
                 } else {
                     // Enemy projectile checking hit against player
@@ -911,7 +1057,108 @@ pub const CombatEngine = struct {
                         }
                         pslot.* = null;
                         self.projectile_count -= 1;
+                        continue;
                     }
+                }
+
+                // Check projectile impact against destructible asteroids & proximity mines
+                for (&self.hazards) |*hslot| {
+                    if (hslot.*) |*haz| {
+                        if (cp.proj.position.sub(haz.position).length() <= haz.radius) {
+                            haz.hp -= @intCast(cp.proj.damage);
+                            _ = self.explosions.spawn(cp.proj.position, .small);
+                            if (cp.from_player) summary.enemy_hit = true;
+                            if (haz.hp <= 0) {
+                                _ = self.explosions.spawn(haz.position, .medium);
+                                var debris_rng = std.Random.DefaultPrng.init(self.nextRand());
+                                _ = self.debris.spawnBurst(haz.position, 6, explosions_mod.default_debris_type, &debris_rng);
+                                if (haz.kind == .asteroid) {
+                                    // Shattering metallic asteroids can yield salvageable Iron/Tungsten/Gold ore
+                                    if ((self.nextRand() % 3) == 0) {
+                                        const ore_ids = [_]u8{ 2, 3, 5 }; // Iron, Tungsten, Gold/Ore
+                                        const ore_id = ore_ids[self.nextRand() % ore_ids.len];
+                                        var cargo_rng = std.Random.DefaultPrng.init(self.nextRand());
+                                        _ = self.floating_cargo.spawnBurst(haz.position, ore_id, 1, &cargo_rng);
+                                    }
+                                    if (cp.from_player and summary.status_len == 0) {
+                                        summary.setStatus("ASTEROID SHATTERED!");
+                                    }
+                                } else {
+                                    if (cp.from_player and summary.status_len == 0) {
+                                        summary.setStatus("MINE DESTROYED!");
+                                    }
+                                }
+                                hslot.* = null;
+                                self.hazard_count -= 1;
+                            }
+                            pslot.* = null;
+                            self.projectile_count -= 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4b. Advance space hazards (drifting asteroids + proximity mine triggers)
+        for (&self.hazards) |*hslot| {
+            if (hslot.*) |*haz| {
+                haz.position = haz.position.add(haz.velocity.scale(dt));
+                haz.phase += dt * 3.0;
+                if (haz.collision_cooldown > 0.0) {
+                    haz.collision_cooldown = @max(0.0, haz.collision_cooldown - dt);
+                }
+
+                if (self.autopilot_evading) continue;
+
+                const delta = haz.position.sub(player_flight.position);
+                const dist = delta.length();
+                if (haz.kind == .mine and dist <= MINE_TRIGGER_RADIUS) {
+                    const facing = damage_mod.determineFacing(
+                        haz.position,
+                        player_flight.position,
+                        player_flight.yaw,
+                    );
+                    const armor_before = player_health.getArmor(facing);
+                    _ = player_health.applyDamage(facing, 32.0);
+                    self.shield_regen_timer = SHIELD_REGEN_DELAY;
+                    summary.player_hit = true;
+                    if (player_health.getArmor(facing) < armor_before) {
+                        summary.player_armor_hit = true;
+                    }
+                    if (player_health.isDestroyed()) {
+                        summary.player_destroyed = true;
+                        _ = self.explosions.spawn(player_flight.position, .death);
+                    }
+                    _ = self.explosions.spawn(haz.position, .big);
+                    var debris_rng = std.Random.DefaultPrng.init(self.nextRand());
+                    _ = self.debris.spawnBurst(haz.position, 8, explosions_mod.default_debris_type, &debris_rng);
+                    summary.setStatus("PROXIMITY MINE!");
+                    hslot.* = null;
+                    self.hazard_count -= 1;
+                } else if (haz.kind == .asteroid and dist <= haz.radius + 16.0 and haz.collision_cooldown <= 0.0) {
+                    const facing = damage_mod.determineFacing(
+                        haz.position,
+                        player_flight.position,
+                        player_flight.yaw,
+                    );
+                    const armor_before = player_health.getArmor(facing);
+                    _ = player_health.applyDamage(facing, 22.0);
+                    self.shield_regen_timer = SHIELD_REGEN_DELAY;
+                    summary.player_hit = true;
+                    if (player_health.getArmor(facing) < armor_before) {
+                        summary.player_armor_hit = true;
+                    }
+                    if (player_health.isDestroyed()) {
+                        summary.player_destroyed = true;
+                        _ = self.explosions.spawn(player_flight.position, .death);
+                    }
+                    // Nudge asteroid outward so the ship cannot get trapped inside it
+                    const push_dir = if (dist > 0.1) delta.scale(1.0 / dist) else Vec3{ .x = 0, .y = 0, .z = 1 };
+                    haz.position = player_flight.position.add(push_dir.scale(haz.radius + 20.0));
+                    haz.collision_cooldown = 0.75;
+                    _ = self.explosions.spawn(haz.position, .small);
+                    summary.setStatus("ASTEROID IMPACT!");
                 }
             }
         }
@@ -1133,4 +1380,95 @@ test "CombatEngine turret firing charges only active turret barrels and keeps of
         try std.testing.expect(dir.dot(ce.turret_aim_dir.?) > 0.9999);
         try std.testing.expectApproxEqAbs(ce.loadout.guns[0].speed, cp.proj.velocity.length(), 1e-3);
     }
+}
+
+test "CombatEngine asteroid fields and proximity mines: safe spawning, shooting, impact, and detonation" {
+    var ce = CombatEngine.init();
+    var pflight = FlightState.init(flight_physics.ship_stats.tarsus);
+    var phealth = ShipHealth.init(damage_mod.ship_health_specs.tarsus);
+
+    // 1. Spawning hazards at a nav_beacon creates asteroids & mines all outside the 240-unit player safe corridor
+    const center = Vec3{ .x = 0, .y = 0, .z = 320.0 };
+    ce.spawnHazardsForNav(center, pflight.position, .nav_beacon, 0, 58, 12345);
+    try std.testing.expect(ce.hazard_count >= 6);
+    var seen_asteroid = false;
+    var seen_mine = false;
+    for (ce.hazards) |slot| {
+        const h = slot orelse continue;
+        try std.testing.expect(h.position.sub(pflight.position).length() >= 239.0);
+        if (h.kind == .asteroid) seen_asteroid = true;
+        if (h.kind == .mine) seen_mine = true;
+    }
+    try std.testing.expect(seen_asteroid);
+    try std.testing.expect(seen_mine);
+
+    // Jump points and agricultural planets spawn clear orbital space (0 hazards)
+    ce.spawnHazardsForNav(center, pflight.position, .jump_point, 0, 58, 12345);
+    try std.testing.expectEqual(@as(usize, 0), ce.hazard_count);
+    ce.spawnHazardsForNav(center, pflight.position, .base, 4, 58, 12345);
+    try std.testing.expectEqual(@as(usize, 0), ce.hazard_count);
+
+    // 2. Shooting a destructible asteroid shatters it with explosion + status
+    _ = ce.spawnHazard(.{
+        .kind = .asteroid,
+        .position = .{ .x = 0, .y = 0, .z = 120.0 },
+        .velocity = Vec3.zero,
+        .radius = 24.0,
+        .hp = 15,
+        .variant = 0,
+    });
+    _ = ce.spawnProjectile(.{
+        .proj = .{
+            .position = .{ .x = 0, .y = 0, .z = 100.0 },
+            .velocity = .{ .x = 0, .y = 0, .z = 500.0 },
+            .lifetime = 1.0,
+            .damage = 25,
+            .is_missile = false,
+            .tracking = .dumbfire,
+            .target_index = null,
+        },
+        .from_player = true,
+        .color = .green,
+    });
+    const res_shoot = ce.update(&pflight, &phealth, false, false, 1.0 / 60.0);
+    try std.testing.expectEqual(@as(usize, 0), ce.hazard_count);
+    try std.testing.expectEqualStrings("ASTEROID SHATTERED!", res_shoot.statusSlice());
+    try std.testing.expect(ce.explosions.count() > 0);
+
+    // 3. Flying into an asteroid damages player shields & nudges asteroid away (skipped while autopilot_evading)
+    const sh_before_impact = phealth.shield[0];
+    const roid_idx = ce.spawnHazard(.{
+        .kind = .asteroid,
+        .position = .{ .x = 0, .y = 0, .z = 25.0 },
+        .velocity = Vec3.zero,
+        .radius = 24.0,
+        .hp = 30,
+    }).?;
+    ce.autopilot_evading = true;
+    const res_ap = ce.update(&pflight, &phealth, false, false, 1.0 / 60.0);
+    try std.testing.expect(!res_ap.player_hit);
+    try std.testing.expectApproxEqAbs(sh_before_impact, phealth.shield[0], 1e-4);
+
+    ce.autopilot_evading = false;
+    const res_impact = ce.update(&pflight, &phealth, false, false, 1.0 / 60.0);
+    try std.testing.expect(res_impact.player_hit);
+    try std.testing.expect(phealth.shield[0] < sh_before_impact);
+    try std.testing.expectEqualStrings("ASTEROID IMPACT!", res_impact.statusSlice());
+    try std.testing.expect(ce.hazards[roid_idx].?.position.z > 40.0);
+
+    // 4. Proximity mine detonates when player enters MINE_TRIGGER_RADIUS
+    ce.clearEntities();
+    const sh_before_mine = phealth.shield[0];
+    _ = ce.spawnHazard(.{
+        .kind = .mine,
+        .position = .{ .x = 0, .y = 0, .z = 40.0 },
+        .velocity = Vec3.zero,
+        .radius = 16.0,
+        .hp = 12,
+    });
+    const res_mine = ce.update(&pflight, &phealth, false, false, 1.0 / 60.0);
+    try std.testing.expect(res_mine.player_hit);
+    try std.testing.expectEqual(@as(usize, 0), ce.hazard_count);
+    try std.testing.expect(phealth.shield[0] < sh_before_mine);
+    try std.testing.expectEqualStrings("PROXIMITY MINE!", res_mine.statusSlice());
 }

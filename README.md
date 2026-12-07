@@ -118,15 +118,10 @@ star systems. This project faithfully recreates that experience with enhanced gr
 
 ## Project Status
 
-Phase 0 through Phase 13 complete. Phase 14 (Polish & Release) in progress (14.1-14.4, 14.6-14.7 done).
-Phase 15 (Title Screen & Main Menu) complete. Phase 16 (Intro Movie System) complete.
-Phase 17 (MOVI Parser & Renderer Rewrite) in progress (17.1-17.9 done) — reverse engineering revealed the FORM:MOVI
-format uses a scene-graph composition model with polymorphic file slots, BFOR-driven composition,
-opaque/transparent blit modes, and per-scene voice clip references.
-Phase 18 (Quine 4000 Computer Terminal) complete — adds the original game's new-game registration
-screen with name/callsign entry before gameplay begins.
-Phase 19 (Sprite Viewer CLI Pager) complete — adds built-in paging to the sprite viewer CLI
-so inline Kitty graphics don't scroll off-screen.
+Phase 0 through Phase 19 complete (only Phase 14.5 full manual playthrough verification remains). Highlights of the playable engine:
+- **Full 3D space flight & combat**: authentic per-ship cockpits (`Tarsus`, `Orion`, `Centurion`, `Galaxy`) with per-ship radar/MFD layouts, playable `F5`/`F6` turret stations, 37-angle `BM3D` ship sprites, 16-angle `TARG` VDU wireframes, real 3D base/planet/station sprites (`AGRIC`, `PLEASURE`, `REFINE`, `ROIDBASE`, `DETROIT`, `CONST`, `OXFORD`, `PERRY`, `DERLCT`), animated 9-frame Jump Point wormholes (`APPEARNC/JUMP.IFF`), distant system suns/nebulas, tumbling cargo canisters, and interactive destructible asteroid belts & proximity minefields.
+- **Full campaigns & economy**: Original 23-mission campaign + Righteous Fire 26-mission campaign (when `RF.TRE` is present), Merchants' & Mercenaries' Guilds, dynamic 6-faction reputation & docking fees, live Tractor Beam salvage, Ship Dealer upgrades/repairs, Quine 4000 PDA, and Options screen (`Alt + O`).
+- **Intro cinematics & CLI tools**: Complete `FORM:MOVI` scene-graph renderer with multi-layer music/voice/SFX audio and paged Kitty-graphics sprite viewer CLI.
 See the [Implementation Plan](docs/09-implementation-plan.md) for detailed progress.
 
 ## Project Layout

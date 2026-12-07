@@ -227,6 +227,31 @@ pub const TreIndex = struct {
         return &self.entries[idx];
     }
 
+    /// Find entry by path suffix (case-insensitive, treating `/` and `\` as equivalent separators
+    /// and requiring a path boundary before the suffix). Useful when multiple directories contain
+    /// the same basename (e.g. `APPEARNC/JUMP.IFF` vs `MIDGAMES/JUMP.IFF`).
+    pub fn findEntryByPathSuffix(self: *const TreIndex, suffix: []const u8) ?*const TreEntry {
+        if (suffix.len == 0) return null;
+        for (self.entries) |*entry| {
+            const p = entry.path;
+            if (p.len < suffix.len) continue;
+            const start = p.len - suffix.len;
+            if (start > 0 and p[start - 1] != '\\' and p[start - 1] != '/') continue;
+            var matched = true;
+            for (suffix, 0..) |sc, j| {
+                const pc = p[start + j];
+                const sn = if (sc == '/') '\\' else std.ascii.toLower(sc);
+                const pn = if (pc == '/') '\\' else std.ascii.toLower(pc);
+                if (sn != pn) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) return entry;
+        }
+        return null;
+    }
+
     pub fn count(self: *const TreIndex) usize {
         return self.entries.len;
     }
