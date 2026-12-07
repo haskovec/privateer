@@ -592,11 +592,13 @@ pub const CombatEngine = struct {
         return false;
     }
 
-    /// Fire the player's installed guns forward along ship heading.
+    /// Fire the player's installed guns forward along ship heading, or along `turret_aim_dir` when manning a turret.
     pub fn firePlayerGuns(self: *CombatEngine, player_flight: *const FlightState) bool {
         if (self.loadout.gun_count == 0 or self.loadout.gun_cooldown > 0.0) return false;
 
-        const active_guns = @min(self.loadout.gun_count, 4);
+        // Turret stations mount twin guns (at most 2 barrels); size energy, cooldown, and alternating state to match.
+        const is_turret = self.turret_aim_dir != null;
+        const active_guns = @min(self.loadout.gun_count, if (is_turret) @as(usize, 2) else @as(usize, 4));
         const start_gi: usize = if (self.gun_fire_mode == .alternating) self.next_alt_gun % active_guns else 0;
         const end_gi: usize = if (self.gun_fire_mode == .alternating) start_gi + 1 else active_guns;
 
@@ -637,22 +639,23 @@ pub const CombatEngine = struct {
             }
         }
 
-        // When firing from a turret station, cap simultaneous barrels to twin guns (2 barrels)
-        const barrel_start = if (self.turret_aim_dir != null) 0 else start_gi;
-        const barrel_end = if (self.turret_aim_dir != null) @min(active_guns, 2) else end_gi;
-
-        for (barrel_start..barrel_end) |gi| {
+        for (start_gi..end_gi) |gi| {
             const g = self.loadout.guns[gi];
             const side: f32 = if ((gi & 1) == 0) -1.0 else 1.0;
-            const spread: f32 = if (self.turret_aim_dir != null) 3.5 else if (gi >= 2) 10.0 else 5.0;
+            const spread: f32 = if (is_turret) 3.5 else if (gi >= 2) 10.0 else 5.0;
             const muzzle = player_flight.position
                 .add(fwd.scale(16.0))
                 .add(right.scale(side * spread));
+            // Keep turret bolts strictly on the aimed crosshair vector rather than deflecting along ship cruise velocity.
+            const bolt_vel = if (is_turret)
+                aim_dir.scale(g.speed)
+            else
+                aim_dir.scale(g.speed).add(player_flight.velocity.scale(0.35));
 
             _ = self.spawnProjectile(.{
                 .proj = .{
                     .position = muzzle,
-                    .velocity = aim_dir.scale(g.speed).add(player_flight.velocity.scale(0.35)),
+                    .velocity = bolt_vel,
                     .lifetime = 2.0,
                     .damage = g.damage,
                     .is_missile = false,
@@ -1078,4 +1081,56 @@ test "CombatEngine hostile pirate damages player shields and armor on correct fa
     const res = ce.update(&pflight, &phealth, false, false, 1.0 / 60.0);
     try std.testing.expect(res.player_hit);
     try std.testing.expect(phealth.shield[0] < initial_front_shield);
+}
+
+test "CombatEngine turret firing charges only active turret barrels and keeps off-boresight bolts on crosshair" {
+    var ce = CombatEngine.init();
+    var pflight = FlightState.init(flight_physics.ship_stats.centurion);
+    pflight.velocity = .{ .x = 0.0, .y = 0.0, .z = 300.0 }; // Full forward cruise
+
+    // Equip 4 identical Laser guns (energy_cost = 6.0 each -> 12.0 for twin turret, 24.0 for 4-gun forward)
+    var save = save_game.SaveGameData{};
+    save.equipment_ids[0] = 0x00;
+    save.equipment_ids[1] = 0x00;
+    save.equipment_ids[2] = 0x00;
+    save.equipment_ids[3] = 0x00;
+    save.equipment_count = 4;
+    ce.loadout = WeaponLoadout.fromSave(&save, null);
+    try std.testing.expectEqual(@as(usize, 4), ce.loadout.gun_count);
+    const single_cost = ce.loadout.guns[0].energy_cost;
+
+    // 1. Full mode in turret with energy for 2 barrels (< 4 barrels) must fire 2 bolts and spend 2*cost
+    ce.turret_aim_dir = .{ .x = 1.0, .y = 0.0, .z = 0.0 }; // 90-degree beam shot
+    ce.gun_fire_mode = .full;
+    ce.loadout.energy = single_cost * 2.5;
+    try std.testing.expect(ce.firePlayerGuns(&pflight));
+    try std.testing.expectEqual(@as(usize, 2), ce.projectile_count);
+    try std.testing.expectApproxEqAbs(single_cost * 0.5, ce.loadout.energy, 1e-4);
+
+    // Every turret bolt must travel strictly along turret_aim_dir (unaffected by ship's +Z velocity)
+    for (ce.projectiles) |slot| {
+        const cp = slot orelse continue;
+        const dir = cp.proj.velocity.normalize();
+        try std.testing.expect(dir.dot(ce.turret_aim_dir.?) > 0.9999);
+        try std.testing.expectApproxEqAbs(ce.loadout.guns[0].speed, cp.proj.velocity.length(), 1e-3);
+    }
+
+    // 2. Alternating mode in turret fires 1 barrel, spends 1*cost, and toggles between turret barrels 0 and 1
+    ce.projectiles = @splat(null);
+    ce.projectile_count = 0;
+    ce.loadout.gun_cooldown = 0.0;
+    ce.loadout.energy = single_cost * 1.5;
+    ce.gun_fire_mode = .alternating;
+    ce.next_alt_gun = 0;
+    ce.turret_aim_dir = .{ .x = 0.0, .y = 0.0, .z = -1.0 }; // Direct aft rear-turret shot
+    try std.testing.expect(ce.firePlayerGuns(&pflight));
+    try std.testing.expectEqual(@as(usize, 1), ce.projectile_count);
+    try std.testing.expectApproxEqAbs(single_cost * 0.5, ce.loadout.energy, 1e-4);
+    try std.testing.expectEqual(@as(usize, 1), ce.next_alt_gun);
+    for (ce.projectiles) |slot| {
+        const cp = slot orelse continue;
+        const dir = cp.proj.velocity.normalize();
+        try std.testing.expect(dir.dot(ce.turret_aim_dir.?) > 0.9999);
+        try std.testing.expectApproxEqAbs(ce.loadout.guns[0].speed, cp.proj.velocity.length(), 1e-3);
+    }
 }
