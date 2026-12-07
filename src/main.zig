@@ -1255,6 +1255,28 @@ fn hasTractorBeamInstalled(save: *const save_game_mod.SaveGameData) bool {
     return false;
 }
 
+fn hasTurret1Installed(save: *const save_game_mod.SaveGameData) bool {
+    const want_id: u16 = switch (save.current_ship_id) {
+        1, 2 => 0x2C, // Orion / Centurion Tail Turret
+        3 => 0x2A, // Galaxy Top Turret
+        else => return false,
+    };
+    const count = @min(@as(usize, save.equipment_count), save_game_mod.MAX_EQUIPMENT);
+    for (save.equipment_ids[0..count]) |eq| {
+        if (eq == want_id) return true;
+    }
+    return false;
+}
+
+fn hasTurret2Installed(save: *const save_game_mod.SaveGameData) bool {
+    if (save.current_ship_id != 3) return false; // Galaxy Bottom Turret only
+    const count = @min(@as(usize, save.equipment_count), save_game_mod.MAX_EQUIPMENT);
+    for (save.equipment_ids[0..count]) |eq| {
+        if (eq == 0x2B) return true;
+    }
+    return false;
+}
+
 fn loadAttitudeFromTre(allocator: std.mem.Allocator, tre_index: *const tre.TreIndex, tre_data: []const u8) reputation_mod.AttitudeData {
     if (tre_index.findEntry(reputation_mod.ATTITUDE_IFF)) |ae| {
         if (tre.extractFileData(tre_data, ae.offset, ae.size)) |raw| {
@@ -2119,6 +2141,7 @@ fn loadSystemIntoSpaceFlight(
     const save = ensureCurrentSave(state);
     save.current_system = system_id;
     sf.jump_drive.installed = hasJumpDriveInstalled(save);
+    sf.setInstalledTurrets(hasTurret1Installed(save), hasTurret2Installed(save));
     sf.combat.tractor.installed = hasTractorBeamInstalled(save);
     sf.combat.tractor.active = save.tractor_active and sf.combat.tractor.installed;
     sf.combat.cargo_free_space = state.player_cargo.freeSpace();

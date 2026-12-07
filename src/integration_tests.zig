@@ -5197,3 +5197,74 @@ test "integration: Options Menu, Manifest MFD, F5-F8 cameras, Target Lock, Shiel
     try std.testing.expect(sf.self_destruct_timer > 0);
     try std.testing.expectEqual(space_flight.FlightAction.self_destruct, sf.handleKeyWithMod(sdl_raw.SDLK_D, sdl_raw.SDL_KMOD_ALT));
 }
+
+test "integration: all 4 ship cockpit IFFs parse TUR1/TUR2 sprites and ship-specific HUD layouts" {
+    const allocator = std.testing.allocator;
+    const loaded = try loadTreData(allocator) orelse return;
+    defer allocator.free(loaded.data);
+
+    var tre_index = try tre.TreIndex.build(allocator, loaded.tre_data);
+    defer tre_index.deinit();
+
+    const space_flight = @import("flight/space_flight.zig");
+    const sdl_raw = @import("sdl.zig").raw;
+
+    const space_pal = pal.Palette{
+        .header = .{ 0, 0, 0, 0 },
+        .colors = @splat(.{ .r = 160, .g = 200, .b = 220 }),
+    };
+
+    const Case = struct {
+        ship_id: u16,
+        iff_name: []const u8,
+        expect_views: usize,
+        expect_t1: bool,
+        expect_t2: bool,
+        rad_min_x: i32,
+        rad_max_x: i32,
+        rad_min_y: i32,
+        rad_max_y: i32,
+    };
+    const cases = [_]Case{
+        // Tarsus: centered lower radar, 4 directional views
+        .{ .ship_id = 0, .iff_name = "CLUNKCK.IFF", .expect_views = 4, .expect_t1 = false, .expect_t2 = false, .rad_min_x = 100, .rad_max_x = 130, .rad_min_y = 130, .rad_max_y = 160 },
+        // Orion: overhead left radar, 4 views + Rear TUR1
+        .{ .ship_id = 1, .iff_name = "TUGCK.IFF", .expect_views = 5, .expect_t1 = true, .expect_t2 = false, .rad_min_x = 30, .rad_max_x = 60, .rad_min_y = 10, .rad_max_y = 35 },
+        // Centurion: lower-right radar, 4 views + Rear TUR1
+        .{ .ship_id = 2, .iff_name = "FIGHTCK.IFF", .expect_views = 5, .expect_t1 = true, .expect_t2 = false, .rad_min_x = 240, .rad_max_x = 270, .rad_min_y = 130, .rad_max_y = 155 },
+        // Galaxy: far-left radar, 4 views + Top TUR1 + Bottom TUR2
+        .{ .ship_id = 3, .iff_name = "MERCHCK.IFF", .expect_views = 6, .expect_t1 = true, .expect_t2 = true, .rad_min_x = 25, .rad_max_x = 50, .rad_min_y = 110, .rad_max_y = 138 },
+    };
+
+    var fb = framebuffer_mod.Framebuffer.create();
+    for (cases) |c| {
+        const entry = tre_index.findEntry(c.iff_name) orelse return error.FileNotFound;
+        const raw = try tre.extractFileData(loaded.tre_data, entry.offset, entry.size);
+        const ck = try cockpit.parseCockpitIff(allocator, raw);
+
+        try std.testing.expectEqual(@as(u8, @intCast(c.expect_views)), ck.view_count);
+        try std.testing.expectEqual(c.expect_t1, ck.hasTurretView(0));
+        try std.testing.expectEqual(c.expect_t2, ck.hasTurretView(1));
+
+        var sf = space_flight.SpaceFlight.init(c.ship_id, ck, space_pal, "Troy", "Achilles");
+        defer sf.deinit();
+        sf.setInstalledTurrets(c.expect_t1, c.expect_t2);
+
+        const hl = sf.hudLayout();
+        try std.testing.expect(hl.rad_cx >= c.rad_min_x and hl.rad_cx <= c.rad_max_x);
+        try std.testing.expect(hl.rad_cy >= c.rad_min_y and hl.rad_cy <= c.rad_max_y);
+
+        // Render front cockpit + all available turret frames cleanly to framebuffer
+        sf.render(&fb, null);
+        if (c.expect_t1) {
+            _ = sf.handleKey(sdl_raw.SDLK_F5);
+            try std.testing.expectEqual(space_flight.CameraMode.turret_1, sf.camera_mode);
+            sf.render(&fb, null);
+        }
+        if (c.expect_t2) {
+            _ = sf.handleKey(sdl_raw.SDLK_F6);
+            try std.testing.expectEqual(space_flight.CameraMode.turret_2, sf.camera_mode);
+            sf.render(&fb, null);
+        }
+    }
+}

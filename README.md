@@ -93,8 +93,10 @@ star systems. This project faithfully recreates that experience with enhanced gr
 
 | Key | Action |
 |---|---|
-| `F1` / `F2` / `F3` / `F4` | Front / Left / Right / Rear cockpit views |
-| `F5` / `F6` / `F7` / `F8` | External cameras: **Chase** (`F5`), **Tactical** (`F6`), **Target** (`F7`), and **Theater** (`F8`) |
+| `F1` / `F2` / `F3` / `F4` | Front / Left / Right / Rear cockpit views (authentic per-ship cockpits & radar/MFD layouts for Tarsus, Orion, Centurion, and Galaxy) |
+| `F5` | **Top / Rear Turret** when a turret (`0x2A` Galaxy Top or `0x2C` Orion/Centurion Tail) is installed (arrows slew turret, `Space` fires twin turret guns); press `F5` again (or when no turret is installed) for **Chase** camera |
+| `F6` | **Bottom Turret** when installed on a Galaxy (`0x2B`); press `F6` again (or when no bottom turret is installed) for **Tactical** camera |
+| `F7` / `F8` | External cameras: **Target** (`F7`) and **Theater** (`F8`) (`F1` returns to front cockpit) |
 | `V` | Right MFD: **Target VDU** (rotating 3D target view, shields/hull, speed & weapon bar) |
 | `R` / `D` | Right MFD: **Damage Report VDU** (per-facing Front/Rear/Left/Right shield & armor bars) |
 | `C` | Right MFD: **Comms VDU** (`1`: Request Landing Clearance, `2`: Taunt target, `3`: Hail patrol) |

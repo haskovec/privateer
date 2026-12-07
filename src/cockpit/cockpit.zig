@@ -51,12 +51,16 @@ pub const ShipType = enum {
     }
 };
 
-/// Viewing direction within the cockpit.
+/// Viewing direction within the cockpit (4 main views + up to 2 playable turret stations).
 pub const ViewDirection = enum {
     front,
     right,
     back,
     left,
+    /// Primary turret cockpit (`FORM:TUR1`: Rear turret on Orion/Centurion, Top turret on Galaxy).
+    turret1,
+    /// Secondary turret cockpit (`FORM:TUR2`: Bottom turret on Galaxy).
+    turret2,
 
     /// IFF form type tag for this view.
     pub fn formType(self: ViewDirection) iff.Tag {
@@ -65,6 +69,8 @@ pub const ViewDirection = enum {
             .right => "RITE".*,
             .back => "BACK".*,
             .left => "LEFT".*,
+            .turret1 => "TUR1".*,
+            .turret2 => "TUR2".*,
         };
     }
 };
@@ -95,10 +101,10 @@ pub const CockpitView = struct {
 };
 
 /// Parsed cockpit data for a single ship type.
-/// Contains up to 4 directional views and MFD display configuration.
+/// Contains up to 4 directional views plus optional TUR1 / TUR2 turret views and MFD layout.
 pub const CockpitData = struct {
-    views: [4]?CockpitView,
-    /// Number of views successfully loaded.
+    views: [6]?CockpitView,
+    /// Number of views successfully loaded (4 directional + 0..2 turret views).
     view_count: u8,
     /// MFD display areas, instrument dials, and HUD configuration.
     mfd: mfd_mod.MfdData,
@@ -121,6 +127,15 @@ pub const CockpitData = struct {
             }
         }
         return null;
+    }
+
+    /// True if the ship cockpit defines a turret frame for slot `0` (`TUR1`) or `1` (`TUR2`).
+    pub fn hasTurretView(self: *const CockpitData, slot: u8) bool {
+        return switch (slot) {
+            0 => self.getView(.turret1) != null,
+            1 => self.getView(.turret2) != null,
+            else => false,
+        };
     }
 
     /// Get the front view sprite (the primary cockpit frame).
@@ -151,16 +166,15 @@ pub fn parseCockpitIff(allocator: std.mem.Allocator, data: []const u8) (CockpitE
     const mfd_data = mfd_mod.parseMfdData(allocator, root) catch mfd_mod.MfdData{};
 
     var result = CockpitData{
-        .views = .{ null, null, null, null },
+        .views = .{ null, null, null, null, null, null },
         .view_count = 0,
         .mfd = mfd_data,
         .allocator = allocator,
     };
     errdefer result.deinit();
 
-    // Extract each directional view.
-    // Views are FORM containers with form_type FRNT/RITE/BACK/LEFT.
-    const directions = [_]ViewDirection{ .front, .right, .back, .left };
+    // Extract directional views (FRNT/RITE/BACK/LEFT) plus optional turret views (TUR1/TUR2).
+    const directions = [_]ViewDirection{ .front, .right, .back, .left, .turret1, .turret2 };
     for (directions) |dir| {
         const view_type = dir.formType();
         // Search children for a FORM with matching form_type
